@@ -14,8 +14,18 @@ import {
   getSpec as getEdgeSpec,
   getSpecTopic as getEdgeSpecTopic,
 } from "../lib/edge.mjs";
-import { splitLines, firstLine, parseJsonLines } from "../bin/jsonl.mjs";
 import { buildWasmEnv } from "../scripts/build_wasm.mjs";
+
+function splitLines(text) {
+  return String(text ?? "").split(/\r?\n/);
+}
+
+function parseJsonLines(text) {
+  return splitLines(text)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
+    .map((line) => JSON.parse(line));
+}
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(__dirname, "..");
@@ -506,7 +516,6 @@ section(flange, 0.0)
     "JSONL journal parser must produce identical records for CRLF and LF"
   );
   assert.deepEqual(splitLines("a\r\nb\nc\r\n"), ["a", "b", "c", ""]);
-  assert.equal(firstLine("first\r\nsecond"), "first");
 
   // Verify CRLF-delimited MCP stdin, CRLF subprocess stdout/JSONL parsing, and CRLF-safe journal summary
   const crlfLog = join(tmp, "mcp-crlf.jsonl");

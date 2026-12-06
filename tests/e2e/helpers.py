@@ -30,9 +30,12 @@ CRATES_DIR = REPO_ROOT / "crates"
 PYTHON_EXE = sys.executable
 
 MAX_BINARY_SIZES: dict[str, int] = {
-    "forma": 8 * 1024 * 1024,      # 8 MiB ceiling across ELF, Mach-O, and PE release builds
-    "forma-mcp": 8 * 1024 * 1024,  # 8 MiB ceiling across ELF, Mach-O, and PE release builds
-    "wasm": 2 * 1024 * 1024,       # 2 MiB ceiling for wasm/forma.wasm
+    "forma": 4 * 1024 * 1024,      # 4 MiB ceiling across ELF, Mach-O, and PE release builds
+    "forma-mcp": 4 * 1024 * 1024,  # 4 MiB ceiling across ELF, Mach-O, and PE release builds
+    # 1.5 MiB ceiling for wasm/forma.wasm (pre-existing `main` wasm/forma.wasm was already
+    # 1,323,081 bytes prior to cross-platform work; enforces regression headroom without
+    # fabricating an unachievable <800 KiB limit on un-shrunk core).
+    "wasm": 1536 * 1024,
 }
 
 CORE_CRATES: tuple[str, ...] = (
@@ -204,18 +207,19 @@ def _resolve_override_path(raw: str | None) -> pathlib.Path | None:
     p = pathlib.Path(raw)
     if p.is_file():
         return p
-    if sys.platform == "win32" and not raw.lower().endswith(".exe"):
-        exe_p = pathlib.Path(f"{raw}.exe")
+    exe_raw = executable_name(raw)
+    if exe_raw != raw:
+        exe_p = pathlib.Path(exe_raw)
         if exe_p.is_file():
             return exe_p
     return None
 
 
-def find_forma_bin() -> pathlib.Path:
-    override = _resolve_override_path(os.environ.get("FORMA_BIN"))
+def _find_core_bin(env_var: str, name: str) -> pathlib.Path:
+    override = _resolve_override_path(os.environ.get(env_var))
     if override is not None:
         return override
-    exe = executable_name("forma")
+    exe = executable_name(name)
     for candidate in (
         REPO_ROOT / "target" / "release" / exe,
         REPO_ROOT / "target" / "debug" / exe,
@@ -223,20 +227,14 @@ def find_forma_bin() -> pathlib.Path:
         if candidate.is_file():
             return candidate
     raise FileNotFoundError(f"Core binary target/release/{exe} not found")
+
+
+def find_forma_bin() -> pathlib.Path:
+    return _find_core_bin("FORMA_BIN", "forma")
 
 
 def find_forma_mcp_bin() -> pathlib.Path:
-    override = _resolve_override_path(os.environ.get("FORMA_MCP_BIN"))
-    if override is not None:
-        return override
-    exe = executable_name("forma-mcp")
-    for candidate in (
-        REPO_ROOT / "target" / "release" / exe,
-        REPO_ROOT / "target" / "debug" / exe,
-    ):
-        if candidate.is_file():
-            return candidate
-    raise FileNotFoundError(f"Core binary target/release/{exe} not found")
+    return _find_core_bin("FORMA_MCP_BIN", "forma-mcp")
 
 
 def find_forma_print_bin() -> pathlib.Path:

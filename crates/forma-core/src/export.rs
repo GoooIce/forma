@@ -1791,27 +1791,35 @@ fn parse_windows_blender_dir_version(dir_name: &str) -> Option<Vec<u64>> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn compare_blender_version_desc(
-    a: &[u64],
-    a_name: &str,
-    b: &[u64],
-    b_name: &str,
-) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-    match (a.is_empty(), b.is_empty()) {
-        (false, true) => return Ordering::Less,
-        (true, false) => return Ordering::Greater,
-        _ => {}
-    }
-    let max_len = a.len().max(b.len());
-    for i in 0..max_len {
-        let sa = a.get(i).copied().unwrap_or(0);
-        let sb = b.get(i).copied().unwrap_or(0);
-        if sa != sb {
-            return sb.cmp(&sa);
+struct BlenderInstall {
+    version: Vec<u64>,
+    name: String,
+    path: std::path::PathBuf,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl BlenderInstall {
+    fn cmp_version_desc(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match (self.version.is_empty(), other.version.is_empty()) {
+            (false, true) => return Ordering::Less,
+            (true, false) => return Ordering::Greater,
+            _ => {}
         }
+        let max_len = self.version.len().max(other.version.len());
+        for i in 0..max_len {
+            let sa = self.version.get(i).copied().unwrap_or(0);
+            let sb = other.version.get(i).copied().unwrap_or(0);
+            if sa != sb {
+                return sb.cmp(&sa);
+            }
+        }
+        other
+            .version
+            .len()
+            .cmp(&self.version.len())
+            .then_with(|| self.name.cmp(&other.name))
     }
-    b.len().cmp(&a.len()).then_with(|| a_name.cmp(b_name))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1820,19 +1828,23 @@ fn discover_windows_blender_bins(program_files: &Path) -> Vec<std::path::PathBuf
     let Ok(entries) = std::fs::read_dir(&foundation_dir) else {
         return Vec::new();
     };
-    let mut found: Vec<(Vec<u64>, String, std::path::PathBuf)> = Vec::new();
+    let mut found: Vec<BlenderInstall> = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         let Some(version) = parse_windows_blender_dir_version(&name) else {
             continue;
         };
-        let exe = entry.path().join("blender.exe");
-        if exe.is_file() {
-            found.push((version, name, exe));
+        let path = entry.path().join("blender.exe");
+        if path.is_file() {
+            found.push(BlenderInstall {
+                version,
+                name,
+                path,
+            });
         }
     }
-    found.sort_by(|a, b| compare_blender_version_desc(&a.0, &a.1, &b.0, &b.1));
-    found.into_iter().map(|(_, _, path)| path).collect()
+    found.sort_by(BlenderInstall::cmp_version_desc);
+    found.into_iter().map(|install| install.path).collect()
 }
 
 #[cfg(not(target_arch = "wasm32"))]

@@ -55,7 +55,7 @@
   ],
   "scripts": {
     "build:wasm": "node scripts/build_wasm.mjs",
-    "test": "node tests/npm_smoke.mjs && node --test tests/blend_bridge.test.mjs tests/ci_workflow.test.mjs tests/release_workflow.test.mjs"
+    "test": "node tests/npm_smoke.mjs && node --test tests/blend_bridge.test.mjs tests/build_wasm.test.mjs tests/workflow_yaml.test.mjs tests/ci_workflow.test.mjs tests/release_workflow.test.mjs"
   },
   "keywords": [
     "3d",

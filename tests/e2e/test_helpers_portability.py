@@ -133,6 +133,21 @@ class BinaryDiscoveryPortabilityTests(unittest.TestCase):
                 self.assertEqual(h.find_forma_mcp_bin(), m_bin)
                 self.assertEqual(h.find_forma_print_bin(), p_bin)
 
+            # Extensionless env overrides also resolve `.exe` on Windows.
+            extless_env = self._clean_bin_env()
+            extless_env.update({
+                "FORMA_BIN": str(custom / "my-forma"),
+                "FORMA_MCP_BIN": str(custom / "my-mcp"),
+                "FORMA_PRINT_BIN": str(custom / "my-print"),
+            })
+            with mock.patch.object(sys, "platform", "win32"), \
+                    mock.patch.object(h, "REPO_ROOT", root), \
+                    mock.patch.object(h, "_FORMA_PRINT_BUILT", None), \
+                    mock.patch.dict(os.environ, extless_env, clear=True):
+                self.assertEqual(h.find_forma_bin(), f_bin)
+                self.assertEqual(h.find_forma_mcp_bin(), m_bin)
+                self.assertEqual(h.find_forma_print_bin(), p_bin)
+
 
 _FAKE_MCP_SERVER = r"""
 import ast
@@ -269,9 +284,9 @@ class SizeBudgetAndIsolationTests(unittest.TestCase):
 
     def test_default_size_budgets_cover_repo_wasm_and_drop_exact_baseline_lock(self) -> None:
         self.assertFalse(hasattr(h, "BASELINE_SIZES"))
-        self.assertGreater(h.MAX_BINARY_SIZES["forma"], 0)
-        self.assertGreater(h.MAX_BINARY_SIZES["forma-mcp"], 0)
-        self.assertGreater(h.MAX_BINARY_SIZES["wasm"], 0)
+        self.assertEqual(h.MAX_BINARY_SIZES["forma"], 4 * 1024 * 1024)
+        self.assertEqual(h.MAX_BINARY_SIZES["forma-mcp"], 4 * 1024 * 1024)
+        self.assertEqual(h.MAX_BINARY_SIZES["wasm"], 1536 * 1024)
         wasm_path = h.REPO_ROOT / "wasm" / "forma.wasm"
         self.assertTrue(wasm_path.is_file())
         size = h.assert_binary_within_budget("wasm", wasm_path)

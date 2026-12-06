@@ -77,60 +77,10 @@ jobs:
             printf '%s\n' "$ldd_out" | grep -qiE "not a dynamic executable|statically linked"
           done
 
-          "$smoke_dir/forma" --version | grep -q '^forma '
-          obs=$(printf 'flange = box(4,2,0.4) | cut(cyl(0.5,1))\n' | "$smoke_dir/forma" eval --strict --out "$smoke_dir/flange.glb" --render "$smoke_dir/flange.png")
-          printf '%s\n' "$obs" | grep -q 'WT=ok'
-          printf '%s\n' "$obs" | grep -q 'NM=0'
-          test -s "$smoke_dir/flange.glb"
-          test -s "$smoke_dir/flange.png"
-
-          "$smoke_dir/forma-print" --version | grep -q '^forma-print '
-          "$smoke_dir/forma-print" profiles --json > "$smoke_dir/profiles.json"
-          "$smoke_dir/forma-server" --version | grep -q '^forma-server '
-
-          SMOKE_DIR="$smoke_dir" python3 - <<'PY'
-          import json, os, subprocess, sys, zipfile
-          from pathlib import Path
-
-          smoke_dir = Path(os.environ["SMOKE_DIR"])
-          assert (smoke_dir / "flange.png").read_bytes()[:2] == b"\x89P"
-
-          mcp_req = (
-              '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n'
-              '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}\n'
-          )
-          mcp = subprocess.run(
-              [str(smoke_dir / "forma-mcp")],
-              input=mcp_req,
-              capture_output=True,
-              text=True,
-              check=True,
-              timeout=15,
-          )
-          lines = [ln for ln in mcp.stdout.splitlines() if ln.strip()]
-          assert len(lines) == 2, mcp.stdout
-          init_resp = json.loads(lines[0])
-          list_resp = json.loads(lines[1])
-          assert init_resp["result"]["serverInfo"]["name"] == "forma-mcp", init_resp
-          tools = sorted(t["name"] for t in list_resp["result"]["tools"])
-          assert tools == ["eval", "export", "inspect", "tx"], tools
-
-          pdata = json.loads((smoke_dir / "profiles.json").read_text(encoding="utf-8"))
-          assert len(pdata["printers"]) > 0 and len(pdata["materials"]) > 0, pdata
-
-          sandbox_dir = smoke_dir / "sandbox"
-          with zipfile.ZipFile("forma-sandbox-linux-x86_64.zip") as zf:
-              assert sorted(zf.namelist()) == ["SKILL.md", "forma", "forma.py"], zf.namelist()
-              zf.extractall(sandbox_dir)
-          sys.path.insert(0, str(sandbox_dir))
-          import forma
-          obs = forma.eval_pipe("flange = box(4,2,0.4) | cut(cyl(0.5,1))", strict=True)
-          assert "WT=ok" in obs and "NM=0" in obs, obs
-          assert len(forma.export_mesh("a = box(1,1,1)", "glb")) > 200
-          assert forma.render_png("a = box(1,1,1)", 128)[:2] == b"\x89P"
-          assert "<svg" in forma.draw_svg("a = box(1,1,1)")
-          print("OK Linux x86_64 packaged archives & Offline Sandbox Kit verified")
-          PY
+          python3 scripts/verify_release_archives.py \
+            --bin-dir "$smoke_dir" \
+            --sandbox-zip forma-sandbox-linux-x86_64.zip \
+            --label "Linux x86_64"
 
       - name: Upload Linux release artifacts
         uses: actions/upload-artifact@v4
@@ -199,48 +149,9 @@ jobs:
             codesign --verify --strict "$p"
           done
 
-          "$smoke_dir/forma" --version | grep -q '^forma '
-          obs=$(printf 'flange = box(4,2,0.4) | cut(cyl(0.5,1))\n' | "$smoke_dir/forma" eval --strict --out "$smoke_dir/flange.glb" --render "$smoke_dir/flange.png")
-          printf '%s\n' "$obs" | grep -q 'WT=ok'
-          printf '%s\n' "$obs" | grep -q 'NM=0'
-          test -s "$smoke_dir/flange.glb"
-          test -s "$smoke_dir/flange.png"
-
-          "$smoke_dir/forma-print" --version | grep -q '^forma-print '
-          "$smoke_dir/forma-print" profiles --json > "$smoke_dir/profiles.json"
-          "$smoke_dir/forma-server" --version | grep -q '^forma-server '
-
-          SMOKE_DIR="$smoke_dir" python3 - <<'PY'
-          import json, os, subprocess
-          from pathlib import Path
-
-          smoke_dir = Path(os.environ["SMOKE_DIR"])
-          assert (smoke_dir / "flange.png").read_bytes()[:2] == b"\x89P"
-
-          mcp_req = (
-              '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n'
-              '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}\n'
-          )
-          mcp = subprocess.run(
-              [str(smoke_dir / "forma-mcp")],
-              input=mcp_req,
-              capture_output=True,
-              text=True,
-              check=True,
-              timeout=15,
-          )
-          lines = [ln for ln in mcp.stdout.splitlines() if ln.strip()]
-          assert len(lines) == 2, mcp.stdout
-          init_resp = json.loads(lines[0])
-          list_resp = json.loads(lines[1])
-          assert init_resp["result"]["serverInfo"]["name"] == "forma-mcp", init_resp
-          tools = sorted(t["name"] for t in list_resp["result"]["tools"])
-          assert tools == ["eval", "export", "inspect", "tx"], tools
-
-          pdata = json.loads((smoke_dir / "profiles.json").read_text(encoding="utf-8"))
-          assert len(pdata["printers"]) > 0 and len(pdata["materials"]) > 0, pdata
-          print("OK macOS arm64 packaged archives verified")
-          PY
+          python3 scripts/verify_release_archives.py \
+            --bin-dir "$smoke_dir" \
+            --label "macOS arm64"
 
       - name: Upload macOS release artifacts
         uses: actions/upload-artifact@v4
@@ -264,10 +175,17 @@ jobs:
           targets: x86_64-pc-windows-msvc
 
       - name: Build & package Windows x64 static-CRT binaries (x86_64-pc-windows-msvc)
-        env:
-          RUSTFLAGS: "-C target-feature=+crt-static"
         run: |
-          $env:RUSTFLAGS = "--remap-path-prefix=$($env:USERPROFILE)=C:\Users\user --remap-path-prefix=$($env:GITHUB_WORKSPACE)=C:\forma $env:RUSTFLAGS"
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          $rustflags = @(
+            "--remap-path-prefix=$($env:USERPROFILE)=C:\Users\user"
+            "--remap-path-prefix=$($env:GITHUB_WORKSPACE)=/src"
+            "-C"
+            "target-feature=+crt-static"
+          )
+          $env:CARGO_ENCODED_RUSTFLAGS = $rustflags -join ([char]0x1f)
+          Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
           cargo build --locked --profile static-release --target x86_64-pc-windows-msvc -p forma-cli -p forma-mcp -p forma-print -p forma-server
           $out = "target/x86_64-pc-windows-msvc/static-release"
           Get-Item "$out/forma.exe", "$out/forma-mcp.exe", "$out/forma-print.exe", "$out/forma-server.exe" | Format-Table Name, Length
@@ -393,48 +311,19 @@ jobs:
           if (Test-Path $smokeDir) { Remove-Item -Recurse -Force $smokeDir }
           New-Item -ItemType Directory -Path $smokeDir | Out-Null
 
-          Expand-Archive -Path "forma-windows-x86_64.zip" -DestinationPath $smokeDir -Force
-          Expand-Archive -Path "forma-print-windows-x86_64.zip" -DestinationPath $smokeDir -Force
-          Expand-Archive -Path "forma-server-windows-x86_64.zip" -DestinationPath $smokeDir -Force
+          try {
+            Expand-Archive -Path "forma-windows-x86_64.zip" -DestinationPath $smokeDir -Force
+            Expand-Archive -Path "forma-print-windows-x86_64.zip" -DestinationPath $smokeDir -Force
+            Expand-Archive -Path "forma-server-windows-x86_64.zip" -DestinationPath $smokeDir -Force
 
-          foreach ($exe in @("forma.exe", "forma-mcp.exe", "forma-print.exe", "forma-server.exe")) {
-            Assert-Pe64StaticCrt (Join-Path $smokeDir $exe)
+            foreach ($exe in @("forma.exe", "forma-mcp.exe", "forma-print.exe", "forma-server.exe")) {
+              Assert-Pe64StaticCrt (Join-Path $smokeDir $exe)
+            }
+
+            python scripts/verify_release_archives.py --bin-dir "$smokeDir" --exe-ext .exe --label "Windows x64"
+          } finally {
+            if (Test-Path $smokeDir) { Remove-Item -Recurse -Force $smokeDir }
           }
-
-          $formaVer = & (Join-Path $smokeDir "forma.exe") --version
-          if ($formaVer -notmatch '^forma ') { throw "Unexpected forma.exe --version: $formaVer" }
-
-          $glbPath = Join-Path $smokeDir "flange.glb"
-          $pngPath = Join-Path $smokeDir "flange.png"
-          $script = "flange = box(4,2,0.4) \`r`n  | cut(cyl(0.5,1))`r`n"
-          $obs = ($script | & (Join-Path $smokeDir "forma.exe") eval --strict --out $glbPath --render $pngPath) -join "`n"
-          if ($obs -notmatch 'WT=ok' -or $obs -notmatch 'NM=0') { throw "Unexpected forma eval output: $obs" }
-          if ((Get-Item $glbPath).Length -le 200) { throw "Expected non-empty GLB output" }
-          $pngHdr = [System.IO.File]::ReadAllBytes($pngPath)
-          if ($pngHdr.Length -lt 8 -or $pngHdr[0] -ne 0x89 -or $pngHdr[1] -ne 0x50) { throw "Invalid PNG output" }
-
-          $mcpInput = @(
-            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}'
-            '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}'
-          )
-          $mcpLines = @($mcpInput | & (Join-Path $smokeDir "forma-mcp.exe") | Where-Object { $_.Trim() -ne "" })
-          if ($mcpLines.Count -ne 2) { throw "Expected 2 JSON-RPC lines from forma-mcp.exe, got $($mcpLines.Count)" }
-          $initResp = $mcpLines[0] | ConvertFrom-Json
-          $listResp = $mcpLines[1] | ConvertFrom-Json
-          if ($initResp.result.serverInfo.name -ne "forma-mcp") { throw "Unexpected MCP initialize response: $($mcpLines[0])" }
-          $toolNames = ($listResp.result.tools | ForEach-Object { $_.name } | Sort-Object) -join ","
-          if ($toolNames -ne "eval,export,inspect,tx") { throw "Unexpected MCP tools: $toolNames" }
-
-          $printVer = & (Join-Path $smokeDir "forma-print.exe") --version
-          if ($printVer -notmatch '^forma-print ') { throw "Unexpected forma-print.exe --version: $printVer" }
-          $profiles = (& (Join-Path $smokeDir "forma-print.exe") profiles --json) -join "`n" | ConvertFrom-Json
-          if ($profiles.printers.Count -lt 1 -or $profiles.materials.Count -lt 1) {
-            throw "Expected non-empty printers and materials from forma-print.exe profiles --json"
-          }
-
-          $serverVer = & (Join-Path $smokeDir "forma-server.exe") --version
-          if ($serverVer -notmatch '^forma-server ') { throw "Unexpected forma-server.exe --version: $serverVer" }
-          Write-Host "OK Windows x64 packaged archives & static CRT verified"
 
       - name: Upload Windows release artifacts
         uses: actions/upload-artifact@v4
