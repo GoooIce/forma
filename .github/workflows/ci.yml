@@ -6,13 +6,16 @@ on:
   push:
     branches: [main]
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  rust-tests:
-    name: Rust tests
+  rust-clippy:
+    name: Rust clippy (ubuntu-latest)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -22,14 +25,27 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Run Clippy lints
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+
+  rust-tests:
+    name: Rust tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
       - name: Run Rust workspace test suite
+        shell: bash
         run: >
           cargo test --locked --release
-          -p forma-core -p forma-lang -p forma-cli -p forma-mcp -p forma-server -p forma-print
+          -p forma-core -p forma-lang -p forma-cli -p forma-mcp -p forma-server -p forma-print -p forma-wasm
           -- --skip test_10000_fuzzed_modeling_operations_zero_crashes_zero_nans
 
-  wasm-npm-smoke:
-    name: WASM & npm smoke
+  wasm-build:
+    name: Build WASM (ubuntu-latest)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -41,9 +57,40 @@ jobs:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       - name: Install Binaryen (wasm-opt)
-        run: sudo apt-get update && sudo apt-get install -y binaryen
-      - name: Build WASM and run npm smoke tests
-        run: npm run build:wasm && npm test
+        run: sudo apt-get update && sudo apt-get install -y binaryen && wasm-opt --version
+      - name: Build and optimize WASM binary
+        run: npm run build:wasm && ls -lh wasm/forma.wasm
+      - name: Upload built WASM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: forma-wasm
+          path: wasm/forma.wasm
+          if-no-files-found: error
+          retention-days: 1
+
+  npm-smoke:
+    name: WASM & npm smoke (${{ matrix.os }})
+    needs: wasm-build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Remove checked-in WASM before downloading CI artifact
+        shell: bash
+        run: rm -f wasm/forma.wasm
+      - name: Download built WASM artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: forma-wasm
+          path: wasm
+      - name: Run npm smoke tests
+        run: npm test
 
   local-path-guard:
     name: Local path guard
