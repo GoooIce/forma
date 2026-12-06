@@ -78,10 +78,17 @@ fn tokenize(src: &str) -> Result<Vec<(Tok, usize)>, String> {
             i += 1;
             continue;
         }
-        if c == '\\' && i + 1 < chars.len() && chars[i + 1] == '\n' {
-            i += 2;
-            line += 1;
-            continue;
+        if c == '\\' {
+            if i + 1 < chars.len() && chars[i + 1] == '\n' {
+                i += 2;
+                line += 1;
+                continue;
+            }
+            if i + 2 < chars.len() && chars[i + 1] == '\r' && chars[i + 2] == '\n' {
+                i += 3;
+                line += 1;
+                continue;
+            }
         }
         if c == '#' {
             while i < chars.len() && chars[i] != '\n' {
@@ -129,6 +136,7 @@ fn tokenize(src: &str) -> Result<Vec<(Tok, usize)>, String> {
             '*' => { out.push((Tok::Star, line)); i += 1; }
             '/' => { out.push((Tok::Slash, line)); i += 1; }
             ';' => { out.push((Tok::Newline, line)); i += 1; }
+            // Raw string literals (ADR-0002): preserve backslashes verbatim, no escape decoding.
             '"' | '\'' => {
                 let q = c;
                 i += 1;

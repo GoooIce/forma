@@ -54,8 +54,8 @@
     "LICENSE"
   ],
   "scripts": {
-    "build:wasm": "RUSTFLAGS=\"--remap-path-prefix=$HOME=/home\" cargo build --locked --profile wasm-release --target wasm32-unknown-unknown -p forma-wasm && mkdir -p wasm && cp target/wasm32-unknown-unknown/wasm-release/forma_wasm.wasm wasm/forma.wasm && (command -v wasm-opt >/dev/null 2>&1 && wasm-opt -Oz --enable-bulk-memory --enable-sign-ext --enable-mutable-globals --enable-nontrapping-float-to-int wasm/forma.wasm -o wasm/forma.wasm || true)",
-    "test": "node tests/npm_smoke.mjs"
+    "build:wasm": "node scripts/build_wasm.mjs",
+    "test": "node tests/npm_smoke.mjs && node --test tests/blend_bridge.test.mjs"
   },
   "keywords": [
     "3d",

@@ -14,7 +14,7 @@ For a standalone CAD operation, use Forma directly or define a Forma product. Fo
 ## 1. Choose Your Interface
 
 ### Option A — MCP Server (preferred for iterative modeling)
-Connect `forma-mcp` (native binary) or `npx -y -p forma-3d forma-3d-mcp` (zero-install WASM via npm):
+Connect native `forma-mcp` / `forma-mcp.exe` (from the prebuilt `Desktop Core Bundle`, Linux `musl` release, or `cargo build --release`) or the zero-install `WASM Distribution` (`npx -y -p forma-3d forma-3d-mcp`):
 ```json
 {
   "mcpServers": {
@@ -25,14 +25,15 @@ Connect `forma-mcp` (native binary) or `npx -y -p forma-3d forma-3d-mcp` (zero-i
   }
 }
 ```
+On Windows, prefer the native `forma-mcp.exe` executable path (e.g. `"command": "C:\\Users\\user\\AppData\\Local\\forma\\forma-mcp.exe"`); if using the `WASM Distribution` in a Windows MCP host that does not resolve `npx.cmd`, set `"command": "cmd"` and `"args": ["/c", "npx", "-y", "-p", "forma-3d", "forma-3d-mcp"]`.
 Exposed tools (4 tools, 900 `o200k` tokens total, Native = WASM parity; optional `--log <path>` JSONL session journal):
 - `eval` — Run transactional `Forma-Pipe` code (`strict: true` auto-rolls back any non-manifold result) and return a delta-first spatial diff (`WT`, `NM`, `g`, `vol`, `bbox`, `size`, tags; collapses unchanged healthy parts on >2-part edits and reports `sync:` staleness when prior renders/exports are outdated). Pass `out: ["preview.png", "scene.glb"]` (plus `scene`, `size`, `view`) to build, render, and export in **1 turn**.
 - `inspect` — Read scene invariants without mutating state, drill into one part (`part: "name"`), run deterministic craftsmanship lint + pairwise contact graph (`lint: true`), or load domain specs (`topic: "deform"|"curves"|"uv"|"remesh"|"scene"`).
 - `tx` — Instant copy-on-write state control: `checkpoint`, `rollback`, `undo`, `reset`.
 - `export` — Export to `.glb`, `.step`, `.3mf`, `.stl`, `.obj`, `.svg`, `.png` (~2.8 ms studio render), or `.blend` (via local Blender bridge); supports `paths: [...]` batching, `scene: true` multi-part export/render, and `view: "quad|front|back|right|left|top|iso"`.
 
-### Option B — CLI (single-shot Unix pipes)
-Use either the compiled native binary (`forma`) or the cross-platform npm CLI (`npx -y forma-3d`):
+### Option B — CLI (single-shot shell pipes)
+Use either the prebuilt/compiled native binary (`forma` / `forma.exe`) or the cross-platform `WASM Distribution` (`npx -y forma-3d`). On Windows PowerShell, pipe scripts into stdin with a single-quoted here-string (`@' ... '@ | forma.exe eval --strict ...`):
 ```bash
 forma spec                                       # Print ~485-token core language reference
 forma spec --topic deform                        # Load advanced topic: deform | curves | uv | remesh | scene
@@ -190,4 +191,5 @@ mug = _body | add(_handle)
 - **Batch multi-hole cuts:** Pass a coordinate list (or comprehension `[... for i in range(n)]`) to `cut(cyl(r, h), at=...)` instead of chaining separate `cut()` calls — it is faster and produces cleaner topology.
 - **Keep scenes clean:** Prefix intermediate meshes with `_` (`_cut`, `_body`) so only final parts enter `scene.parts`, or remove stale parts with `del("name")`.
 - **3D-print readiness:** Decide `render-only` vs. `print` upfront—for printable parts, start with `units("mm")`, use higher segment counts (`segs=64`) on measured bores/cylinders, and model functional mating faces/holes before aesthetic bevels.
+- **Portable file paths (`load(...)`):** `Forma-Pipe` string literals are raw (backslashes are preserved verbatim with no escape decoding), so pasted Windows paths like `load("C:\temp\part.obj")` stay intact; prefer forward slashes (`/`, e.g. `load("assets/part.glb")`) for scripts shared across OSes.
 - **Strict verification:** Never deliver a mesh that fails `--strict` (`WT=ok NM=0`). `eval(strict=true)` auto-rolls back failures cleanly; use `tx(action="undo")` if a valid edit needs reverting.
