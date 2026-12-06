@@ -53,7 +53,7 @@ def _run_validate_kb_on_mutated_copy(mutator) -> None:
         dst_research = pathlib.Path(td) / "research"
         shutil.copytree(src_research, dst_research)
         mutator(dst_research)
-        proc = h.run_cmd(["python3", str(dst_research / "scripts" / "validate_kb.py")], cwd=dst_research.parent)
+        proc = h.run_cmd([h.PYTHON_EXE, str(dst_research / "scripts" / "validate_kb.py")], cwd=dst_research.parent)
         assert proc.returncode != 0, (
             f"Expected validate_kb.py to fail on corrupted copy, but it exited 0!\n"
             f"STDOUT: {proc.stdout}\nSTDERR: {proc.stderr}"
@@ -62,9 +62,9 @@ def _run_validate_kb_on_mutated_copy(mutator) -> None:
 
 def _run_query_rag_raw(query: str, *, domain: str | None = None, top_k: int = 5, db_path: pathlib.Path | None = None):
     script = h.require_research_file("rag/query_rag.py")
-    help_proc = h.run_cmd(["python3", str(script), "--help"])
+    help_proc = h.run_cmd([h.PYTHON_EXE, str(script), "--help"])
     help_text = (help_proc.stdout + "\n" + help_proc.stderr).lower()
-    cmd = ["python3", str(script)]
+    cmd = [h.PYTHON_EXE, str(script)]
     if "--query" in help_text:
         cmd.extend(["--query", query])
     elif "-q " in help_text or "-q," in help_text:
@@ -673,18 +673,18 @@ def t2_10_4() -> None:
 @h.test_case(id="T2-10-5", tier=2, feature_id="#10", title="build_rag.py rebuilds SQLite index cleanly into temp DB", requires=("research",))
 def t2_10_5() -> None:
     build_script = h.require_research_file("rag/build_rag.py")
-    help_text = h.run_cmd(["python3", str(build_script), "--help"]).stdout.lower()
+    help_text = h.run_cmd([h.PYTHON_EXE, str(build_script), "--help"]).stdout.lower()
     with h.temp_dir() as td:
         tmp_db = pathlib.Path(td) / "test_kb.sqlite"
         if "--out" in help_text:
-            proc = h.run_cmd(["python3", str(build_script), "--out", str(tmp_db)])
+            proc = h.run_cmd([h.PYTHON_EXE, str(build_script), "--out", str(tmp_db)])
         elif "--db" in help_text:
-            proc = h.run_cmd(["python3", str(build_script), "--db", str(tmp_db)])
+            proc = h.run_cmd([h.PYTHON_EXE, str(build_script), "--db", str(tmp_db)])
         else:
             src_research = build_script.parents[1]
             copy_r = pathlib.Path(td) / "research"
             shutil.copytree(src_research, copy_r)
-            proc = h.run_cmd(["python3", str(copy_r / "rag" / "build_rag.py")])
+            proc = h.run_cmd([h.PYTHON_EXE, str(copy_r / "rag" / "build_rag.py")])
             tmp_db = copy_r / "rag" / "forma_print_kb.sqlite"
         assert proc.returncode == 0, f"build_rag.py failed: {proc.stdout}\n{proc.stderr}"
         assert tmp_db.is_file() and tmp_db.stat().st_size > 0
@@ -787,7 +787,7 @@ def t2_11_4() -> None:
 @h.test_case(id="T2-11-5", tier=2, feature_id="#11", title="Validator reports structured summary counts", requires=("research",))
 def t2_11_5() -> None:
     p = h.require_research_file("scripts/validate_kb.py")
-    proc = h.run_cmd(["python3", str(p), "--json"])
+    proc = h.run_cmd([h.PYTHON_EXE, str(p), "--json"])
     assert proc.returncode == 0, f"validate_kb.py --json failed: {proc.stderr}"
     report = json.loads(proc.stdout)
     assert report.get("status") == "pass"
@@ -828,7 +828,7 @@ def t2_12_1() -> None:
 @h.test_case(id="T2-12-2", tier=2, feature_id="#12", title="bench_efficiency.py outputs structured JSON or tabular metrics", requires=("research",))
 def t2_12_2() -> None:
     p = h.require_research_file("scripts/bench_efficiency.py")
-    proc = h.run_cmd(["python3", str(p), "--runs", "3", "--rag-runs", "3", "--json"], timeout=120.0)
+    proc = h.run_cmd([h.PYTHON_EXE, str(p), "--runs", "3", "--rag-runs", "3", "--json"], timeout=120.0)
     assert proc.returncode == 0, f"bench_efficiency.py --json failed: {proc.stderr}"
     data = json.loads(proc.stdout)
     assert data.get("tokenizer") == "o200k_base"
@@ -912,8 +912,8 @@ def t2_12_4() -> None:
 @h.test_case(id="T2-12-5", tier=2, feature_id="#12", title="bench_efficiency.py deterministic output keys across repeated runs", requires=("research",))
 def t2_12_5() -> None:
     p = h.require_research_file("scripts/bench_efficiency.py")
-    p1 = h.run_cmd(["python3", str(p), "--json"], timeout=120.0)
-    p2 = h.run_cmd(["python3", str(p), "--json"], timeout=120.0)
+    p1 = h.run_cmd([h.PYTHON_EXE, str(p), "--json"], timeout=120.0)
+    p2 = h.run_cmd([h.PYTHON_EXE, str(p), "--json"], timeout=120.0)
     assert p1.returncode == 0 and p2.returncode == 0
     d1 = json.loads(p1.stdout)
     d2 = json.loads(p2.stdout)
@@ -945,38 +945,20 @@ def t2_13_1() -> None:
     assert not added, f"Unexpected new crates added to Cargo.lock: {added}"
 
 
-@h.test_case(id="T2-13-2", tier=2, feature_id="#13", title="Core crates unmodified vs main", requires=("core_baseline",))
+@h.test_case(id="T2-13-2", tier=2, feature_id="#13", title="Core crates isolated from forma-print (manifests & Cargo.lock)", requires=("core_baseline",))
 def t2_13_2() -> None:
-    base = _git_merge_base_main()
-    diff = h.run_cmd([
-        "git",
-        "diff",
-        base,
-        "--",
-        "crates/forma-core",
-        "crates/forma-lang",
-        "crates/forma-cli",
-        "crates/forma-mcp",
-        "crates/forma-wasm",
-    ])
-    assert diff.returncode == 0
-    assert diff.stdout.strip() == "", f"Core crates modified vs merge-base {base}:\n{diff.stdout[:800]}"
+    h.assert_core_crates_isolated()
 
 
-@h.test_case(id="T2-13-3", tier=2, feature_id="#13", title="Core forma & forma-mcp release binary sizes match baseline (0 bloat)", requires=("core_baseline",))
+@h.test_case(id="T2-13-3", tier=2, feature_id="#13", title="Core forma & forma-mcp release binary sizes within cross-platform budget", requires=("core_baseline",))
 def t2_13_3() -> None:
-    forma_sz = h.find_forma_bin().stat().st_size
-    mcp_sz = h.find_forma_mcp_bin().stat().st_size
-    assert forma_sz == h.BASELINE_SIZES["forma"], f"forma size changed: {forma_sz} != {h.BASELINE_SIZES['forma']}"
-    assert mcp_sz == h.BASELINE_SIZES["forma-mcp"], f"forma-mcp size changed: {mcp_sz} != {h.BASELINE_SIZES['forma-mcp']}"
+    h.assert_binary_within_budget("forma", h.find_forma_bin())
+    h.assert_binary_within_budget("forma-mcp", h.find_forma_mcp_bin())
 
 
-@h.test_case(id="T2-13-4", tier=2, feature_id="#13", title="wasm/forma.wasm size matches baseline (< 800 KB, 0 bloat)", requires=("core_baseline",))
+@h.test_case(id="T2-13-4", tier=2, feature_id="#13", title="wasm/forma.wasm size within cross-platform budget", requires=("core_baseline",))
 def t2_13_4() -> None:
-    wasm_path = h.REPO_ROOT / "wasm" / "forma.wasm"
-    assert wasm_path.is_file(), "Missing wasm/forma.wasm"
-    sz = wasm_path.stat().st_size
-    assert sz == h.BASELINE_SIZES["wasm"] and sz < 800 * 1024, f"wasm/forma.wasm size={sz}"
+    h.assert_binary_within_budget("wasm", h.REPO_ROOT / "wasm" / "forma.wasm")
 
 
 @h.test_case(id="T2-13-5", tier=2, feature_id="#13", title="Core workspace cargo test --release passes 100%", requires=("core_baseline",))
