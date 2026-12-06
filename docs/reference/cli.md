@@ -9,8 +9,9 @@ Forma ships two command-line executables backed by the same `forma-lang` and `fo
 
 | Subcommand | Native `forma` | WASM `forma-3d` | Description |
 | --- | --- | --- | --- |
-| `eval` | Yes | Yes | Evaluate a script from a file path or stdin (`-` or omitted), print observation, and optionally export mesh, PNG, or SVG. |
-| `lint` | Yes | Yes | Evaluate a script and run deterministic Layer A craftsmanship lint + pairwise assembly contact graph. |
+| `eval` | Yes | Yes | Evaluate a `Forma-Pipe` or `Forma-DSL` source from a file path or stdin (`-` or omitted), print observation, and optionally export mesh, PNG, or SVG. |
+| `inspect` | Yes | No | Inspect an existing `.glb`, `.obj`, or `.stl` mesh for invariants and compiled CAD facts (planes, bores/bosses, wall thickness). |
+| `lint` | Yes | Yes | Evaluate a source and run deterministic Layer A craftsmanship lint + pairwise assembly contact graph. |
 | `render` | Yes | Yes | Evaluate a script and render a software PNG preview (`--out preview.png` required; pass `--scene` for all parts). |
 | `draw` | Yes | Yes | Evaluate a script and generate a 3-view orthographic SVG blueprint (`--out blueprint.svg` required; pass `--scene` for all parts). |
 | `spec` | Yes | Yes | Print the compiled `Forma-Pipe` or `Forma-DSL` specification, a progressive `--topic` spec, or the `--gbnf` grammar. |
@@ -65,8 +66,9 @@ Forma ships two command-line executables backed by the same `forma-lang` and `fo
 
 | Variable | Surface | Default | Effect |
 | --- | --- | --- | --- |
-| `BLENDER_BIN` | Native `forma`/`forma-mcp` and Node `forma-3d`/`forma-3d-mcp` | `blender` on `PATH` (or macOS `/Applications/Blender.app/Contents/MacOS/Blender`) | Path to local Blender binary invoked when exporting `.blend`. |
-| `FORMA_BIN` | `sandbox/forma.py` | Auto-discovered | Explicit path to static `forma` binary in air-gapped Python sandboxes. |
+| `BLENDER_BIN` | Native `forma`/`forma-mcp` and Node `forma-3d`/`forma-3d-mcp` | `blender` on `PATH`, then OS standard install paths (macOS `/Applications/Blender.app/Contents/MacOS/Blender`; Windows `%ProgramFiles%\Blender Foundation\Blender *\blender.exe`, highest numeric version first) | Explicit path to the local Blender `Companion App` binary invoked when exporting `.blend`. |
+| `BLENDER_TIMEOUT_SECS` | Native `forma`/`forma-mcp` and Node `forma-3d`/`forma-3d-mcp` | `60` (clamped `5..=600`) | Timeout in seconds for local Blender `.blend` conversion. |
+| `FORMA_BIN` | `sandbox/forma.py` | Auto-discovered | Explicit path to static `forma` binary in the Linux-only `Offline Sandbox Kit`. |
 
 ## Native vs WASM parity matrix
 
@@ -77,5 +79,5 @@ Forma ships two command-line executables backed by the same `forma-lang` and `fo
 | CLI `--unit` / `-u` flag | Yes | Yes | Sets initial unit before evaluating the script. |
 | CLI `--view` single-angle PNG flag | Yes | Yes | Both CLIs support `quad`, `front`, `back`, `right`, `left`, `top`, `iso`. |
 | `.glb`, `.step`, `.3mf`, `.stl`, `.obj`, `.png`, `.svg` | Yes | Yes | Identical exporters and software rasterizer. |
-| `.blend` stock-Blender bridge export | Yes | Yes (Node CLI/MCP) | Uses local Blender (`BLENDER_BIN` or `blender` on `PATH`). |
-| Built-in `mcp` subcommand | Separate binary (`forma-mcp`) | Yes (`forma-3d mcp`) | Native builds separate `forma` and `forma-mcp` binaries. |
+| `.blend` stock-Blender bridge export | Yes | Yes (Node CLI/MCP) | Uses local Blender `Companion App` (`BLENDER_BIN`, `blender` on `PATH`, macOS `/Applications/Blender.app/Contents/MacOS/Blender`, or Windows `%ProgramFiles%\Blender Foundation\Blender *\blender.exe` highest version first). |
+| Built-in `mcp` subcommand | Separate binary (`forma-mcp`) | Yes (`forma-3d mcp`) | Native builds separate `forma` and `forma-mcp` binaries (packaged together in the `Desktop Core Bundle` on macOS/Windows). |

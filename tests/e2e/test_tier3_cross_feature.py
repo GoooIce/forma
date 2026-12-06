@@ -24,9 +24,9 @@ def _query_rag_json(
     db_path: pathlib.Path | None = None,
 ) -> dict[str, Any]:
     script = h.require_research_file("rag/query_rag.py")
-    help_text = h.run_cmd(["python3", str(script), "--help"]).stdout.lower()
+    help_text = h.run_cmd([h.PYTHON_EXE, str(script), "--help"]).stdout.lower()
     assert "--json" in help_text, "query_rag.py must support --json"
-    cmd = ["python3", str(script)]
+    cmd = [h.PYTHON_EXE, str(script)]
     if "--query" in help_text:
         cmd.extend(["--query", query])
     elif "-q " in help_text or "-q," in help_text:
@@ -450,18 +450,18 @@ def t3_08() -> None:
 @h.test_case(id="T3-09", tier=3, feature_id="#10", title="Full build_rag.py -> query_rag.py pipeline into isolated temp SQLite across 3 domains", requires=("research",))
 def t3_09() -> None:
     build_script = h.require_research_file("rag/build_rag.py")
-    help_text = h.run_cmd(["python3", str(build_script), "--help"]).stdout.lower()
+    help_text = h.run_cmd([h.PYTHON_EXE, str(build_script), "--help"]).stdout.lower()
     with h.temp_dir() as td:
         td_p = pathlib.Path(td)
         tmp_db = td_p / "isolated.sqlite"
         if "--out" in help_text:
-            proc = h.run_cmd(["python3", str(build_script), "--out", str(tmp_db)])
+            proc = h.run_cmd([h.PYTHON_EXE, str(build_script), "--out", str(tmp_db)])
         elif "--db" in help_text:
-            proc = h.run_cmd(["python3", str(build_script), "--db", str(tmp_db)])
+            proc = h.run_cmd([h.PYTHON_EXE, str(build_script), "--db", str(tmp_db)])
         else:
             copy_r = td_p / "research"
             shutil.copytree(build_script.parents[1], copy_r)
-            proc = h.run_cmd(["python3", str(copy_r / "rag" / "build_rag.py")])
+            proc = h.run_cmd([h.PYTHON_EXE, str(copy_r / "rag" / "build_rag.py")])
             tmp_db = copy_r / "rag" / "forma_print_kb.sqlite"
         assert proc.returncode == 0
         assert tmp_db.is_file() and tmp_db.stat().st_size > 0
@@ -564,11 +564,11 @@ def t3_10() -> None:
             db_file.unlink()
         assert not db_file.exists()
 
-        build_proc = h.run_cmd(["python3", str(copy_r / "rag" / "build_rag.py")])
+        build_proc = h.run_cmd([h.PYTHON_EXE, str(copy_r / "rag" / "build_rag.py")])
         assert build_proc.returncode == 0, f"build_rag.py failed: {build_proc.stdout}\n{build_proc.stderr}"
         assert db_file.is_file() and db_file.stat().st_size > 0
 
-        val_proc = h.run_cmd(["python3", str(copy_r / "scripts" / "validate_kb.py"), "--json"])
+        val_proc = h.run_cmd([h.PYTHON_EXE, str(copy_r / "scripts" / "validate_kb.py"), "--json"])
         assert val_proc.returncode == 0, f"validate_kb failed after rebuild: {val_proc.stdout}\n{val_proc.stderr}"
         report = json.loads(val_proc.stdout)
         assert report["status"] == "pass"
@@ -590,7 +590,7 @@ def t3_10() -> None:
 def t3_11() -> None:
     doc = h.require_research_file("analysis/efficiency_justification.md").read_text(encoding="utf-8")
     bench = h.require_research_file("scripts/bench_efficiency.py")
-    proc = h.run_cmd(["python3", str(bench), "--runs", "3", "--rag-runs", "3", "--json"], timeout=120.0)
+    proc = h.run_cmd([h.PYTHON_EXE, str(bench), "--runs", "3", "--rag-runs", "3", "--json"], timeout=120.0)
     assert proc.returncode == 0, f"bench_efficiency.py failed: {proc.stdout}\n{proc.stderr}"
     assert "Fable" in doc and "token" in doc.lower()
 
@@ -635,9 +635,9 @@ def t3_12() -> None:
     assert t_proc.returncode == 0
     b_proc = h.run_cmd(["cargo", "build", "--manifest-path", str(h.REPO_ROOT / "Cargo.toml"), "--release"], timeout=180.0)
     assert b_proc.returncode == 0
-    assert h.find_forma_bin().stat().st_size == h.BASELINE_SIZES["forma"]
-    assert h.find_forma_mcp_bin().stat().st_size == h.BASELINE_SIZES["forma-mcp"]
-    assert (h.REPO_ROOT / "wasm" / "forma.wasm").stat().st_size == h.BASELINE_SIZES["wasm"]
+    h.assert_binary_within_budget("forma", h.find_forma_bin())
+    h.assert_binary_within_budget("forma-mcp", h.find_forma_mcp_bin())
+    h.assert_binary_within_budget("wasm", h.REPO_ROOT / "wasm" / "forma.wasm")
     with h.McpClient([str(h.find_forma_mcp_bin())]) as mcp:
         mcp.initialize()
         tools = mcp.tools_list()

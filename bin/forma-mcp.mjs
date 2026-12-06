@@ -346,7 +346,7 @@ async function appendJournal(logPath, recSeq, tool, args, session, isError, text
       stale_export: sync.stale_export,
       images: isError ? 0 : pngs.length,
       args,
-      summary: String(text || "").split("\n")[0] || "",
+      summary: String(text ?? "").split(/\r?\n/, 1)[0] ?? "",
       text,
     };
     await appendFile(logPath, JSON.stringify(entry) + "\n", "utf-8");

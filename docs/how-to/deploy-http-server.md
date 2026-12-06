@@ -42,17 +42,31 @@ docker run --rm -p 8080:8080 -e FORMA_WORKERS=4 forma-server:0.4.5
 
 Because the container requires zero GPU and ~15 MB RAM, it deploys directly to **AWS ECS/Fargate/App Runner**, **Cloudflare Containers**, **Google Cloud Run**, **Azure Container Apps**, **Fly.io**, **Railway**, and **Render**.
 
-## Option C: Static Linux binaries & offline sandboxes (AWS Lambda, ChatGPT VM)
+## Option C: Prebuilt GitHub Releases (`server-release.yml`) & `Offline Sandbox Kit`
 
-GitHub Releases (`.github/workflows/server-release.yml`) publish static `+crt-static` Linux `musl` binaries for both **`x86_64`** and **`aarch64`** (AWS Lambda Graviton):
+GitHub Releases (`.github/workflows/server-release.yml`) publish checksum-verified native archives across Linux `musl`, macOS Apple Silicon, and Windows x64 alongside a unified `SHA256SUMS.txt` manifest:
 
-- `forma-linux-{x86_64,aarch64}-musl.tar.gz` — standalone `forma` CLI
-- `forma-server-linux-{x86_64,aarch64}-musl.tar.gz` — standalone `forma-server` HTTP worker
-- `forma-sandbox-linux-{x86_64,aarch64}.zip` — single-file offline kit (`forma` + [`sandbox/forma.py`](../../sandbox/forma.py) + `SKILL.md`)
+- **Linux static `musl` (`x86_64`, `aarch64`, including AWS Lambda Graviton):**
+  - `forma-linux-{x86_64,aarch64}-musl.tar.gz` — standalone `forma` CLI
+  - `forma-mcp-linux-{x86_64,aarch64}-musl.tar.gz` — standalone `forma-mcp` server
+  - `forma-print-linux-{x86_64,aarch64}-musl.tar.gz` — `Optional Addon`: `forma-print`
+  - `forma-server-linux-{x86_64,aarch64}-musl.tar.gz` — `Optional Addon`: `forma-server` HTTP worker
+  - `forma-sandbox-linux-{x86_64,aarch64}.zip` — Linux-only `Offline Sandbox Kit` (`forma` + [`sandbox/forma.py`](../../sandbox/forma.py) + `SKILL.md`)
+- **macOS Apple Silicon (`aarch64-apple-darwin`, ad-hoc signed):**
+  - `forma-macos-arm64.tar.gz` — `Desktop Core Bundle` (`forma` + `forma-mcp`)
+  - `forma-print-macos-arm64.tar.gz` — `Optional Addon`: `forma-print`
+  - `forma-server-macos-arm64.tar.gz` — `Optional Addon`: `forma-server` HTTP worker
+- **Windows x64 (`x86_64-pc-windows-msvc`, static CRT `+crt-static`, unsigned):**
+  - `forma-windows-x86_64.zip` — `Desktop Core Bundle` (`forma.exe` + `forma-mcp.exe`)
+  - `forma-print-windows-x86_64.zip` — `Optional Addon`: `forma-print.exe`
+  - `forma-server-windows-x86_64.zip` — `Optional Addon`: `forma-server.exe`
+- **Checksums:** `SHA256SUMS.txt` covers every published archive (verify with `sha256sum -c`, `shasum -a 256 -c`, or PowerShell `Get-FileHash -Algorithm SHA256`).
+
+Intel macOS and Windows on ARM users can run the `WASM Distribution` (`forma-3d`) or compile from source with Cargo (Option A above).
 
 For **AWS Lambda**:
-- *Node.js runtime:* `npm install forma-3d` (architecture-independent WASM, fits a 128 MB Lambda).
-- *Python runtime:* bundle `forma-sandbox-linux-{x86_64,aarch64}.zip` (or place `forma` in a Lambda Layer at `/opt/bin/forma`) and `import forma`.
+- *Node.js runtime:* `npm install forma-3d` (architecture-independent `WASM Distribution`, fits a 128 MB Lambda).
+- *Python runtime:* bundle the Linux-only `Offline Sandbox Kit` `forma-sandbox-linux-{x86_64,aarch64}.zip` (or place `forma` in a Lambda Layer at `/opt/bin/forma`) and `import forma`.
 - *Container / Custom runtime:* deploy `Dockerfile` with AWS Lambda Web Adapter (`AWS_LWA_PORT=8080`).
 
 For **agent VMs (`boat.dev`, Modal, E2B, Daytona, Colab)**: run `npx -y forma-3d`, `cargo build --release`, or the static `musl` tarball directly.

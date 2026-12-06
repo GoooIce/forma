@@ -39,7 +39,7 @@ dependencies = [
 
 [[package]]
 name = "forma-print"
-version = "0.4.2"
+version = "0.4.5"
 dependencies = [
  "forma-core",
  "forma-lang",
