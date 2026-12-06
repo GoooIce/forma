@@ -25,14 +25,83 @@ Forma replaces headless Blender's 3D mesh modeling, boolean, and studio-preview 
 - **Fast, Watertight Pure-Rust Kernel:** Double-precision polyhedral mesh kernel (watertight manifold polygons/triangles), BVH-localized booleans with automatic batch chunking & fallback for multi-hole patterns, Link-Condition coplanar mesh simplification, ring-preserving bevels, shell/solidify, crease-aware Catmull-Clark subsurf, `pipe`, `loft` (`segs` 8..128), helical `thread`, `sweep`, `text3d`, and `pattern_linear`/`pattern_radial`.
 - **Spatial Constraints, Feature Queries & Deterministic Craftsmanship Lint:** Relational placement (`| on(base)`, `| align(axis, min|center|max, val)`), BVH-accelerated 3D `clearance(a, b)`, 2D `section(part, z)` loop/area queries, deterministic `features(part)` geometric fact extraction (planes, bores/bosses, symmetry, `min`/`p01`/`med` wall thickness — cached lazily per part and available via `forma inspect <mesh>` or MCP `inspect(part=...)`), Euler genus (`g`) diagnostics, and `forma lint` / `--critique` / MCP `inspect({ lint: true })` (zero-ML-weight craftsmanship checks + pairwise assembly contact graph: `INTERSECTING`, `CONTACT`, `NEAR_GAP`, `DISJOINT`; emits 0 extra tokens on clean builds).
 - **Zero-GPU Rendering & Blueprints:** Built-in 4-view (`quad`) or single-view (`front|back|right|left|top|iso`) studio PNG renderer with branchless SSAO-lite + depth silhouettes + L1-streaming pure-Rust Deflate compression (`~20–75 KB` PNG in ~2.8 ms), plus dimensioned 1200×900 vector SVG technical blueprints (`forma draw`).
-- **Universal Import, Decimation & Export:** Pure-Rust `.glb` (glTF 2.0 Y-up), `.obj`, and `.stl` importers (`load("item.glb")`), topology-preserving QEM mesh decimation (`| decimate(0.5)`), native `.glb` (PBR + LSCM/triplanar UVs), faceted ISO 10303-21 `.step` (watertight planar-face solid; no analytic cylinders/NURBS), `.3mf`, `.stl`, `.obj`, `.svg`, `.png`, and `.blend` (via optional Blender bridge). Declare your model unit with `units("mm")` (or `forma eval --unit mm`; default metres) and `.3mf`/`.step` carry it, `.glb` is scaled to metres.
-- **Optional Headless Server (`forma-server`):** Separate opt-in HTTP/1.1 worker crate (`cargo build --release -p forma-server`, compact static binary, `< 5 MB` scratch `Dockerfile`) with zero impact on the core `forma` CLI, `forma-mcp`, or `forma-3d` npm/WASM bundle.
+- **Universal Import, Decimation & Export:** Pure-Rust `.glb` (glTF 2.0 Y-up), `.obj`, and `.stl` importers (`load("item.glb")`), topology-preserving QEM mesh decimation (`| decimate(0.5)`), native `.glb` (PBR + LSCM/triplanar UVs), faceted ISO 10303-21 `.step` (watertight planar-face solid; no analytic cylinders/NURBS), `.3mf`, `.stl`, `.obj`, `.svg`, `.png`, and `.blend` (via optional Blender `Companion App` bridge with macOS and Windows auto-discovery). Declare your model unit with `units("mm")` (or `forma eval --unit mm`; default metres) and `.3mf`/`.step` carry it, `.glb` is scaled to metres.
+- **Prebuilt Cross-Platform Releases & Optional Addons:** Unified GitHub Releases ship prebuilt `Desktop Core Bundle` archives (`forma` + `forma-mcp`) for macOS Apple Silicon and Windows x64 (static CRT, no Visual C++ Redistributable required), static `musl` archives for Linux (`x86_64` and `aarch64`), `SHA256SUMS.txt` checksums, and opt-in `Optional Addon` archives — `forma-print` (3D printing printability auditing & multi-color `.3mf`) and `forma-server` (HTTP/1.1 worker, `< 5 MB` scratch `Dockerfile`) — with zero footprint added to core installs or the `WASM Distribution`.
 
 ---
 
 ## Quickstart
 
-### Option 1 — Zero-Install via npm (Cross-Platform WASM)
+### Option 1 — Prebuilt Native Binaries (`Desktop Core Bundle` & Linux `musl`)
+
+Download checksum-verified native executables directly from [GitHub Releases](https://github.com/wrong-nebula/forma/releases/latest) — no Rust toolchain, no Visual C++ Redistributable, and no remote installer script required:
+
+| Platform | Core Archive | Optional Addons (`forma-print`, `forma-server`) | Notes |
+|---|---|---|---|
+| **macOS Apple Silicon** (`arm64`) | `forma-macos-arm64.tar.gz` (`Desktop Core Bundle`: `forma` + `forma-mcp`) | `forma-print-macos-arm64.tar.gz`, `forma-server-macos-arm64.tar.gz` | Ad-hoc signed (`aarch64-apple-darwin`) |
+| **Windows x64** (`x86_64`) | `forma-windows-x86_64.zip` (`Desktop Core Bundle`: `forma.exe` + `forma-mcp.exe`) | `forma-print-windows-x86_64.zip`, `forma-server-windows-x86_64.zip` | Static MSVC CRT (`+crt-static`, unsigned) |
+| **Linux static `musl`** (`x86_64`, `aarch64`) | `forma-linux-{arch}-musl.tar.gz`, `forma-mcp-linux-{arch}-musl.tar.gz` | `forma-print-linux-{arch}-musl.tar.gz`, `forma-server-linux-{arch}-musl.tar.gz` | Plus Linux-only `Offline Sandbox Kit` (`forma-sandbox-linux-{arch}.zip`) |
+| **Checksums** | `SHA256SUMS.txt` | Covered in `SHA256SUMS.txt` | Verify before extracting |
+
+> **Intel macOS (`x86_64`) & Windows on ARM (`arm64`):** Prebuilt native archives target macOS Apple Silicon, Windows x64, and Linux `musl`. Use Option 2 (`WASM Distribution`: `npx -y forma-3d`) or Option 3 (build from source with Cargo).
+
+**macOS Apple Silicon (`curl` + `shasum -a 256` + `tar`):**
+
+```bash
+BASE="https://github.com/wrong-nebula/forma/releases/latest/download"
+curl -fLO "$BASE/forma-macos-arm64.tar.gz"
+curl -fLO "$BASE/SHA256SUMS.txt"
+grep ' forma-macos-arm64\.tar\.gz$' SHA256SUMS.txt | shasum -a 256 -c -
+
+mkdir -p "$HOME/.local/bin"
+tar -xzf forma-macos-arm64.tar.gz -C "$HOME/.local/bin"
+"$HOME/.local/bin/forma" --version
+```
+
+**Windows x64 PowerShell (`Invoke-WebRequest` + `Get-FileHash` + `Expand-Archive`):**
+
+```powershell
+$base = "https://github.com/wrong-nebula/forma/releases/latest/download"
+$archive = "forma-windows-x86_64.zip"
+Invoke-WebRequest "$base/$archive" -OutFile $archive
+Invoke-WebRequest "$base/SHA256SUMS.txt" -OutFile SHA256SUMS.txt
+
+$match = Select-String -Path SHA256SUMS.txt -Pattern "\s$([regex]::Escape($archive))$"
+if (-not $match) { throw "Missing checksum entry for $archive" }
+$expected = ($match.Line.Trim() -split '\s+')[0].ToLower()
+$actual = (Get-FileHash -Path $archive -Algorithm SHA256).Hash.ToLower()
+if ($actual -ne $expected) { throw "SHA-256 mismatch: expected $expected, got $actual" }
+
+$dest = Join-Path $env:LOCALAPPDATA "forma"
+Expand-Archive -Path $archive -DestinationPath $dest -Force
+& (Join-Path $dest "forma.exe") --version
+```
+
+**Linux static `musl` (`curl` + `sha256sum` + `tar`):**
+
+```bash
+ARCH=$(uname -m) # x86_64 or aarch64
+BASE="https://github.com/wrong-nebula/forma/releases/latest/download"
+curl -fLO "$BASE/forma-linux-${ARCH}-musl.tar.gz"
+curl -fLO "$BASE/forma-mcp-linux-${ARCH}-musl.tar.gz"
+curl -fLO "$BASE/SHA256SUMS.txt"
+grep -E " (forma|forma-mcp)-linux-${ARCH}-musl\.tar\.gz$" SHA256SUMS.txt | sha256sum -c -
+
+mkdir -p "$HOME/.local/bin"
+tar -xzf "forma-linux-${ARCH}-musl.tar.gz" -C "$HOME/.local/bin"
+tar -xzf "forma-mcp-linux-${ARCH}-musl.tar.gz" -C "$HOME/.local/bin"
+"$HOME/.local/bin/forma" --version
+```
+
+> **OS trust notes (Gatekeeper & SmartScreen):** Forma's prebuilt binaries are not commercially notarized or Authenticode-signed in this phase (macOS uses the Apple linker's ad-hoc signature; Windows ships unsigned). Downloading with `curl` or PowerShell `Invoke-WebRequest` avoids browser quarantine and Mark-of-the-Web flags. If you download an archive through a web browser, verify it against `SHA256SUMS.txt` first, then allow execution safely:
+> - **macOS Gatekeeper:** Clear quarantine on the verified binaries (`xattr -d com.apple.quarantine "$HOME/.local/bin/forma" "$HOME/.local/bin/forma-mcp"`) or approve via **System Settings → Privacy & Security → Open Anyway**.
+> - **Windows SmartScreen:** Unblock the verified archive before extracting (`Unblock-File -Path .\forma-windows-x86_64.zip`) or select **More info → Run anyway** if SmartScreen prompts.
+
+To install an `Optional Addon` (`forma-print` or `forma-server`), substitute its archive name from the table above using the same download, `SHA256SUMS.txt` check, and extract commands.
+
+### Option 2 — Zero-Install `WASM Distribution` via npm (`forma-3d`)
+
+Works across macOS (Apple Silicon & Intel), Windows (x64 & ARM), Linux, Node.js 18+, browsers, and edge runtimes:
 
 ```bash
 npx -y forma-3d eval --strict --out flange.glb --render flange.png --draw flange.svg <<'EOF'
@@ -44,12 +113,13 @@ section(flange, 0.0)
 EOF
 ```
 
-### Option 2 — Build Native Rust Binary (~1.7–1.8 MB)
+### Option 3 — Build Native Rust Binary from Source (~1.7–1.8 MB)
 
 ```bash
 git clone https://github.com/wrong-nebula/forma.git
 cd forma
 cargo build --release
+# Optional addons: cargo build --release -p forma-print -p forma-server
 ./target/release/forma eval --strict --out flange.glb --render flange.png --draw flange.svg <<'EOF'
 flange = box(4, 2, 0.4)
   | mat("brushed_steel", color=(0.55, 0.68, 0.85), metallic=0.9, roughness=0.25)
@@ -89,12 +159,40 @@ Available engines include Forma for geometry and CAD export, [Hullyeah](https://
 
 Add Forma's MCP server (4 tools: `eval`, `inspect`, `tx`, `export` — **900 `o200k` tokens** total, with fused `eval(out=[])`, batched `export(paths=[])`, named `view`, `inspect(part/lint)`, delta-first `observe()`, staleness `sync:`, and opt-in `--log` JSONL session journaling across native & WASM) to any MCP client:
 
+**Native binary (recommended on Windows, macOS Apple Silicon, and Linux):**
+
+```json
+{
+  "mcpServers": {
+    "forma": {
+      "command": "C:\\Users\\user\\AppData\\Local\\forma\\forma-mcp.exe"
+    }
+  }
+}
+```
+*(On macOS/Linux, point `"command"` at `"/Users/user/.local/bin/forma-mcp"` or `"/home/user/.local/bin/forma-mcp"`.)*
+
+**Zero-install `WASM Distribution` (`forma-3d`):**
+
 ```json
 {
   "mcpServers": {
     "forma": {
       "command": "npx",
       "args": ["-y", "-p", "forma-3d", "forma-3d-mcp"]
+    }
+  }
+}
+```
+
+On Windows, prefer the native `forma-mcp.exe` path above; if you use the `WASM Distribution` in a Windows MCP host that does not resolve npm's `npx.cmd` shim directly, wrap `npx` via `cmd /c`:
+
+```json
+{
+  "mcpServers": {
+    "forma": {
+      "command": "cmd",
+      "args": ["/c", "npx", "-y", "-p", "forma-3d", "forma-3d-mcp"]
     }
   }
 }
@@ -136,14 +234,15 @@ const png = await renderPng(`flange = box(4, 2, 0.4) | cut(cyl(0.5, 1))`, 512);
 
 ## Where Forma Runs (Edge, Cloud, Agent VMs & Air-Gapped Sandboxes)
 
-Because `wasm/forma.wasm` is a **~0.8 MB zero-import WebAssembly module** (zero WASI, zero top-level `node:*` imports) and the static Linux builds are **~1.3 MB LTO `musl` binaries** (no GPU, ~6–14 MB RAM), Forma runs almost anywhere:
+Because `wasm/forma.wasm` is a **~0.8 MB zero-import WebAssembly module** (zero WASI, zero top-level `node:*` imports) and native releases ship for **macOS Apple Silicon**, **Windows x64** (static CRT), and **Linux `musl`** (`x86_64` & `aarch64`, no GPU, ~6–14 MB RAM), Forma runs almost anywhere:
 
 | Environment | Providers / Runtimes | How to Run |
 |---|---|---|
+| **Desktops & Workstations** | macOS Apple Silicon, Windows x64, Linux (`x86_64` & `aarch64`); Intel macOS & Windows ARM | Prebuilt `Desktop Core Bundle` (`forma-macos-arm64.tar.gz`, `forma-windows-x86_64.zip`), Linux `musl` archives, `WASM Distribution` (`forma-3d`), or `cargo build --release` |
 | **Edge & Browsers** | Cloudflare Workers, Vercel Edge, Netlify Edge, Deno Deploy, Supabase Edge Functions, Fastly Compute, Chrome/Safari/Firefox | Zero-boilerplate on Cloudflare Workers (`workerd` auto-imports `forma.wasm`); `forma-3d/edge` + `forma-3d/forma.wasm` (or `fetch()`) everywhere else |
 | **Serverless & Containers** | AWS Lambda (`x86_64` & Graviton `aarch64`), ECS/Fargate, App Runner, Cloudflare Containers, Google Cloud Run, Fly.io, Azure, Railway, Render | `npm install forma-3d` on Node runtimes, static `musl` binary, or the `< 5 MB` `FROM scratch` [`Dockerfile`](Dockerfile) (`forma-server`) |
 | **Agent VMs & Notebooks** | `boat.dev`, Modal, E2B, Daytona, Google Colab, Kaggle, Codespaces, Gitpod | `npx -y forma-3d`, `cargo build --release`, or static Linux binary |
-| **No-Network Sandboxes** | ChatGPT VM (Code Interpreter / Custom GPTs), air-gapped AWS Lambda & containers | Upload `forma-sandbox-linux-x86_64.zip` from GitHub Releases (static `forma` + zero-dep [`sandbox/forma.py`](sandbox/forma.py) + `SKILL.md`) |
+| **No-Network Sandboxes (Linux-only)** | ChatGPT VM (Code Interpreter / Custom GPTs), air-gapped AWS Lambda & containers | Upload the Linux-only `Offline Sandbox Kit` (`forma-sandbox-linux-{x86_64,aarch64}.zip`) from GitHub Releases (static `forma` + zero-dep [`sandbox/forma.py`](sandbox/forma.py) + `SKILL.md`) |
 
 ### Cloudflare Workers / Edge / Browsers
 
@@ -172,9 +271,9 @@ import { loadForma } from "forma-3d/edge";
 const engine = await loadForma(fetch("/forma.wasm"));
 ```
 
-### No-Network Sandboxes (ChatGPT VM & AWS Lambda Python)
+### No-Network Sandboxes (Linux-only: ChatGPT VM & AWS Lambda Python)
 
-GitHub Releases include static `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` binaries (`forma` CLI and `forma-server`) plus a single-file offline kit (`forma-sandbox-linux-x86_64.zip` containing `forma`, [`sandbox/forma.py`](sandbox/forma.py), and `SKILL.md`). `sandbox/forma.py` automatically copies the binary to `/tmp/forma` with `chmod +x` when mounted on a `noexec` volume (such as `/mnt/data` in ChatGPT's VM):
+GitHub Releases include static `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` binaries (`forma`, `forma-mcp`, `forma-print`, and `forma-server`) plus the Linux-only `Offline Sandbox Kit` (`forma-sandbox-linux-x86_64.zip` and `forma-sandbox-linux-aarch64.zip`, containing `forma`, [`sandbox/forma.py`](sandbox/forma.py), and `SKILL.md`). `sandbox/forma.py` automatically copies the binary to `/tmp/forma` with `chmod +x` when mounted on a `noexec` volume (such as `/mnt/data` in ChatGPT's VM):
 
 ```python
 import sys, zipfile

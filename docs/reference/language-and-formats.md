@@ -8,6 +8,7 @@ Authoritative specification for Forma's two modeling dialects, semantic selector
 - **Default unit**: `1.0` equals one meter (`Unit::Meter`) unless overridden by `units("...")`, `--unit`, JS `{ unit }`, or HTTP `unit`.
 - **Export target**: The last assigned or modified part exports by default unless a specific `part` or multi-part `scene` export/render (`scene: true` / `--scene` for `.glb`, `.blend`, `.obj`, `.3mf`, `.stl`, `.step`, `.png`, or `.svg`) is requested.
 - **Variables & scope**: Scalar variables persist across stateful `eval` calls (such as MCP sessions) and roll back with `tx`. Mesh variables prefixed with `_` (for example `_tmp = ...`) stay local to the script and do not pollute `scene.parts` or `scene: true` exports. Use `del("name")` to delete a named part from `scene.parts`.
+- **String literals, file paths & line endings**: `Forma-Pipe` string literals (`"..."` and `'...'`) are **raw** — backslashes are preserved verbatim with no escape-sequence decoding, so pasted Windows paths like `load("C:\temp\part.obj")` do not corrupt `\t` or `\n`. Use forward slashes (`/`, e.g. `load("assets/part.glb")` or `load("C:/Users/user/models/part.obj")`) for portable cross-platform `Forma-Pipe` scripts. Backslash line continuations outside strings support both Unix LF (`\\\n`) and Windows CRLF (`\\\r\n`).
 - **Transactional rollback**: Every `eval_script` call pushes an undo snapshot before execution and restores geometry, scalar variables, and `Scene.unit` if any statement fails or violates strict invariants.
 
 ## Dialects
@@ -102,4 +103,4 @@ Query via `forma spec --topic <name>`, `npx forma-3d spec --topic <name>`, `GET 
 | Wavefront OBJ | `.obj` | Import + Export | Raw model units (format has no unit field) | Polygons/triangles; supports multi-object `o <name>` `--scene` / `scene: true`. |
 | PNG preview | `.png` | Export | Scale-invariant framed view | Pure-Rust software rasterizer (4-view `quad` default; single views on native CLI); supports `--scene` / `scene: true` to render all named parts together with materials. |
 | SVG blueprint | `.svg` | Export | Dimensioned in model units | 3-view orthographic engineering drawing; supports `--scene` / `scene: true` for multi-part scenes. |
-| Blender file | `.blend` | Export (CLI & MCP) | Scaled to meters via glTF bridge | Invokes local Blender (`BLENDER_BIN` or `blender` on `PATH`); supports `--scene` / `scene: true`. |
+| Blender file | `.blend` | Export (CLI & MCP) | Scaled to meters via glTF bridge | Invokes local Blender `Companion App` (`BLENDER_BIN`, `blender` on `PATH`, macOS `/Applications/Blender.app/Contents/MacOS/Blender`, or Windows `%ProgramFiles%\Blender Foundation\Blender *\blender.exe` highest version first); supports `--scene` / `scene: true`. |
