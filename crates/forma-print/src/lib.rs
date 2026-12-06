@@ -747,6 +747,14 @@ fn looks_like_obj(text: &str) -> bool {
     has_v || has_f
 }
 
+fn has_windows_drive_prefix(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+}
+
 fn looks_like_file_path(input: &str) -> bool {
     let trimmed = input.trim();
     if trimmed.is_empty()
@@ -769,10 +777,17 @@ fn looks_like_file_path(input: &str) -> bool {
         || trimmed.starts_with("./")
         || trimmed.starts_with("../")
         || trimmed.starts_with("~/")
+        || has_windows_drive_prefix(trimmed)
+        || trimmed.starts_with(r"\\")
+        || trimmed.starts_with(r".\")
+        || trimmed.starts_with(r"..\")
+        || trimmed.starts_with(r"~\")
     {
         return true;
     }
-    trimmed.contains('/') && !trimmed.contains('(') && !trimmed.contains('=')
+    (trimmed.contains('/') || trimmed.contains('\\'))
+        && !trimmed.contains('(')
+        && !trimmed.contains('=')
 }
 
 pub fn load_input_path(path_or_stdin: &str) -> Result<LoadedInput> {
@@ -959,5 +974,78 @@ mod tests {
             loaded.resolve_units_and_scale(UnitMode::Meters, None),
             Err(PrintError::InvalidMesh(_))
         ));
+    }
+
+    #[test]
+    fn test_windows_and_posix_path_classification_without_inline_regression() {
+        for path in [
+            r"C:\models\part.forma",
+            "C:/models/part.stl",
+            r"d:\Program Files (x86)\CAD\part=1",
+            "D:/Program Files (x86)/CAD/part=1",
+            r"\\server\share\part.obj",
+            r"\\server\share\dir (1)\part=2",
+            r".\part.forma",
+            r".\dir (1)\missing",
+            r"..\models\part.stl",
+            r"..\dir=1\missing",
+            r"~\models\part (1)",
+            r"models\missing",
+            r"models\sub\part.txt",
+            "/tmp/part.forma",
+            "./part.stl",
+            "../part.obj",
+            "~/part.glb",
+            "models/missing",
+        ] {
+            assert!(
+                looks_like_file_path(path),
+                "expected '{path}' to be classified as a file path"
+            );
+        }
+
+        for inline in [
+            "p = box(0.02, 0.02, 0.02, z0=0)",
+            r#"p = load("C:\models\part.obj")"#,
+            r#"load("C:\models\part.stl")"#,
+            r#"box(0.02, 0.02, 0.02, z0=0) # C:\models\part.stl"#,
+            "p = box(0.02, 0.02, 0.02) \\\r\n| move(0.01, 0, 0)",
+            "a = box(1/2, 1, 1)",
+            r"models\box(1)",
+            r"models\part=1",
+        ] {
+            assert!(
+                !looks_like_file_path(inline),
+                "expected '{inline}' to be classified as inline Forma-Pipe, not a file path"
+            );
+        }
+
+        // Public seam: missing Windows paths containing '(' or '=' must return Io, not Lang.
+        for missing in [
+            r"C:\models\part.forma",
+            "C:/models/part.stl",
+            r"C:\Program Files (x86)\part=1",
+            "C:/Program Files (x86)/part=1",
+            r"\\server\share\part.obj",
+            r"\\server\share\dir (1)\part=2",
+            r".\part.forma",
+            r".\dir (1)\missing",
+            r"..\models\part.stl",
+            r"..\dir=1\missing",
+            r"models\missing",
+        ] {
+            let err = load_input_or_inline(missing)
+                .expect_err(&format!("missing path '{missing}' must fail"));
+            assert!(
+                matches!(err, PrintError::Io(_)),
+                "expected PrintError::Io for missing Windows path '{missing}', got: {err:?}"
+            );
+        }
+
+        // Public seam: inline Forma-Pipe referencing a Windows path comment still evaluates.
+        let inline_ok =
+            load_input_or_inline(r"box(0.02, 0.02, 0.02, z0=0) # save as C:\models\part.stl")
+                .expect("inline script with Windows path comment should load");
+        assert!(inline_ok.is_forma_source);
     }
 }
