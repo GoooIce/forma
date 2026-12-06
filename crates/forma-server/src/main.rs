@@ -111,10 +111,14 @@ fn parse_args() -> Config {
                 workers = args[i + 1].parse().unwrap_or(default_workers).clamp(1, 64);
                 i += 2;
             }
+            "-V" | "--version" => {
+                println!("forma-server {VERSION}");
+                std::process::exit(0);
+            }
             "-h" | "--help" => {
                 println!(
                     "forma-server {VERSION} — headless pure-Rust 3D HTTP microservice\n\
-                     USAGE: forma-server [--bind 127.0.0.1:8080] [--workers 4]\n\
+                     USAGE: forma-server [--bind 127.0.0.1:8080] [--workers 4] [--version] [--help]\n\
                      ENDPOINTS:\n\
                        GET  /health\n\
                        GET  /spec[?dialect=compact|gbnf=1|topic=deform|curves|uv|remesh|scene]\n\
