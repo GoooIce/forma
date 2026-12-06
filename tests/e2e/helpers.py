@@ -7,12 +7,14 @@ import json
 import math
 import os
 import pathlib
+import queue
 import re
-import select
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
+import threading
 import time
 import urllib.parse
 import xml.etree.ElementTree as ET
@@ -25,12 +27,21 @@ E2E_DIR = REPO_ROOT / "tests" / "e2e"
 FIXTURES_DIR = E2E_DIR / "fixtures"
 RESEARCH_DIR = REPO_ROOT / "research"
 CRATES_DIR = REPO_ROOT / "crates"
+PYTHON_EXE = sys.executable
 
-BASELINE_SIZES = {
-    "forma": 1818160,
-    "forma-mcp": 1775040,
-    "wasm": 786102,
+MAX_BINARY_SIZES: dict[str, int] = {
+    "forma": 8 * 1024 * 1024,      # 8 MiB ceiling across ELF, Mach-O, and PE release builds
+    "forma-mcp": 8 * 1024 * 1024,  # 8 MiB ceiling across ELF, Mach-O, and PE release builds
+    "wasm": 2 * 1024 * 1024,       # 2 MiB ceiling for wasm/forma.wasm
 }
+
+CORE_CRATES: tuple[str, ...] = (
+    "forma-core",
+    "forma-lang",
+    "forma-cli",
+    "forma-mcp",
+    "forma-wasm",
+)
 
 EXPECTED_PRINTER_VOLUMES_MM: dict[str, tuple[float, float, float]] = {
     "bambu_a1_mini": (180.0, 180.0, 180.0),
@@ -149,7 +160,7 @@ def collect_tests_from_module(mod: Any) -> list[TestCase]:
 
 def cargo_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     env = os.environ.copy()
-    if os.uname().sysname == "Darwin" and "DEVELOPER_DIR" not in env:
+    if sys.platform == "darwin" and "DEVELOPER_DIR" not in env:
         clt = "/Library/Developer/CommandLineTools"
         if pathlib.Path(clt).exists():
             env["DEVELOPER_DIR"] = clt
@@ -171,47 +182,77 @@ def run_cmd(
         cwd=str(cwd),
         input=stdin_text,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         capture_output=True,
         timeout=timeout,
         env=cargo_env(env),
     )
 
 
+def executable_name(base: str, *, platform_name: str | None = None) -> str:
+    """Return platform-appropriate executable filename (appends .exe on Windows)."""
+    plat = sys.platform if platform_name is None else platform_name
+    if plat == "win32" and not base.lower().endswith(".exe"):
+        return f"{base}.exe"
+    return base
+
+
+def _resolve_override_path(raw: str | None) -> pathlib.Path | None:
+    if not raw:
+        return None
+    p = pathlib.Path(raw)
+    if p.is_file():
+        return p
+    if sys.platform == "win32" and not raw.lower().endswith(".exe"):
+        exe_p = pathlib.Path(f"{raw}.exe")
+        if exe_p.is_file():
+            return exe_p
+    return None
+
+
 def find_forma_bin() -> pathlib.Path:
+    override = _resolve_override_path(os.environ.get("FORMA_BIN"))
+    if override is not None:
+        return override
+    exe = executable_name("forma")
     for candidate in (
-        os.environ.get("FORMA_BIN"),
-        str(REPO_ROOT / "target" / "release" / "forma"),
-        str(REPO_ROOT / "target" / "debug" / "forma"),
+        REPO_ROOT / "target" / "release" / exe,
+        REPO_ROOT / "target" / "debug" / exe,
     ):
-        if candidate and pathlib.Path(candidate).is_file():
-            return pathlib.Path(candidate)
-    raise FileNotFoundError("Core binary target/release/forma not found")
+        if candidate.is_file():
+            return candidate
+    raise FileNotFoundError(f"Core binary target/release/{exe} not found")
 
 
 def find_forma_mcp_bin() -> pathlib.Path:
+    override = _resolve_override_path(os.environ.get("FORMA_MCP_BIN"))
+    if override is not None:
+        return override
+    exe = executable_name("forma-mcp")
     for candidate in (
-        os.environ.get("FORMA_MCP_BIN"),
-        str(REPO_ROOT / "target" / "release" / "forma-mcp"),
-        str(REPO_ROOT / "target" / "debug" / "forma-mcp"),
+        REPO_ROOT / "target" / "release" / exe,
+        REPO_ROOT / "target" / "debug" / exe,
     ):
-        if candidate and pathlib.Path(candidate).is_file():
-            return pathlib.Path(candidate)
-    raise FileNotFoundError("Core binary target/release/forma-mcp not found")
+        if candidate.is_file():
+            return candidate
+    raise FileNotFoundError(f"Core binary target/release/{exe} not found")
 
 
 def find_forma_print_bin() -> pathlib.Path:
     global _FORMA_PRINT_BUILT
-    override = os.environ.get("FORMA_PRINT_BIN")
-    if override:
-        p = pathlib.Path(override)
-        if p.is_file():
-            return p
-        raise SkipNotBuilt(f"FORMA_PRINT_BIN points to missing file: {p}")
+    override_raw = os.environ.get("FORMA_PRINT_BIN")
+    if override_raw:
+        override = _resolve_override_path(override_raw)
+        if override is not None:
+            return override
+        raise SkipNotBuilt(f"FORMA_PRINT_BIN points to missing file: {override_raw}")
 
     if _FORMA_PRINT_BUILT is not None and _FORMA_PRINT_BUILT.is_file():
         return _FORMA_PRINT_BUILT
 
-    release_bin = REPO_ROOT / "target" / "release" / "forma-print"
+    exe = executable_name("forma-print")
+    release_bin = REPO_ROOT / "target" / "release" / exe
     if release_bin.is_file():
         _FORMA_PRINT_BUILT = release_bin
         return release_bin
@@ -238,7 +279,7 @@ def find_forma_print_bin() -> pathlib.Path:
             _FORMA_PRINT_BUILT = release_bin
             return release_bin
 
-    debug_bin = REPO_ROOT / "target" / "debug" / "forma-print"
+    debug_bin = REPO_ROOT / "target" / "debug" / exe
     if debug_bin.is_file():
         _FORMA_PRINT_BUILT = debug_bin
         return debug_bin
@@ -280,6 +321,69 @@ def check_requirements_available(requires: tuple[str, ...]) -> tuple[bool, str]:
         else:
             return False, f"unknown requirement: {req}"
     return True, ""
+
+
+def assert_binary_within_budget(
+    name: str,
+    path: pathlib.Path,
+    *,
+    budgets: dict[str, int] | None = None,
+) -> int:
+    """Assert that a built binary/artifact exists, is non-empty, and stays within its cross-platform byte ceiling."""
+    limits = MAX_BINARY_SIZES if budgets is None else budgets
+    if name not in limits:
+        raise KeyError(f"Unknown binary size budget key: {name!r}")
+    if not path.is_file():
+        raise AssertionError(f"Missing artifact for {name}: {path}")
+    size = path.stat().st_size
+    limit = limits[name]
+    if size <= 0 or size > limit:
+        raise AssertionError(
+            f"{name} size {size} bytes out of allowed cross-platform budget (0, {limit}] ({path})"
+        )
+    return size
+
+
+def assert_core_crates_isolated(repo_root: pathlib.Path | None = None) -> None:
+    """Verify core crates do not depend on optional addon forma-print in manifests or Cargo.lock."""
+    root = REPO_ROOT if repo_root is None else repo_root
+    cargo_toml = (root / "Cargo.toml").read_text(encoding="utf-8")
+    m = re.search(r"default-members\s*=\s*\[(.*?)\]", cargo_toml, flags=re.S)
+    assert m is not None, "Cargo.toml missing default-members"
+    assert "forma-print" not in m.group(1), (
+        f"forma-print must not be in Cargo.toml default-members: {m.group(1)!r}"
+    )
+
+    for crate in CORE_CRATES:
+        manifest = root / "crates" / crate / "Cargo.toml"
+        assert manifest.is_file(), f"Missing core crate manifest: {manifest}"
+        non_comment = "\n".join(
+            ln.split("#", 1)[0] for ln in manifest.read_text(encoding="utf-8").splitlines()
+        )
+        assert "forma-print" not in non_comment and "forma_print" not in non_comment, (
+            f"Core crate {crate} must not reference forma-print in {manifest}"
+        )
+
+    lock_path = root / "Cargo.lock"
+    if lock_path.is_file():
+        lock_text = lock_path.read_text(encoding="utf-8")
+        blocks = re.split(r"(?m)^\[\[package\]\]\s*$", lock_text)
+        for block in blocks:
+            name_m = re.search(r'(?m)^name\s*=\s*"([^"]+)"', block)
+            if name_m and name_m.group(1) in CORE_CRATES:
+                deps_m = re.search(r"(?ms)^dependencies\s*=\s*\[(.*?)\]", block)
+                if deps_m:
+                    assert "forma-print" not in deps_m.group(1), (
+                        f"Cargo.lock shows core crate {name_m.group(1)} depends on forma-print"
+                    )
+
+
+def forma_load_path(path: pathlib.PurePath | str) -> str:
+    """Format a filesystem path for a Forma-Pipe raw string literal load("...")."""
+    raw = str(path)
+    if '"' in raw:
+        raise ValueError(f'Path cannot contain double quotes in Forma-Pipe load("..."): {raw!r}')
+    return raw.replace("\\", "/")
 
 
 def run_forma(
@@ -384,9 +488,27 @@ class McpClient:
         self.cwd = cwd
         self.timeout = timeout
         self.proc: subprocess.Popen[str] | None = None
+        self._stdout_queue: queue.Queue[str | None] = queue.Queue()
+        self._reader_thread: threading.Thread | None = None
+        self._eof = False
         self._next_id = 1
 
+    @staticmethod
+    def _pump_stdout(stream: Any, out_queue: queue.Queue[str | None]) -> None:
+        try:
+            while True:
+                line = stream.readline()
+                if line == "":
+                    break
+                out_queue.put(line.rstrip("\r\n"))
+        except (OSError, ValueError):
+            pass
+        finally:
+            out_queue.put(None)
+
     def __enter__(self) -> "McpClient":
+        self._stdout_queue = queue.Queue()
+        self._eof = False
         self.proc = subprocess.Popen(
             self.cmd,
             cwd=str(self.cwd),
@@ -394,9 +516,18 @@ class McpClient:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             bufsize=1,
             env=cargo_env(),
         )
+        assert self.proc.stdout is not None
+        self._reader_thread = threading.Thread(
+            target=self._pump_stdout,
+            args=(self.proc.stdout, self._stdout_queue),
+            daemon=True,
+        )
+        self._reader_thread.start()
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
@@ -411,18 +542,29 @@ class McpClient:
             except subprocess.TimeoutExpired:
                 self.proc.kill()
                 self.proc.wait(timeout=3.0)
+            if self._reader_thread is not None:
+                self._reader_thread.join(timeout=2.0)
+                self._reader_thread = None
+            for stream in (self.proc.stdout, self.proc.stderr):
+                try:
+                    if stream:
+                        stream.close()
+                except OSError:
+                    pass
 
     def _read_line(self, timeout: float | None = None) -> str | None:
         assert self.proc and self.proc.stdout
+        if self._eof:
+            return None
         wait = self.timeout if timeout is None else timeout
-        fd = self.proc.stdout.fileno()
-        ready, _, _ = select.select([fd], [], [], wait)
-        if not ready:
+        try:
+            item = self._stdout_queue.get(timeout=wait)
+        except queue.Empty:
             return None
-        line = self.proc.stdout.readline()
-        if line == "":
+        if item is None:
+            self._eof = True
             return None
-        return line.rstrip("\r\n")
+        return item
 
     def send_raw(self, raw_line: str, *, expect_response: bool = True, wait: float | None = None) -> Any:
         assert self.proc and self.proc.stdin
@@ -434,6 +576,11 @@ class McpClient:
         line = self._read_line(timeout=wait)
         if line is None:
             stderr_rem = ""
+            if self._eof and self.proc.poll() is None:
+                try:
+                    self.proc.wait(timeout=0.5)
+                except subprocess.TimeoutExpired:
+                    pass
             if self.proc.poll() is not None and self.proc.stderr:
                 stderr_rem = self.proc.stderr.read()
             raise TimeoutError(

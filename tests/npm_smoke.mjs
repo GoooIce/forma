@@ -27,6 +27,17 @@ try {
   assert.ok(specPipe.includes("Forma-Pipe"), "specPipe contains Forma-Pipe");
   const gbnf = await getSpec({ gbnf: true });
   assert.ok(/root\s+::=/.test(gbnf), "gbnf contains root rule");
+  const repoGbnf = readFileSync(join(ROOT, "grammar", "forma_pipe.gbnf"), "utf-8");
+  assert.equal(
+    gbnf.replace(/\r\n/g, "\n"),
+    repoGbnf.replace(/\r\n/g, "\n"),
+    "WASM embedded GBNF grammar must stay in sync with grammar/forma_pipe.gbnf"
+  );
+  assert.match(
+    gbnf,
+    /^string\s+::=\s+"\\"" \[\^"\\r\\n\]\* "\\"" \| "'" \[\^'\\r\\n\]\* "'"$/m,
+    "WASM GBNF string rule must allow raw backslashes per ADR-0002"
+  );
   const deformTopic = await getSpecTopic("deform");
   assert.ok(deformTopic.includes("solidify"), "specTopic(deform) includes solidify");
 
@@ -40,6 +51,28 @@ section(flange, 0.0)
   const obs = await evalPipe(flangeCode, { strict: true });
   assert.equal(obs.ok, true);
   assert.ok(obs.text.includes("WT=ok") && obs.text.includes("NM=0"), obs.text);
+
+  // CRLF line continuations (`\\\r\n`) and raw Windows-backslash string literals (ADR-0002)
+  const lfContinuationCode = [
+    "w = 2 + \\",
+    "  2",
+    "part = box(\\",
+    "  w, 2, 0.4) \\",
+    '  | mat("C:\\temp\\steel", color=(0.55, 0.68, 0.85))',
+    "  | cut(cyl(0.5, 1.0))",
+    "",
+  ].join("\n");
+  const crlfContinuationCode = lfContinuationCode.replace(/\n/g, "\r\n");
+  const lfObs = await evalPipe(lfContinuationCode, { strict: true });
+  const crlfObs = await evalPipe(crlfContinuationCode, { strict: true });
+  assert.equal(crlfObs.ok, true, crlfObs.text);
+  assert.ok(crlfObs.text.includes("WT=ok") && crlfObs.text.includes("NM=0"), crlfObs.text);
+  const stripTiming = (t) => t.replace(/\[\d+(?:\.\d+)?ms\]/, "[Xms]");
+  assert.equal(
+    stripTiming(crlfObs.text),
+    stripTiming(lfObs.text),
+    "WASM eval must produce identical results for CRLF and LF line continuations"
+  );
 
   for (const fmt of ["glb", "step", "3mf", "stl", "obj"]) {
     const bytes = await exportMesh(flangeCode, fmt, { strict: true });
