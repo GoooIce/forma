@@ -1,311 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseWorkflowYaml } from "./lib/workflow_yaml.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(__dirname, "..");
 const WORKFLOW_PATH = join(ROOT, ".github", "workflows", "server-release.yml");
 const RAW_YAML = readFileSync(WORKFLOW_PATH, "utf8");
-
-/**
- * Minimal, strict YAML parser covering the GitHub Actions workflow subset:
- * block mappings/sequences, flow sequences/mappings, quoted/unquoted scalars,
- * comments, and literal/folded block scalars (|, |-, |+, >, >-, >+).
- */
-function parseWorkflowYaml(source) {
-  const lines = source.replace(/\r\n/g, "\n").split("\n");
-  let idx = 0;
-
-  function countIndent(line) {
-    let n = 0;
-    while (n < line.length && line[n] === " ") n += 1;
-    if (line[n] === "\t") {
-      throw new SyntaxError(`Tabs are not allowed for indentation in YAML (line ${idx + 1})`);
-    }
-    return n;
-  }
-
-  function skipEmptyAndComments() {
-    while (idx < lines.length) {
-      const trimmed = lines[idx].trim();
-      if (trimmed === "" || trimmed.startsWith("#")) {
-        idx += 1;
-      } else {
-        break;
-      }
-    }
-  }
-
-  function stripInlineComment(raw) {
-    let quote = null;
-    for (let i = 0; i < raw.length; i += 1) {
-      const ch = raw[i];
-      if (quote === '"') {
-        if (ch === "\\") {
-          i += 1;
-        } else if (ch === '"') {
-          quote = null;
-        }
-      } else if (quote === "'") {
-        if (ch === "'" && raw[i + 1] === "'") {
-          i += 1;
-        } else if (ch === "'") {
-          quote = null;
-        }
-      } else {
-        if (ch === '"' || ch === "'") {
-          quote = ch;
-        } else if (ch === "#" && (i === 0 || raw[i - 1] === " " || raw[i - 1] === "\t")) {
-          return raw.slice(0, i).trimEnd();
-        }
-      }
-    }
-    return raw.trimEnd();
-  }
-
-  function splitFlowItems(inner) {
-    const items = [];
-    let cur = "";
-    let depth = 0;
-    let quote = null;
-    for (let i = 0; i < inner.length; i += 1) {
-      const ch = inner[i];
-      if (quote === '"') {
-        cur += ch;
-        if (ch === "\\" && i + 1 < inner.length) {
-          i += 1;
-          cur += inner[i];
-        } else if (ch === '"') {
-          quote = null;
-        }
-      } else if (quote === "'") {
-        cur += ch;
-        if (ch === "'" && inner[i + 1] === "'") {
-          i += 1;
-          cur += inner[i];
-        } else if (ch === "'") {
-          quote = null;
-        }
-      } else {
-        if (ch === '"' || ch === "'") {
-          quote = ch;
-          cur += ch;
-        } else if (ch === "[" || ch === "{") {
-          depth += 1;
-          cur += ch;
-        } else if (ch === "]" || ch === "}") {
-          depth -= 1;
-          cur += ch;
-        } else if (ch === "," && depth === 0) {
-          items.push(cur.trim());
-          cur = "";
-        } else {
-          cur += ch;
-        }
-      }
-    }
-    if (cur.trim() !== "") items.push(cur.trim());
-    return items;
-  }
-
-  function findColonIndex(text) {
-    let quote = null;
-    let depth = 0;
-    for (let i = 0; i < text.length; i += 1) {
-      const ch = text[i];
-      if (quote === '"') {
-        if (ch === "\\") i += 1;
-        else if (ch === '"') quote = null;
-      } else if (quote === "'") {
-        if (ch === "'" && text[i + 1] === "'") i += 1;
-        else if (ch === "'") quote = null;
-      } else {
-        if (ch === '"' || ch === "'") quote = ch;
-        else if (ch === "[" || ch === "{") depth += 1;
-        else if (ch === "]" || ch === "}") depth -= 1;
-        else if (ch === ":" && depth === 0) {
-          const next = text[i + 1];
-          if (next === undefined || next === " " || next === "\t") {
-            return i;
-          }
-        }
-      }
-    }
-    return -1;
-  }
-
-  function parseScalar(rawValue) {
-    const val = stripInlineComment(rawValue).trim();
-    if (val === "" || val === "null" || val === "~") return null;
-    if (val === "true") return true;
-    if (val === "false") return false;
-    if (/^-?\d+(\.\d+)?$/.test(val)) return Number(val);
-    if (val.startsWith('"') && val.endsWith('"') && val.length >= 2) {
-      return JSON.parse(val);
-    }
-    if (val.startsWith("'") && val.endsWith("'") && val.length >= 2) {
-      return val.slice(1, -1).replace(/''/g, "'");
-    }
-    if (val.startsWith("[") && val.endsWith("]")) {
-      const inner = val.slice(1, -1).trim();
-      if (!inner) return [];
-      return splitFlowItems(inner).map((item) => parseScalar(item));
-    }
-    if (val.startsWith("{") && val.endsWith("}")) {
-      const inner = val.slice(1, -1).trim();
-      const obj = {};
-      if (!inner) return obj;
-      for (const entry of splitFlowItems(inner)) {
-        const colon = findColonIndex(entry);
-        if (colon === -1) throw new SyntaxError(`Invalid flow mapping entry: ${entry}`);
-        const key = String(parseScalar(entry.slice(0, colon)));
-        obj[key] = parseScalar(entry.slice(colon + 1));
-      }
-      return obj;
-    }
-    return val;
-  }
-
-  function parseBlockScalar(parentIndent, header) {
-    const folded = header.startsWith(">");
-    const chomp = header.includes("-") ? "strip" : header.includes("+") ? "keep" : "clip";
-    const collected = [];
-    let blockIndent = null;
-
-    while (idx < lines.length) {
-      const line = lines[idx];
-      if (line.trim() === "") {
-        collected.push("");
-        idx += 1;
-        continue;
-      }
-      const indent = countIndent(line);
-      if (indent <= parentIndent) break;
-      if (blockIndent === null) blockIndent = indent;
-      if (indent < blockIndent) break;
-      collected.push(line.slice(blockIndent));
-      idx += 1;
-    }
-
-    let trailingBlanks = 0;
-    while (collected.length > 0 && collected[collected.length - 1] === "") {
-      collected.pop();
-      trailingBlanks += 1;
-    }
-
-    let text = folded ? collected.join(" ") : collected.join("\n");
-    if (chomp === "keep") {
-      text += "\n".repeat(trailingBlanks + (collected.length > 0 ? 1 : 0));
-    } else if (chomp === "clip" && collected.length > 0) {
-      text += "\n";
-    }
-    return text;
-  }
-
-  function parseNode(minIndent) {
-    skipEmptyAndComments();
-    if (idx >= lines.length) return null;
-    const indent = countIndent(lines[idx]);
-    if (indent < minIndent) return null;
-    const content = lines[idx].slice(indent);
-    if (content === "-" || content.startsWith("- ")) {
-      return parseSequence(indent);
-    }
-    return parseMapping(indent);
-  }
-
-  function parseSequence(seqIndent) {
-    const arr = [];
-    while (idx < lines.length) {
-      skipEmptyAndComments();
-      if (idx >= lines.length) break;
-      const indent = countIndent(lines[idx]);
-      if (indent !== seqIndent) break;
-      const content = lines[idx].slice(indent);
-      if (!(content === "-" || content.startsWith("- "))) break;
-
-      const rest = content.slice(1).trimStart();
-      const itemIndent = indent + (content.length - rest.length);
-      idx += 1;
-
-      if (rest === "" || rest.startsWith("#")) {
-        arr.push(parseNode(seqIndent + 1));
-        continue;
-      }
-
-      if (/^[|>][+-]?$/.test(stripInlineComment(rest).trim())) {
-        arr.push(parseBlockScalar(seqIndent, stripInlineComment(rest).trim()));
-        continue;
-      }
-
-      const colon = findColonIndex(rest);
-      if (colon !== -1) {
-        const obj = {};
-        const key = String(parseScalar(rest.slice(0, colon)));
-        const valPart = rest.slice(colon + 1).trim();
-        obj[key] = parseKeyValue(valPart, itemIndent);
-        parseMappingInto(obj, itemIndent);
-        arr.push(obj);
-      } else {
-        arr.push(parseScalar(rest));
-      }
-    }
-    return arr;
-  }
-
-  function parseKeyValue(valPart, keyIndent) {
-    const cleaned = stripInlineComment(valPart).trim();
-    if (cleaned === "") {
-      skipEmptyAndComments();
-      if (idx >= lines.length) return null;
-      const nextIndent = countIndent(lines[idx]);
-      if (nextIndent > keyIndent) {
-        return parseNode(nextIndent);
-      }
-      if (nextIndent === keyIndent && lines[idx].slice(nextIndent).startsWith("- ")) {
-        return parseSequence(nextIndent);
-      }
-      return null;
-    }
-    if (/^[|>][+-]?$/.test(cleaned)) {
-      return parseBlockScalar(keyIndent, cleaned);
-    }
-    return parseScalar(cleaned);
-  }
-
-  function parseMappingInto(obj, mapIndent) {
-    while (idx < lines.length) {
-      skipEmptyAndComments();
-      if (idx >= lines.length) break;
-      const indent = countIndent(lines[idx]);
-      if (indent !== mapIndent) break;
-      const content = lines[idx].slice(indent);
-      if (content === "-" || content.startsWith("- ")) break;
-      const colon = findColonIndex(content);
-      if (colon === -1) {
-        throw new SyntaxError(`Expected mapping entry at line ${idx + 1}: ${lines[idx]}`);
-      }
-      const key = String(parseScalar(content.slice(0, colon)));
-      const valPart = content.slice(colon + 1).trim();
-      idx += 1;
-      obj[key] = parseKeyValue(valPart, mapIndent);
-    }
-  }
-
-  function parseMapping(mapIndent) {
-    const obj = {};
-    parseMappingInto(obj, mapIndent);
-    return obj;
-  }
-
-  const root = parseNode(0);
-  skipEmptyAndComments();
-  assert.equal(idx, lines.length, `Unparsed trailing YAML at line ${idx + 1}: ${lines[idx]}`);
-  return root;
-}
 
 const workflow = parseWorkflowYaml(RAW_YAML);
 
@@ -384,7 +88,7 @@ test("implements exact ADR-0001 target matrix across Linux musl, macOS Apple Sil
     "build-macos must not pass +crt-static"
   );
 
-  // Windows x64 only (x86_64-pc-windows-msvc) with static MSVC CRT
+  // Windows x64 only (x86_64-pc-windows-msvc) with static MSVC CRT via CARGO_ENCODED_RUSTFLAGS
   const windowsJob = jobs["build-windows"];
   assert.ok(windowsJob, "expected build-windows job");
   assert.equal(windowsJob["runs-on"], "windows-latest");
@@ -393,10 +97,24 @@ test("implements exact ADR-0001 target matrix across Linux musl, macOS Apple Sil
     windowsText.includes("x86_64-pc-windows-msvc"),
     "build-windows must target x86_64-pc-windows-msvc"
   );
+  const windowsBuildStep = (windowsJob.steps ?? []).find(
+    (s) => typeof s.run === "string" && s.run.includes("cargo build")
+  );
+  assert.ok(windowsBuildStep, "build-windows must contain a cargo build step");
   assert.ok(
-    stepEnvsText(windowsJob).includes("-C target-feature=+crt-static") ||
-      stepRunsText(windowsJob).includes("-C target-feature=+crt-static"),
-    "build-windows must compile with -C target-feature=+crt-static"
+    windowsBuildStep.run.includes("$PSNativeCommandUseErrorActionPreference = $true"),
+    "build-windows cargo build step must enable $PSNativeCommandUseErrorActionPreference = $true"
+  );
+  assert.ok(
+    windowsBuildStep.run.includes("CARGO_ENCODED_RUSTFLAGS") &&
+      windowsBuildStep.run.includes("target-feature=+crt-static") &&
+      (/0x1f/i.test(windowsBuildStep.run) || windowsBuildStep.run.includes("`u{1f}")),
+    "build-windows cargo build step must set CARGO_ENCODED_RUSTFLAGS joined with U+001F including +crt-static"
+  );
+  assert.ok(
+    !Object.prototype.hasOwnProperty.call(windowsBuildStep.env ?? {}, "RUSTFLAGS") &&
+      !/\$env:RUSTFLAGS\s*=/.test(windowsBuildStep.run),
+    "build-windows cargo build step must not rely on space-delimited RUSTFLAGS"
   );
 
   // Every build job uses static-release profile, --locked, path-prefix remapping, and all 4 crates
@@ -540,27 +258,21 @@ test("runs pre-upload linkage/architecture checks and extracted-archive smoke te
     return steps[smokeIdx];
   }
 
-  function assertCommonBinarySmokes(runText, jobName) {
-    assert.ok(runText.includes("eval --strict"), `${jobName} smoke must run forma eval --strict`);
+  const verifyScript = join(ROOT, "scripts", "verify_release_archives.py");
+  assert.ok(existsSync(verifyScript), "shared smoke verifier scripts/verify_release_archives.py must exist");
+
+  function assertSharedVerifierInvoked(runText, jobName) {
     assert.ok(
-      runText.includes("--out") && runText.includes("--render"),
-      `${jobName} smoke must exercise export (--out) and render (--render)`
+      runText.includes("scripts/verify_release_archives.py"),
+      `${jobName} smoke step must invoke shared scripts/verify_release_archives.py`
     );
     assert.ok(
-      runText.includes("initialize") && runText.includes("tools/list"),
-      `${jobName} smoke must probe forma-mcp stdio initialize + tools/list`
-    );
-    assert.ok(
-      runText.includes("forma-print") && runText.includes("profiles --json"),
-      `${jobName} smoke must run forma-print --version and profiles --json`
-    );
-    assert.ok(
-      runText.includes("forma-server") && runText.includes("--version"),
-      `${jobName} smoke must run forma-server --version`
+      runText.includes("--bin-dir"),
+      `${jobName} smoke step must pass --bin-dir to scripts/verify_release_archives.py`
     );
   }
 
-  // Linux x86_64: ldd static check + extracted archives + Offline Sandbox Kit Python smoke
+  // Linux x86_64: ldd static check + extracted archives + shared smoke verifier with Offline Sandbox Kit
   const linuxSmoke = findSmokeBeforeUpload(
     "build-linux",
     (s) => typeof s.run === "string" && s.run.includes("ldd")
@@ -572,13 +284,13 @@ test("runs pre-upload linkage/architecture checks and extracted-archive smoke te
     assert.ok(linuxSmoke.run.includes(bin), `Linux smoke must verify ${bin}`);
   }
   assert.ok(
-    linuxSmoke.run.includes("forma-sandbox-linux-x86_64.zip") &&
-      linuxSmoke.run.includes("import forma"),
-    "Linux smoke must verify the Offline Sandbox Kit zip via Python"
+    linuxSmoke.run.includes("--sandbox-zip") &&
+      linuxSmoke.run.includes("forma-sandbox-linux-x86_64.zip"),
+    "Linux smoke must verify the Offline Sandbox Kit zip via --sandbox-zip"
   );
-  assertCommonBinarySmokes(linuxSmoke.run, "build-linux");
+  assertSharedVerifierInvoked(linuxSmoke.run, "build-linux");
 
-  // macOS arm64: file arm64 + otool -L + codesign + extracted archives
+  // macOS arm64: file arm64 + otool -L + codesign + extracted archives + shared smoke verifier
   const macosSmoke = findSmokeBeforeUpload(
     "build-macos",
     (s) => typeof s.run === "string" && s.run.includes("otool -L")
@@ -593,9 +305,9 @@ test("runs pre-upload linkage/architecture checks and extracted-archive smoke te
       macosSmoke.run.includes("forma-server-macos-arm64.tar.gz"),
     "macOS smoke must extract all three macOS archives"
   );
-  assertCommonBinarySmokes(macosSmoke.run, "build-macos");
+  assertSharedVerifierInvoked(macosSmoke.run, "build-macos");
 
-  // Windows x64: Expand-Archive + PE import/dumpbin check rejecting VCRUNTIME140.dll & MSVCP140.dll + all 4 exes
+  // Windows x64: Expand-Archive + PE import check rejecting VCRUNTIME140.dll & MSVCP140.dll + shared smoke verifier
   const windowsSmoke = findSmokeBeforeUpload(
     "build-windows",
     (s) => typeof s.run === "string" && s.run.includes("VCRUNTIME140.dll")
@@ -615,7 +327,7 @@ test("runs pre-upload linkage/architecture checks and extracted-archive smoke te
     windowsSmoke.run.includes("0x8664") || /dumpbin/i.test(windowsSmoke.run),
     "Windows smoke must inspect PE imports/headers (PE parser or dumpbin)"
   );
-  assertCommonBinarySmokes(windowsSmoke.run, "build-windows");
+  assertSharedVerifierInvoked(windowsSmoke.run, "build-windows");
 });
 
 test("aggregates all 16 archives in a single publish-release job, generates & verifies sorted SHA256SUMS.txt, and publishes atomically", () => {

@@ -36,9 +36,23 @@ export function buildWasmEnv(baseEnv = process.env, homeDir = homedir()) {
   return env;
 }
 
-export function runBuildWasm({ root = ROOT, baseEnv = process.env, homeDir = homedir() } = {}) {
+export function isWasmOptRequired(env = process.env) {
+  if (env?.FORMA_REQUIRE_WASM_OPT === "1") {
+    return true;
+  }
+  const ci = typeof env?.CI === "string" ? env.CI.trim().toLowerCase() : "";
+  return ci.length > 0 && ci !== "0" && ci !== "false";
+}
+
+export function runBuildWasm({
+  root = ROOT,
+  baseEnv = process.env,
+  homeDir = homedir(),
+  spawn = spawnSync,
+  stderr = (msg) => console.error(msg),
+} = {}) {
   const env = buildWasmEnv(baseEnv, homeDir);
-  const cargo = spawnSync(
+  const cargo = spawn(
     "cargo",
     [
       "build",
@@ -53,11 +67,11 @@ export function runBuildWasm({ root = ROOT, baseEnv = process.env, homeDir = hom
     { cwd: root, env, stdio: "inherit" }
   );
   if (cargo.error) {
-    console.error(`ERR: failed to invoke cargo: ${cargo.error.message}`);
-    process.exit(1);
+    stderr(`ERR: failed to invoke cargo: ${cargo.error.message}`);
+    return 1;
   }
   if (cargo.status !== 0) {
-    process.exit(cargo.status ?? 1);
+    return typeof cargo.status === "number" && cargo.status !== 0 ? cargo.status : 1;
   }
 
   const targetDir = env.CARGO_TARGET_DIR ? resolve(root, env.CARGO_TARGET_DIR) : join(root, "target");
@@ -65,11 +79,10 @@ export function runBuildWasm({ root = ROOT, baseEnv = process.env, homeDir = hom
   const wasmDir = join(root, "wasm");
   const wasmOut = join(wasmDir, "forma.wasm");
   mkdirSync(wasmDir, { recursive: true });
-  copyFileSync(wasmSrc, wasmOut);
 
   const wasmOptTmp = join(wasmDir, "forma.wasm.opt.tmp");
   try {
-    const opt = spawnSync(
+    const opt = spawn(
       "wasm-opt",
       [
         "-Oz",
@@ -77,7 +90,7 @@ export function runBuildWasm({ root = ROOT, baseEnv = process.env, homeDir = hom
         "--enable-sign-ext",
         "--enable-mutable-globals",
         "--enable-nontrapping-float-to-int",
-        wasmOut,
+        wasmSrc,
         "-o",
         wasmOptTmp,
       ],
@@ -85,15 +98,29 @@ export function runBuildWasm({ root = ROOT, baseEnv = process.env, homeDir = hom
     );
     if (opt.error) {
       if (opt.error.code === "ENOENT") {
-        console.error("NOTE: wasm-opt not found in PATH; skipping optional optimization.");
-      } else {
-        console.error(`NOTE: wasm-opt could not run (${opt.error.message}); keeping unoptimized wasm/forma.wasm.`);
+        if (isWasmOptRequired(env)) {
+          stderr(
+            "ERR: wasm-opt not found in PATH (required when CI is set or FORMA_REQUIRE_WASM_OPT=1); install Binaryen."
+          );
+          return 1;
+        }
+        stderr("NOTE: wasm-opt not found in PATH; skipping optional optimization.");
+        copyFileSync(wasmSrc, wasmOut);
+        return 0;
       }
-    } else if (opt.status === 0) {
-      copyFileSync(wasmOptTmp, wasmOut);
-    } else {
-      console.error(`NOTE: wasm-opt exited with status ${opt.status}; keeping unoptimized wasm/forma.wasm.`);
+      stderr(`ERR: failed to execute wasm-opt (${opt.error.code ?? "error"}): ${opt.error.message}`);
+      return 1;
     }
+    if (opt.status === 0) {
+      copyFileSync(wasmOptTmp, wasmOut);
+      return 0;
+    }
+    if (opt.signal) {
+      stderr(`ERR: wasm-opt terminated by signal ${opt.signal}.`);
+      return 1;
+    }
+    stderr(`ERR: wasm-opt exited with status ${opt.status}.`);
+    return typeof opt.status === "number" && opt.status !== 0 ? opt.status : 1;
   } finally {
     rmSync(wasmOptTmp, { force: true });
   }
@@ -108,5 +135,8 @@ function sameFile(a, b) {
 }
 
 if (process.argv[1] && sameFile(process.argv[1], fileURLToPath(import.meta.url))) {
-  runBuildWasm();
+  const status = runBuildWasm();
+  if (status !== 0) {
+    process.exit(status);
+  }
 }
