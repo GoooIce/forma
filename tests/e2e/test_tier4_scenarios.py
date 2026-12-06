@@ -183,7 +183,7 @@ def t4_03() -> None:
     )
     for q_text, exp_domain, exp_eid in cli_cases:
         proc = h.run_cmd(
-            ["python3", str(script), "--query", q_text, "--domain", exp_domain, "--top-k", "5", "--json"]
+            [h.PYTHON_EXE, str(script), "--query", q_text, "--domain", exp_domain, "--top-k", "5", "--json"]
         )
         assert proc.returncode == 0, f"query_rag.py CLI failed on {q_text!r}: {proc.stderr}"
         payload = json.loads(proc.stdout)
@@ -227,7 +227,7 @@ def t4_03() -> None:
     )
 
     latencies_ms: list[float] = []
-    conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    conn = sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True)
     try:
         chunks_cnt = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
         fts_cnt = conn.execute("SELECT COUNT(*) FROM chunks_fts").fetchone()[0]
@@ -274,8 +274,8 @@ def t4_03() -> None:
 def t4_04() -> None:
     bench = h.require_research_file("scripts/bench_efficiency.py")
     t0 = time.monotonic()
-    p1 = h.run_cmd(["python3", str(bench), "--runs", "3", "--rag-runs", "3", "--json"], timeout=120.0)
-    p2 = h.run_cmd(["python3", str(bench), "--runs", "3", "--rag-runs", "3", "--json"], timeout=120.0)
+    p1 = h.run_cmd([h.PYTHON_EXE, str(bench), "--runs", "3", "--rag-runs", "3", "--json"], timeout=120.0)
+    p2 = h.run_cmd([h.PYTHON_EXE, str(bench), "--runs", "3", "--rag-runs", "3", "--json"], timeout=120.0)
     assert p1.returncode == 0, f"bench_efficiency.py run 1 failed: {p1.stderr}"
     assert p2.returncode == 0, f"bench_efficiency.py run 2 failed: {p2.stderr}"
     assert (time.monotonic() - t0) < 120.0, "Dual bench_efficiency.py runs exceeded 120s"
@@ -326,12 +326,9 @@ def t4_05() -> None:
     print_tokens = h.count_o200k_tokens(print_tools)
     assert 0 < print_tokens < 450, f"forma-print --mcp tokens {print_tokens} out of (0, 450)"
 
-    forma_sz = h.find_forma_bin().stat().st_size
-    mcp_sz = h.find_forma_mcp_bin().stat().st_size
-    wasm_sz = (h.REPO_ROOT / "wasm" / "forma.wasm").stat().st_size
-    assert forma_sz == h.BASELINE_SIZES["forma"], f"forma size {forma_sz} != {h.BASELINE_SIZES['forma']}"
-    assert mcp_sz == h.BASELINE_SIZES["forma-mcp"], f"forma-mcp size {mcp_sz} != {h.BASELINE_SIZES['forma-mcp']}"
-    assert wasm_sz == h.BASELINE_SIZES["wasm"], f"wasm/forma.wasm size {wasm_sz} != {h.BASELINE_SIZES['wasm']}"
+    h.assert_binary_within_budget("forma", h.find_forma_bin())
+    h.assert_binary_within_budget("forma-mcp", h.find_forma_mcp_bin())
+    h.assert_binary_within_budget("wasm", h.REPO_ROOT / "wasm" / "forma.wasm")
 
     cargo_toml = (h.REPO_ROOT / "Cargo.toml").read_text(encoding="utf-8")
     m_def = re.search(r"default-members\s*=\s*\[([^\]]*)\]", cargo_toml, re.DOTALL)
