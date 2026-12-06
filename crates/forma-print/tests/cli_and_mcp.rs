@@ -92,6 +92,56 @@ fn zip_entry_names(zip_bytes: &[u8]) -> Vec<String> {
     out
 }
 
+fn workspace_package_version() -> String {
+    let manifest_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml");
+    let content = std::fs::read_to_string(&manifest_path).expect("read workspace Cargo.toml");
+    let mut in_workspace_package = false;
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.starts_with('[') {
+            in_workspace_package = line == "[workspace.package]";
+            continue;
+        }
+        if in_workspace_package {
+            if let Some(rest) = line.strip_prefix("version") {
+                let rest = rest.trim_start();
+                if let Some(rest) = rest.strip_prefix('=') {
+                    let val = rest.trim();
+                    if let Some(stripped) = val.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+                        return stripped.to_string();
+                    }
+                }
+            }
+        }
+    }
+    panic!(
+        "could not find [workspace.package] version in {}",
+        manifest_path.display()
+    );
+}
+
+#[test]
+fn test_cli_and_mcp_version_matches_workspace_version() {
+    let expected = workspace_package_version();
+
+    let ver = run_cli(&["--version"], None);
+    assert_eq!(ver.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&ver.stdout).trim(),
+        format!("forma-print {expected}")
+    );
+
+    let init = forma_print::mcp::handle_jsonrpc_value(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": { "protocolVersion": "2024-11-05" }
+    }))
+    .expect("initialize response");
+    assert_eq!(init["result"]["serverInfo"]["name"], "forma-print-mcp");
+    assert_eq!(init["result"]["serverInfo"]["version"], expected);
+}
+
 #[test]
 fn test_cli_help_version_and_usage_errors() {
     let help = run_cli(&["--help"], None);
@@ -640,7 +690,21 @@ fn test_mcp_stdio_all_4_tools_and_protocol_boundaries() {
     assert_eq!(empty_name["id"], 202);
     assert_eq!(empty_name["error"]["code"], -32602);
 
-    for missing_path in ["box(1,1,1).stl", "/nonexistent/part=1.stl"] {
+    for missing_path in [
+        "box(1,1,1).stl",
+        "/nonexistent/part=1.stl",
+        r"C:\models\part.forma",
+        "C:/models/part.stl",
+        r"C:\Program Files (x86)\part=1",
+        "C:/Program Files (x86)/part=1",
+        r"\\server\share\part.obj",
+        r"\\server\share\dir (1)\part=2",
+        r".\part.forma",
+        r".\dir (1)\missing",
+        r"..\models\part.stl",
+        r"..\dir=1\missing",
+        r"models\missing",
+    ] {
         let r = send_and_read(
             &mut stdin,
             &mut reader,
@@ -656,7 +720,9 @@ fn test_mcp_stdio_all_4_tools_and_protocol_boundaries() {
             .to_string(),
         );
         assert_eq!(r["result"]["isError"], true);
-        let msg = r["result"]["content"][0]["text"].as_str().unwrap();
+        let msg = r["result"]["content"][0]["text"]
+            .as_str()
+            .expect("error message text");
         assert!(
             msg.contains("I/O error"),
             "expected I/O error for '{missing_path}', got: {msg}"

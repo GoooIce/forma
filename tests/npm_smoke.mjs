@@ -14,6 +14,8 @@ import {
   getSpec as getEdgeSpec,
   getSpecTopic as getEdgeSpecTopic,
 } from "../lib/edge.mjs";
+import { splitLines, firstLine, parseJsonLines } from "../bin/jsonl.mjs";
+import { buildWasmEnv } from "../scripts/build_wasm.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(__dirname, "..");
@@ -323,6 +325,27 @@ section(flange, 0.0)
   assert.ok(docsReadme.includes("five smoke-tested `Forma-Pipe` recipes"), "docs/README.md recipe count matches SKILL.md");
   const pkgJson = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf-8"));
   assert.ok(pkgJson.files.includes("docs/"), "package.json files must include docs/ so llms.txt links resolve");
+  const buildWasmScript = pkgJson.scripts?.["build:wasm"] ?? "";
+  assert.ok(
+    buildWasmScript.startsWith("node ") &&
+      !/\bRUSTFLAGS=|\bcommand -v\b|\bmkdir -p\b|>\/dev\/null/.test(buildWasmScript),
+    `package.json build:wasm script must be cross-platform (no bash-only syntax), got: ${buildWasmScript}`
+  );
+  const winEnv = buildWasmEnv({ RUSTFLAGS: "-C lto=yes" }, "C:\\Users\\user\\sub dir");
+  assert.equal(winEnv.RUSTFLAGS, undefined);
+  assert.equal(
+    winEnv.CARGO_ENCODED_RUSTFLAGS,
+    "-C\x1flto=yes\x1f--remap-path-prefix=C:\\Users\\user\\sub dir=/home"
+  );
+  const encodedEnv = buildWasmEnv(
+    { CARGO_ENCODED_RUSTFLAGS: "--cfg\x1ffoo" },
+    "/Users/user"
+  );
+  assert.equal(
+    encodedEnv.CARGO_ENCODED_RUSTFLAGS,
+    "--cfg\x1ffoo\x1f--remap-path-prefix=/Users/user=/home"
+  );
+  assert.equal(buildWasmEnv({}, "").CARGO_ENCODED_RUSTFLAGS, undefined);
   const llmsTxt = readFileSync(join(ROOT, "llms.txt"), "utf-8");
   const docsLinks = [...llmsTxt.matchAll(/\]\((docs\/[^)]+)\)/g)].map((m) => m[1]);
   assert.ok(docsLinks.length >= 6, "llms.txt links docs/ pages");
@@ -385,7 +408,7 @@ section(flange, 0.0)
     child.on("error", reject);
     child.on("close", (code) => {
       if (code !== 0) return reject(new Error(`MCP exited ${code}: ${err}`));
-      resolve(out.trim().split("\n").map((l) => JSON.parse(l)));
+      resolve(parseJsonLines(out));
     });
     child.stdin.write(requests.map((r) => JSON.stringify(r)).join("\n") + "\n");
     child.stdin.end();
@@ -437,12 +460,63 @@ section(flange, 0.0)
   assert.equal(mcpResponses[11].result.isError, true);
   const partialText = mcpResponses[11].result.content[0].text;
   assert.ok(partialText.includes("- extra:") && partialText.includes("failed after eval succeeded (scene at r"), partialText);
-  // Verify JSONL session journal
-  const journal = readFileSync(mcpLog, "utf-8").trim().split("\n").map((l) => JSON.parse(l));
+  // Verify JSONL session journal (LF & CRLF-tolerant parsing)
+  const journalRaw = readFileSync(mcpLog, "utf-8");
+  const journal = parseJsonLines(journalRaw);
   assert.equal(journal.length, 10);
   assert.equal(journal[0].rec, "r1");
   assert.equal(journal[4].stale_render, true);
   assert.equal(journal[5].stale_render, false);
+  assert.deepEqual(
+    parseJsonLines(journalRaw.replace(/\r?\n/g, "\r\n") + "\r\n"),
+    journal,
+    "JSONL journal parser must produce identical records for CRLF and LF"
+  );
+  assert.deepEqual(splitLines("a\r\nb\nc\r\n"), ["a", "b", "c", ""]);
+  assert.equal(firstLine("first\r\nsecond"), "first");
+
+  // Verify CRLF-delimited MCP stdin, CRLF subprocess stdout/JSONL parsing, and CRLF-safe journal summary
+  const crlfLog = join(tmp, "mcp-crlf.jsonl");
+  const crlfRequests = [
+    { jsonrpc: "2.0", id: 1, method: "initialize", params: {} },
+    {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: { name: "eval", arguments: { code: "a = box(1,1,1)\r\nb = cyl(0.5, 1, at=(3,0,0))\r\n", strict: true } },
+    },
+    {
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: { name: "bad_tool\r\nsecond_line", arguments: {} },
+    },
+  ];
+  const crlfStdout = await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [join(ROOT, "bin", "forma-mcp.mjs"), "--log", crlfLog], {
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let out = "";
+    let err = "";
+    child.stdout.on("data", (d) => (out += d.toString()));
+    child.stderr.on("data", (d) => (err += d.toString()));
+    child.on("error", reject);
+    child.on("close", (code) => {
+      if (code !== 0) return reject(new Error(`CRLF MCP exited ${code}: ${err}`));
+      resolve(out);
+    });
+    child.stdin.write(crlfRequests.map((r) => JSON.stringify(r)).join("\r\n") + "\r\n");
+    child.stdin.end();
+  });
+  const crlfResps = parseJsonLines(crlfStdout.replace(/\r?\n/g, "\r\n"));
+  assert.equal(crlfResps.length, 3);
+  assert.equal(crlfResps[1].result.isError, false);
+  assert.equal(crlfResps[2].result.isError, true);
+  const crlfJournalRaw = readFileSync(crlfLog, "utf-8");
+  const crlfJournal = parseJsonLines(crlfJournalRaw.replace(/\r?\n/g, "\r\n"));
+  assert.equal(crlfJournal.length, 2);
+  assert.equal(crlfJournal[1].summary, "ERR: unknown tool 'bad_tool");
+  assert.ok(!crlfJournal[1].summary.includes("\r"), "journal summary must not contain trailing CR");
   console.log("PASS 5/5: MCP stdio server bin/forma-mcp.mjs (fused eval+out, auto-lint, inline hints, batch paths[], view, inspect(part+features), delta-first, staleness, --log)");
 } finally {
   rmSync(tmp, { recursive: true, force: true });
