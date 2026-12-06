@@ -8,12 +8,23 @@ Forma is a ~1.7 MB native (~0.8 MB WASM) pure-Rust headless 3D polyhedral modeli
 
 `forma-mcp` is a stateful stdio JSON-RPC 2.0 server with **4 tools** totaling **~1,000 `o200k` tokens** (including the compact `Forma-Pipe` syntax spec and advertised topic ops), with full Native ↔ WASM (`forma-3d-mcp`) parity, automatic zero-token-when-clean lint on `eval`, and optional `--log <path>` / `FORMA_MCP_LOG` JSONL session journaling.
 
-Build the binary once:
+Download a checksum-verified prebuilt native release from [GitHub Releases](https://github.com/wrong-nebula/forma/releases/latest) (`Desktop Core Bundle`: `forma-macos-arm64.tar.gz` on macOS Apple Silicon or static-CRT `forma-windows-x86_64.zip` on Windows x64; `forma-linux-{arch}-musl.tar.gz` + `forma-mcp-linux-{arch}-musl.tar.gz` on Linux; verify against `SHA256SUMS.txt` — see [`README.md`](README.md) for OS commands and Gatekeeper/SmartScreen notes), use the zero-install `WASM Distribution` (`forma-3d`, also recommended on Intel macOS and Windows on ARM), or build from source:
 ```bash
 cargo build --release
 ```
 
-Add to your MCP client config (Claude Code, Cursor, Codex, Antigravity, etc.) — either zero-install via npm (`forma-3d`) or pointing directly at the compiled native binary:
+Add to your MCP client config (Claude Code, Cursor, Codex, Antigravity, etc.). On Windows, prefer the native `forma-mcp.exe` path:
+```json
+{
+  "mcpServers": {
+    "forma": {
+      "command": "C:\\Users\\user\\AppData\\Local\\forma\\forma-mcp.exe"
+    }
+  }
+}
+```
+
+Or use the zero-install `WASM Distribution` (`forma-3d`):
 ```json
 {
   "mcpServers": {
@@ -24,6 +35,7 @@ Add to your MCP client config (Claude Code, Cursor, Codex, Antigravity, etc.) �
   }
 }
 ```
+*(For Windows MCP hosts that use the `WASM Distribution` and do not resolve npm's `npx.cmd` shim directly, set `"command": "cmd"` and `"args": ["/c", "npx", "-y", "-p", "forma-3d", "forma-3d-mcp"]`.)*
 
 > Also see [`docs/agent-setup.md`](docs/agent-setup.md) for an agent-driven interactive setup runbook and [`SKILL.md`](SKILL.md) for a compact, drop-in Agent Skill file ready for LLM skill loaders.
 
@@ -98,7 +110,8 @@ forma spec --gbnf > forma_pipe.gbnf
 - **Meshing spur gears:** `gear(z, module=m, h=h, bore=...)` places tooth 0 on `+X`; position a mating gear at center distance `m * (z1 + z2) / 2` and rotate it around Z by `180 / z2` degrees when `z2` is even (`0` degrees when `z2` is odd).
 - **Sharp revolved/mechanical subsurf:** Use `subsurf(1, crease=true)` if you want smooth curvature without shrinking sharp rims.
 - **Multi-part scenes & translucency:** Always pass `--scene` (CLI) or `scene: true` (MCP) when exporting/rendering scripts with multiple named parts — never boolean-merge separate objects just to export them together (`--scene` supports `.glb`, `.blend`, `.obj`, `.3mf`, `.stl`, `.step`, `.png`, `.svg`). For steam, glass, water, or lamps, use `mat(..., color=(r,g,b[,a]), alpha=, transmission=, ior=, emissive=(r,g,b), emissive_strength=, double_sided=)` (colors are display sRGB and automatically converted to linear RGB in `.glb`).
-- **Exporting for downstream tools:** Use `.glb` for web/Blender/Three.js (glTF 2.0 Y-up, sRGB→linear PBR materials + `alphaMode: "BLEND"` + `KHR_materials_transmission`/`emissive_strength` + LSCM/triplanar UVs; pass `--scene` / `scene: true` for multi-part scenes), faceted `.step` (watertight planar-face ISO 10303-21 solid; supports multi-solid `--scene`), `.3mf`/`.stl` for 3D printing (model in mm? start the script with `units("mm")` so `.3mf`/`.step` declare millimetres; `.3mf` supports multi-object `--scene`; `.stl`/`.obj` have no unit field and keep model units; `.obj` supports multi-object `o <name>` `--scene`), `.svg` for dimensioned blueprints (supports `--scene` / `scene: true`), and `.blend` via Blender bridge.
+- **Portable file paths in `load(...)`:** `Forma-Pipe` string literals are raw (backslashes are preserved verbatim with no escape decoding), so pasted Windows paths like `load("C:\temp\part.obj")` stay intact; prefer forward slashes (`/`, e.g. `load("assets/part.glb")`) for scripts shared across macOS, Linux, and Windows.
+- **Exporting for downstream tools:** Use `.glb` for web/Blender/Three.js (glTF 2.0 Y-up, sRGB→linear PBR materials + `alphaMode: "BLEND"` + `KHR_materials_transmission`/`emissive_strength` + LSCM/triplanar UVs; pass `--scene` / `scene: true` for multi-part scenes), faceted `.step` (watertight planar-face ISO 10303-21 solid; supports multi-solid `--scene`), `.3mf`/`.stl` for 3D printing (model in mm? start the script with `units("mm")` so `.3mf`/`.step` declare millimetres; `.3mf` supports multi-object `--scene`; `.stl`/`.obj` have no unit field and keep model units; `.obj` supports multi-object `o <name>` `--scene`), `.svg` for dimensioned blueprints (supports `--scene` / `scene: true`), and `.blend` via the local Blender `Companion App` bridge (auto-discovered on macOS and Windows).
 
 ---
 
