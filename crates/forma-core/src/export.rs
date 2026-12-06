@@ -1729,10 +1729,158 @@ pub fn export_mesh_bytes_with_unit(mesh: &PolyMesh, ext: &str, unit: Unit) -> Re
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+const MACOS_BLENDER_BIN: &str = "/Applications/Blender.app/Contents/MacOS/Blender";
+
+#[cfg(not(target_arch = "wasm32"))]
+const WINDOWS_DEFAULT_PROGRAM_FILES: &str = r"C:\Program Files";
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlenderPlatform {
+    MacOs,
+    Windows,
+    Other,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn current_blender_platform() -> BlenderPlatform {
+    if cfg!(target_os = "macos") {
+        BlenderPlatform::MacOs
+    } else if cfg!(target_os = "windows") {
+        BlenderPlatform::Windows
+    } else {
+        BlenderPlatform::Other
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn windows_program_files_root(env_program_files: Option<&str>) -> std::path::PathBuf {
+    env_program_files
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(WINDOWS_DEFAULT_PROGRAM_FILES))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_windows_blender_dir_version(dir_name: &str) -> Option<Vec<u64>> {
+    let prefix = "blender ";
+    let head = dir_name.get(..prefix.len())?;
+    if !head.eq_ignore_ascii_case(prefix) {
+        return None;
+    }
+    let rest = dir_name[prefix.len()..].trim_start();
+    let bytes = rest.as_bytes();
+    let mut parts = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        let num = rest[start..i].parse::<u64>().unwrap_or(u64::MAX);
+        parts.push(num);
+        if i + 1 < bytes.len() && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    Some(parts)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn compare_blender_version_desc(
+    a: &[u64],
+    a_name: &str,
+    b: &[u64],
+    b_name: &str,
+) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (a.is_empty(), b.is_empty()) {
+        (false, true) => return Ordering::Less,
+        (true, false) => return Ordering::Greater,
+        _ => {}
+    }
+    let max_len = a.len().max(b.len());
+    for i in 0..max_len {
+        let sa = a.get(i).copied().unwrap_or(0);
+        let sb = b.get(i).copied().unwrap_or(0);
+        if sa != sb {
+            return sb.cmp(&sa);
+        }
+    }
+    b.len().cmp(&a.len()).then_with(|| a_name.cmp(b_name))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn discover_windows_blender_bins(program_files: &Path) -> Vec<std::path::PathBuf> {
+    let foundation_dir = program_files.join("Blender Foundation");
+    let Ok(entries) = std::fs::read_dir(&foundation_dir) else {
+        return Vec::new();
+    };
+    let mut found: Vec<(Vec<u64>, String, std::path::PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(version) = parse_windows_blender_dir_version(&name) else {
+            continue;
+        };
+        let exe = entry.path().join("blender.exe");
+        if exe.is_file() {
+            found.push((version, name, exe));
+        }
+    }
+    found.sort_by(|a, b| compare_blender_version_desc(&a.0, &a.1, &b.0, &b.1));
+    found.into_iter().map(|(_, _, path)| path).collect()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn resolve_blender_candidates(
+    env_bin: Option<&str>,
+    platform: BlenderPlatform,
+    program_files: Option<&Path>,
+) -> Vec<String> {
+    if let Some(explicit) = env_bin.map(str::trim).filter(|v| !v.is_empty()) {
+        return vec![explicit.to_string()];
+    }
+    let mut candidates = vec!["blender".to_string()];
+    match platform {
+        BlenderPlatform::MacOs => {
+            candidates.push(MACOS_BLENDER_BIN.to_string());
+        }
+        BlenderPlatform::Windows => {
+            let root = program_files
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| windows_program_files_root(None));
+            for bin in discover_windows_blender_bins(&root) {
+                candidates.push(bin.to_string_lossy().into_owned());
+            }
+        }
+        BlenderPlatform::Other => {}
+    }
+    candidates
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn blender_python_expr(tmp_glb: &Path, abs_out: &Path) -> Result<String, String> {
+    let tmp_glb_json = serde_json::to_string(tmp_glb.to_string_lossy().as_ref())
+        .map_err(|e| format!("encode temp glb path for Blender: {e}"))?;
+    let abs_out_json = serde_json::to_string(abs_out.to_string_lossy().as_ref())
+        .map_err(|e| format!("encode output path for Blender: {e}"))?;
+    Ok(format!(
+        "import bpy; bpy.ops.wm.read_factory_settings(use_empty=True); \
+         bpy.ops.import_scene.gltf(filepath={tmp_glb_json}); \
+         bpy.ops.wm.save_as_mainfile(filepath={abs_out_json})"
+    ))
+}
+
 /// Convert glTF 2.0 binary (`.glb`) bytes into a native Blender `.blend` file via Blender CLI.
 ///
-/// Locates Blender via `BLENDER_BIN`, then `blender` on `PATH`, and on macOS falls back to
-/// `/Applications/Blender.app/Contents/MacOS/Blender`.
+/// Locates Blender via `BLENDER_BIN`, then `blender` on `PATH`, then platform standard locations:
+/// `/Applications/Blender.app/Contents/MacOS/Blender` on macOS, or
+/// `%ProgramFiles%\Blender Foundation\Blender *\blender.exe` (highest version first) on Windows.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn write_blend_from_glb_bytes(glb_bytes: &[u8], out: &Path) -> Result<(), String> {
     use std::process::Command;
@@ -1763,30 +1911,26 @@ pub fn write_blend_from_glb_bytes(glb_bytes: &[u8], out: &Path) -> Result<(), St
     std::fs::write(&tmp_glb, glb_bytes)
         .map_err(|e| format!("write temp glb {}: {e}", tmp_glb.display()))?;
 
-    let py = format!(
-        "import bpy; bpy.ops.wm.read_factory_settings(use_empty=True); \
-         bpy.ops.import_scene.gltf(filepath={:?}); \
-         bpy.ops.wm.save_as_mainfile(filepath={:?})",
-        tmp_glb.to_string_lossy(),
-        abs_out.to_string_lossy()
-    );
-
-    let candidates: Vec<String> = match std::env::var("BLENDER_BIN") {
-        Ok(v) if !v.trim().is_empty() => vec![v],
-        _ => {
-            #[cfg(target_os = "macos")]
-            {
-                vec![
-                    "blender".to_string(),
-                    "/Applications/Blender.app/Contents/MacOS/Blender".to_string(),
-                ]
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                vec!["blender".to_string()]
-            }
+    let py = match blender_python_expr(&tmp_glb, &abs_out) {
+        Ok(expr) => expr,
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp_glb);
+            return Err(err);
         }
     };
+
+    let env_bin = std::env::var("BLENDER_BIN").ok();
+    let platform = current_blender_platform();
+    let program_files = if platform == BlenderPlatform::Windows {
+        let env_pf = std::env::var("ProgramFiles")
+            .or_else(|_| std::env::var("PROGRAMFILES"))
+            .ok();
+        Some(windows_program_files_root(env_pf.as_deref()))
+    } else {
+        None
+    };
+    let candidates =
+        resolve_blender_candidates(env_bin.as_deref(), platform, program_files.as_deref());
 
     let timeout_secs: u64 = std::env::var("BLENDER_TIMEOUT_SECS")
         .ok()
@@ -1915,5 +2059,235 @@ pub(crate) fn export_mesh_with_name(
             let supported = ".glb, .obj, .stl, .3mf, .step";
             Err(format!("unsupported export extension '.{ext}' (supported: {supported})"))
         }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod blender_bridge_tests {
+    use super::{
+        blender_python_expr, discover_windows_blender_bins, resolve_blender_candidates,
+        windows_program_files_root, BlenderPlatform,
+    };
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(label: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "forma_blend_test_{}_{}_{}",
+                label,
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&dir).expect("create temp test dir");
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn create_windows_blender_fixture(root: &Path, dirs_with_exe: &[&str]) {
+        let foundation = root.join("Blender Foundation");
+        std::fs::create_dir_all(&foundation).expect("create Blender Foundation dir");
+        for dir in dirs_with_exe {
+            let install_dir = foundation.join(dir);
+            std::fs::create_dir_all(&install_dir).expect("create Blender version dir");
+            std::fs::write(install_dir.join("blender.exe"), b"").expect("create mock blender.exe");
+        }
+    }
+
+    fn split_filepath_literals(py: &str) -> (&str, &str) {
+        let prefix =
+            "import bpy; bpy.ops.wm.read_factory_settings(use_empty=True); bpy.ops.import_scene.gltf(filepath=";
+        let middle = "); bpy.ops.wm.save_as_mainfile(filepath=";
+        let rest = py
+            .strip_prefix(prefix)
+            .expect("blender python expr must start with gltf import call");
+        let (glb_literal, tail) = rest
+            .split_once(middle)
+            .expect("blender python expr must contain save_as_mainfile call");
+        let out_literal = tail
+            .strip_suffix(')')
+            .expect("blender python expr must end with closing parenthesis");
+        (glb_literal, out_literal)
+    }
+
+    #[test]
+    fn blender_python_expr_encodes_paths_as_json_strings() {
+        let tmp_glb = Path::new(r#"C:\Users\user\temp (1)\part "A".glb"#);
+        let abs_out = Path::new("C:\\Users\\user\\模型\u{00a0}café\\my \"quoted\" output.blend");
+
+        let py = blender_python_expr(tmp_glb, abs_out).expect("encode python expr");
+
+        assert!(
+            !py.contains(r"\u{"),
+            "must not contain Rust debug Unicode escapes: {py}"
+        );
+
+        let (glb_literal, out_literal) = split_filepath_literals(&py);
+        let decoded_glb: String =
+            serde_json::from_str(glb_literal).expect("import filepath must be valid JSON string");
+        let decoded_out: String =
+            serde_json::from_str(out_literal).expect("save filepath must be valid JSON string");
+
+        assert_eq!(decoded_glb, tmp_glb.to_string_lossy());
+        assert_eq!(decoded_out, abs_out.to_string_lossy());
+    }
+
+    #[test]
+    fn windows_program_files_root_falls_back_when_unset_or_blank() {
+        assert_eq!(
+            windows_program_files_root(None),
+            PathBuf::from(r"C:\Program Files")
+        );
+        assert_eq!(
+            windows_program_files_root(Some("")),
+            PathBuf::from(r"C:\Program Files")
+        );
+        assert_eq!(
+            windows_program_files_root(Some("   ")),
+            PathBuf::from(r"C:\Program Files")
+        );
+        assert_eq!(
+            windows_program_files_root(Some(r"  D:\Program Files  ")),
+            PathBuf::from(r"D:\Program Files")
+        );
+    }
+
+    #[test]
+    fn discover_windows_blender_bins_sorts_by_numeric_version_descending() {
+        let tmp = TempDirGuard::new("discover_sort");
+        create_windows_blender_fixture(
+            tmp.path(),
+            &[
+                "blender 3.6",
+                "Blender 4.2",
+                "Blender 4.2 LTS",
+                "Blender 4.2.1",
+                "Blender 4.3",
+                "Blender 4.10",
+                "Blender 10.0",
+                "Blender Daily",
+                "Blender4.9",
+                "OtherApp",
+                "模型 9.9",
+            ],
+        );
+        let foundation = tmp.path().join("Blender Foundation");
+        std::fs::create_dir_all(foundation.join("Blender 9.9")).expect("create empty version dir");
+        std::fs::create_dir_all(foundation.join("Blender 8.8").join("blender.exe"))
+            .expect("create dir named blender.exe");
+        std::fs::write(foundation.join("Blender 7.0"), b"").expect("create file named Blender 7.0");
+
+        let found = discover_windows_blender_bins(tmp.path());
+        let expected: Vec<PathBuf> = [
+            "Blender 10.0",
+            "Blender 4.10",
+            "Blender 4.3",
+            "Blender 4.2.1",
+            "Blender 4.2",
+            "Blender 4.2 LTS",
+            "blender 3.6",
+            "Blender Daily",
+        ]
+        .into_iter()
+        .map(|dir| foundation.join(dir).join("blender.exe"))
+        .collect();
+
+        assert_eq!(found, expected);
+    }
+
+    #[test]
+    fn discover_windows_blender_bins_returns_empty_when_foundation_missing() {
+        let tmp = TempDirGuard::new("discover_missing");
+        assert!(discover_windows_blender_bins(tmp.path()).is_empty());
+    }
+
+    #[test]
+    fn resolve_blender_candidates_honors_explicit_env_override() {
+        let tmp = TempDirGuard::new("override");
+        create_windows_blender_fixture(tmp.path(), &["Blender 4.3", "Blender 10.0"]);
+
+        for platform in [
+            BlenderPlatform::MacOs,
+            BlenderPlatform::Windows,
+            BlenderPlatform::Other,
+        ] {
+            let candidates = resolve_blender_candidates(
+                Some("  /custom/path/blender  "),
+                platform,
+                Some(tmp.path()),
+            );
+            assert_eq!(candidates, vec!["/custom/path/blender".to_string()]);
+        }
+
+        // Blank BLENDER_BIN falls through to PATH + OS defaults.
+        let mac = resolve_blender_candidates(Some("   "), BlenderPlatform::MacOs, None);
+        assert_eq!(
+            mac,
+            vec![
+                "blender".to_string(),
+                "/Applications/Blender.app/Contents/MacOS/Blender".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn resolve_blender_candidates_uses_platform_standard_locations() {
+        let tmp = TempDirGuard::new("platforms");
+        create_windows_blender_fixture(tmp.path(), &["Blender 4.2", "Blender 4.3", "Blender 10.0"]);
+        let foundation = tmp.path().join("Blender Foundation");
+
+        assert_eq!(
+            resolve_blender_candidates(None, BlenderPlatform::MacOs, None),
+            vec![
+                "blender".to_string(),
+                "/Applications/Blender.app/Contents/MacOS/Blender".to_string(),
+            ]
+        );
+
+        assert_eq!(
+            resolve_blender_candidates(None, BlenderPlatform::Other, Some(tmp.path())),
+            vec!["blender".to_string()]
+        );
+
+        assert_eq!(
+            resolve_blender_candidates(None, BlenderPlatform::Windows, Some(tmp.path())),
+            vec![
+                "blender".to_string(),
+                foundation
+                    .join("Blender 10.0")
+                    .join("blender.exe")
+                    .to_string_lossy()
+                    .into_owned(),
+                foundation
+                    .join("Blender 4.3")
+                    .join("blender.exe")
+                    .to_string_lossy()
+                    .into_owned(),
+                foundation
+                    .join("Blender 4.2")
+                    .join("blender.exe")
+                    .to_string_lossy()
+                    .into_owned(),
+            ]
+        );
+
+        let empty = TempDirGuard::new("platforms_empty");
+        assert_eq!(
+            resolve_blender_candidates(None, BlenderPlatform::Windows, Some(empty.path())),
+            vec!["blender".to_string()]
+        );
     }
 }
