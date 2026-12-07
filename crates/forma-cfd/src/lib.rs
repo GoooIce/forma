@@ -10,9 +10,11 @@ pub mod charts;
 pub mod error;
 pub mod export_fluent;
 pub mod export_openfoam;
+pub mod mcp;
 pub mod mesher;
 pub mod patches;
 pub mod physics_hook;
+pub mod pipeline;
 pub mod post;
 pub mod slice;
 pub mod solver;
@@ -56,6 +58,12 @@ pub use patches::{
 };
 pub use physics_hook::{
     CompiledExpr, CompiledHook, CompiledHookSet, HookEvalContext, HookVar, HookVariant,
+};
+pub use pipeline::{
+    compare_inputs, export_case, inspect_case, run_case, ArtifactRecord, CompareOptions,
+    CompareReport, CompareSource, ExportOptions, ExportReport, ExportTarget,
+    ExternalSeriesSummary, InspectOptions, InspectReport, MeshReportSummary, PipelineReport,
+    PipelineStatus, RunOptions, UdfLintStatus,
 };
 pub use post::{
     compare_runs, compare_series, format_comparison_compact, parse_csv_table,

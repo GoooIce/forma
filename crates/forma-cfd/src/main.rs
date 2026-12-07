@@ -1,164 +1,695 @@
-//! forma-cfd: CLI binary for the Forma CFD Optional Addon.
+//! forma-cfd: CLI and opt-in 4-tool MCP binary for the Forma CFD Optional Addon.
 
-use forma_cfd::{bind_case_geometry, CaseSpec};
+use forma_cfd::bridge::{
+    execute_verify, BridgeMode, SshConfig, VerifyBackend, VerifyRequest,
+};
+use forma_cfd::mcp;
+use forma_cfd::pipeline::{
+    compare_inputs, export_case, inspect_case, run_case, CompareOptions, CompareSource,
+    ExportOptions, ExportTarget, InspectOptions, RunOptions,
+};
+use forma_cfd::{lint_fluent_udf, CaseSpec, CfdError, HookVariant, UdfLintSeverity};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+enum ExitCode {
+    Ok = 0,
+    RuntimeErr = 1,
+    UsageErr = 2,
+    CheckFail = 3,
+}
+
+struct CliErr {
+    code: ExitCode,
+    message: String,
+    json: bool,
+}
+
+impl CliErr {
+    fn usage(msg: impl Into<String>) -> Self {
+        Self {
+            code: ExitCode::UsageErr,
+            message: msg.into(),
+            json: false,
+        }
+    }
+
+    fn runtime(msg: impl Into<String>, json: bool) -> Self {
+        Self {
+            code: ExitCode::RuntimeErr,
+            message: msg.into(),
+            json,
+        }
+    }
+
+    fn from_cfd(err: CfdError, json: bool) -> Self {
+        Self::runtime(err.to_string(), json)
+    }
+}
 
 fn print_help() {
     println!(
         "forma-cfd {VERSION} — pure-Rust CFD Optional Addon for Forma\n\
          \n\
          USAGE:\n\
-           forma-cfd inspect <case.(toml|json)> [--stl <out.stl>] [--json]\n\
+           forma-cfd run <case.(toml|json)|-> [--out-dir DIR] [--no-solve] [--no-export] [--no-charts] [--json]\n\
+           forma-cfd inspect <case.(toml|json)|-> [--mesh] [--stl FILE] [--json]\n\
+           forma-cfd lint-udf <file.c|-> [--json]\n\
+           forma-cfd compare <a.(json|out|xy|csv)> [b.(json|out|xy|csv)] [--column NAME] [--chart-svg FILE] [--chart-png FILE] [--json]\n\
+           forma-cfd export <case.(toml|json)|-> --out-dir DIR [--target all|fluent|openfoam|stl] [--variant baseline|variant] [--json]\n\
+           forma-cfd verify <case_dir> --backend openfoam|fluent [--mode dry-run|local|docker|ssh] [--mpi-ranks N] [--ssh-host HOST] [--json]\n\
+           forma-cfd --mcp | mcp\n\
            forma-cfd --version | -V | version\n\
            forma-cfd --help | -h | help"
     );
 }
 
-fn run_inspect(args: &[String]) -> i32 {
-    let mut case_path: Option<PathBuf> = None;
-    let mut stl_out: Option<PathBuf> = None;
+fn split_flag(arg: &str) -> (&str, Option<&str>) {
+    match arg.split_once('=') {
+        Some((k, v)) => (k, Some(v)),
+        None => (arg, None),
+    }
+}
+
+fn next_value<'a>(
+    args: &'a [String],
+    idx: &mut usize,
+    inline: Option<&'a str>,
+    flag: &str,
+) -> Result<&'a str, CliErr> {
+    if let Some(v) = inline {
+        *idx += 1;
+        return Ok(v);
+    }
+    if *idx + 1 >= args.len() {
+        return Err(CliErr::usage(format!("{flag} requires a value")));
+    }
+    let val = args[*idx + 1].as_str();
+    *idx += 2;
+    Ok(val)
+}
+
+fn reject_inline(inline: Option<&str>, flag: &str) -> Result<(), CliErr> {
+    if inline.is_some() {
+        return Err(CliErr::usage(format!("{flag} does not take a value")));
+    }
+    Ok(())
+}
+
+fn read_stdin_utf8(json: bool) -> Result<String, CliErr> {
+    let mut buf = String::new();
+    std::io::stdin()
+        .read_to_string(&mut buf)
+        .map_err(|e| CliErr::runtime(format!("failed reading stdin: {e}"), json))?;
+    Ok(buf)
+}
+
+fn load_case_arg(arg: &str, json: bool) -> Result<(CaseSpec, Option<PathBuf>), CliErr> {
+    if arg == "-" {
+        let text = read_stdin_utf8(json)?;
+        let spec = CaseSpec::from_str_auto(&text).map_err(|e| CliErr::from_cfd(e, json))?;
+        Ok((spec, None))
+    } else {
+        let path = Path::new(arg);
+        let spec = CaseSpec::from_file(path).map_err(|e| CliErr::from_cfd(e, json))?;
+        let base_dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf);
+        Ok((spec, base_dir))
+    }
+}
+
+fn run_cmd_run(args: &[String]) -> Result<ExitCode, CliErr> {
+    let mut case_arg: Option<String> = None;
+    let mut out_dir: Option<PathBuf> = None;
+    let mut solve = true;
+    let mut export = true;
+    let mut charts = true;
     let mut as_json = false;
 
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "--stl" => {
-                if i + 1 >= args.len() {
-                    eprintln!("ERR: --stl requires an output path");
-                    return 2;
-                }
-                stl_out = Some(PathBuf::from(&args[i + 1]));
-                i += 2;
+        let raw = args[i].as_str();
+        let (flag, inline) = split_flag(raw);
+        match flag {
+            "--out-dir" | "-o" => {
+                out_dir = Some(PathBuf::from(next_value(args, &mut i, inline, flag)?));
+            }
+            "--no-solve" => {
+                reject_inline(inline, flag)?;
+                solve = false;
+                i += 1;
+            }
+            "--no-export" => {
+                reject_inline(inline, flag)?;
+                export = false;
+                i += 1;
+            }
+            "--no-charts" => {
+                reject_inline(inline, flag)?;
+                charts = false;
+                i += 1;
             }
             "--json" => {
+                reject_inline(inline, flag)?;
                 as_json = true;
                 i += 1;
             }
-            flag if flag.starts_with('-') => {
-                eprintln!("ERR: unknown flag '{flag}' for `forma-cfd inspect`");
-                return 2;
+            _ if raw != "-" && raw.starts_with('-') => {
+                return Err(CliErr::usage(format!(
+                    "unknown flag '{raw}' for `forma-cfd run`"
+                )));
             }
-            pos => {
-                if case_path.is_some() {
-                    eprintln!("ERR: unexpected extra argument '{pos}' for `forma-cfd inspect`");
-                    return 2;
+            _ => {
+                if case_arg.is_some() {
+                    return Err(CliErr::usage(format!(
+                        "unexpected extra argument '{raw}' for `forma-cfd run`"
+                    )));
                 }
-                case_path = Some(PathBuf::from(pos));
+                case_arg = Some(raw.to_string());
                 i += 1;
             }
         }
     }
 
-    let Some(path) = case_path else {
-        eprintln!("ERR: `forma-cfd inspect` requires <case.(toml|json)>");
-        return 2;
+    let case_str = case_arg
+        .as_deref()
+        .ok_or_else(|| CliErr::usage("`forma-cfd run` requires <case.(toml|json)|->"))?;
+    let (spec, base_dir) = load_case_arg(case_str, as_json)?;
+
+    let opts = RunOptions {
+        base_dir,
+        solve,
+        export,
+        charts,
+        ..RunOptions::default()
     };
+    let report = run_case(&spec, out_dir.as_deref(), &opts)
+        .map_err(|e| CliErr::from_cfd(e, as_json))?;
 
-    let spec = match CaseSpec::from_file(&path) {
-        Ok(s) => s,
-        Err(e) => {
-            emit_err(&e.to_string(), as_json);
-            return 1;
-        }
-    };
-
-    let base_dir: Option<&Path> = path.parent().filter(|p| !p.as_os_str().is_empty());
-    let bound = match bind_case_geometry(&spec, base_dir) {
-        Ok(b) => b,
-        Err(e) => {
-            emit_err(&e.to_string(), as_json);
-            return 1;
-        }
-    };
-
-    if let Some(ref stl_path) = stl_out {
-        if let Err(e) = bound.export_tagged_stl(stl_path) {
-            emit_err(&e.to_string(), as_json);
-            return 1;
-        }
-    }
-
-    let summary = bound.summary();
     if as_json {
-        match serde_json::to_string_pretty(&serde_json::json!({
-            "ok": true,
-            "case_name": spec.name,
-            "thermal_active": spec.thermal_active(),
-            "has_variant": spec.has_variant(),
-            "hooks": spec.hooks.len(),
-            "charts": spec.charts.len(),
-            "stl_out": stl_out.as_ref().map(|p| p.display().to_string()),
-            "binding": summary,
-        })) {
-            Ok(text) => println!("{text}"),
-            Err(e) => {
-                eprintln!("ERR: JSON serialization failed: {e}");
-                return 1;
-            }
-        }
+        let text = report
+            .to_json_pretty()
+            .map_err(|e| CliErr::from_cfd(e, as_json))?;
+        println!("{text}");
     } else {
-        println!(
-            "OK case={} unit={} V={} F={} vol={:.6}m3 area={:.6}m2 patches={} fallback_wall={:.1}%",
-            spec.name,
-            summary.source_unit.symbol(),
-            summary.vertex_count,
-            summary.face_count,
-            summary.volume_m3,
-            summary.total_surface_area_m2,
-            summary.patches.len(),
-            summary.untagged_fallback_area_fraction * 100.0
-        );
-        for p in &summary.patches {
-            println!(
-                "  - {} ({:?}) faces={} area={:.6}m2 ({:.1}%){}",
-                p.name,
-                p.kind,
-                p.face_count,
-                p.area_m2,
-                p.area_fraction * 100.0,
-                if p.is_default_fallback {
-                    " [default-wall]"
-                } else {
-                    ""
-                }
-            );
-        }
-        if let Some(ref stl_path) = stl_out {
-            println!("  stl: {}", stl_path.display());
-        }
+        println!("{}", report.format_compact());
     }
-    0
+    Ok(ExitCode::Ok)
 }
 
-fn emit_err(msg: &str, as_json: bool) {
+fn run_cmd_inspect(args: &[String]) -> Result<ExitCode, CliErr> {
+    let mut case_arg: Option<String> = None;
+    let mut stl_out: Option<PathBuf> = None;
+    let mut include_mesh = false;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let raw = args[i].as_str();
+        let (flag, inline) = split_flag(raw);
+        match flag {
+            "--stl" => {
+                stl_out = Some(PathBuf::from(next_value(args, &mut i, inline, flag)?));
+            }
+            "--mesh" => {
+                reject_inline(inline, flag)?;
+                include_mesh = true;
+                i += 1;
+            }
+            "--json" => {
+                reject_inline(inline, flag)?;
+                as_json = true;
+                i += 1;
+            }
+            _ if raw != "-" && raw.starts_with('-') => {
+                return Err(CliErr::usage(format!(
+                    "unknown flag '{raw}' for `forma-cfd inspect`"
+                )));
+            }
+            _ => {
+                if case_arg.is_some() {
+                    return Err(CliErr::usage(format!(
+                        "unexpected extra argument '{raw}' for `forma-cfd inspect`"
+                    )));
+                }
+                case_arg = Some(raw.to_string());
+                i += 1;
+            }
+        }
+    }
+
+    let case_str = case_arg
+        .as_deref()
+        .ok_or_else(|| CliErr::usage("`forma-cfd inspect` requires <case.(toml|json)|->"))?;
+    let (spec, base_dir) = load_case_arg(case_str, as_json)?;
+
+    let report = inspect_case(
+        &spec,
+        &InspectOptions {
+            base_dir,
+            include_mesh,
+            stl_out,
+        },
+    )
+    .map_err(|e| CliErr::from_cfd(e, as_json))?;
+
     if as_json {
-        println!("{}", serde_json::json!({ "ok": false, "error": msg }));
+        let text = serde_json::to_string_pretty(&report)
+            .map_err(|e| CliErr::runtime(format!("JSON serialization failed: {e}"), as_json))?;
+        println!("{text}");
     } else {
-        eprintln!("ERR: {msg}");
+        println!("{}", report.format_compact());
+    }
+    Ok(ExitCode::Ok)
+}
+
+fn run_cmd_lint_udf(args: &[String]) -> Result<ExitCode, CliErr> {
+    let mut input_arg: Option<String> = None;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let raw = args[i].as_str();
+        let (flag, inline) = split_flag(raw);
+        match flag {
+            "--json" => {
+                reject_inline(inline, flag)?;
+                as_json = true;
+                i += 1;
+            }
+            _ if raw != "-" && raw.starts_with('-') => {
+                return Err(CliErr::usage(format!(
+                    "unknown flag '{raw}' for `forma-cfd lint-udf`"
+                )));
+            }
+            _ => {
+                if input_arg.is_some() {
+                    return Err(CliErr::usage(format!(
+                        "unexpected extra argument '{raw}' for `forma-cfd lint-udf`"
+                    )));
+                }
+                input_arg = Some(raw.to_string());
+                i += 1;
+            }
+        }
+    }
+
+    let src_arg = input_arg
+        .as_deref()
+        .ok_or_else(|| CliErr::usage("`forma-cfd lint-udf` requires <file.c|->"))?;
+    let source = if src_arg == "-" {
+        read_stdin_utf8(as_json)?
+    } else {
+        std::fs::read_to_string(src_arg)
+            .map_err(|e| CliErr::runtime(format!("failed reading '{src_arg}': {e}"), as_json))?
+    };
+
+    let report = lint_fluent_udf(&source);
+    if as_json {
+        let text = serde_json::to_string_pretty(&report)
+            .map_err(|e| CliErr::runtime(format!("JSON serialization failed: {e}"), as_json))?;
+        println!("{text}");
+    } else {
+        println!("{}", report.summary_line());
+        for issue in &report.issues {
+            let sev = match issue.severity {
+                UdfLintSeverity::Error => "ERR",
+                UdfLintSeverity::Warning => "WARN",
+            };
+            println!(
+                "  [{sev}] line {} ({}): {} -> {}",
+                issue.line, issue.rule_id, issue.message, issue.suggestion
+            );
+        }
+    }
+
+    if report.passed {
+        Ok(ExitCode::Ok)
+    } else {
+        Ok(ExitCode::CheckFail)
+    }
+}
+
+fn run_cmd_compare(args: &[String]) -> Result<ExitCode, CliErr> {
+    let mut pos: Vec<String> = Vec::new();
+    let mut column: Option<String> = None;
+    let mut chart_svg: Option<PathBuf> = None;
+    let mut chart_png: Option<PathBuf> = None;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let raw = args[i].as_str();
+        let (flag, inline) = split_flag(raw);
+        match flag {
+            "--column" => {
+                column = Some(next_value(args, &mut i, inline, flag)?.to_string());
+            }
+            "--chart-svg" => {
+                chart_svg = Some(PathBuf::from(next_value(args, &mut i, inline, flag)?));
+            }
+            "--chart-png" => {
+                chart_png = Some(PathBuf::from(next_value(args, &mut i, inline, flag)?));
+            }
+            "--json" => {
+                reject_inline(inline, flag)?;
+                as_json = true;
+                i += 1;
+            }
+            _ if raw != "-" && raw.starts_with('-') => {
+                return Err(CliErr::usage(format!(
+                    "unknown flag '{raw}' for `forma-cfd compare`"
+                )));
+            }
+            _ => {
+                pos.push(raw.to_string());
+                i += 1;
+            }
+        }
+    }
+
+    if pos.is_empty() || pos.len() > 2 {
+        return Err(CliErr::usage(
+            "`forma-cfd compare` requires <a.(json|out|xy|csv)> [b.(json|out|xy|csv)]",
+        ));
+    }
+
+    let src_a = CompareSource::File(PathBuf::from(&pos[0]));
+    let src_b = pos.get(1).map(|p| CompareSource::File(PathBuf::from(p)));
+
+    let report = compare_inputs(
+        &src_a,
+        src_b.as_ref(),
+        &CompareOptions {
+            column,
+            chart_svg,
+            chart_png,
+        },
+    )
+    .map_err(|e| CliErr::from_cfd(e, as_json))?;
+
+    if as_json {
+        let text = serde_json::to_string_pretty(&report)
+            .map_err(|e| CliErr::runtime(format!("JSON serialization failed: {e}"), as_json))?;
+        println!("{text}");
+    } else {
+        println!("{}", report.format_compact());
+    }
+    Ok(ExitCode::Ok)
+}
+
+fn parse_variant_flag(raw: &str) -> Result<HookVariant, CliErr> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "baseline" | "base" => Ok(HookVariant::Baseline),
+        "variant" | "var" => Ok(HookVariant::Variant),
+        other => Err(CliErr::usage(format!(
+            "unknown --variant '{other}' (expected baseline|variant)"
+        ))),
+    }
+}
+
+fn run_cmd_export(args: &[String]) -> Result<ExitCode, CliErr> {
+    let mut case_arg: Option<String> = None;
+    let mut out_dir: Option<PathBuf> = None;
+    let mut target = ExportTarget::All;
+    let mut variant = HookVariant::Baseline;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let raw = args[i].as_str();
+        let (flag, inline) = split_flag(raw);
+        match flag {
+            "--out-dir" | "-o" => {
+                out_dir = Some(PathBuf::from(next_value(args, &mut i, inline, flag)?));
+            }
+            "--target" => {
+                let v = next_value(args, &mut i, inline, flag)?;
+                target = ExportTarget::parse(v).map_err(|e| CliErr::usage(e.to_string()))?;
+            }
+            "--variant" => {
+                let v = next_value(args, &mut i, inline, flag)?;
+                variant = parse_variant_flag(v)?;
+            }
+            "--json" => {
+                reject_inline(inline, flag)?;
+                as_json = true;
+                i += 1;
+            }
+            _ if raw != "-" && raw.starts_with('-') => {
+                return Err(CliErr::usage(format!(
+                    "unknown flag '{raw}' for `forma-cfd export`"
+                )));
+            }
+            _ => {
+                if case_arg.is_some() {
+                    return Err(CliErr::usage(format!(
+                        "unexpected extra argument '{raw}' for `forma-cfd export`"
+                    )));
+                }
+                case_arg = Some(raw.to_string());
+                i += 1;
+            }
+        }
+    }
+
+    let case_str = case_arg
+        .as_deref()
+        .ok_or_else(|| CliErr::usage("`forma-cfd export` requires <case.(toml|json)|->"))?;
+    let dir = out_dir
+        .as_deref()
+        .ok_or_else(|| CliErr::usage("`forma-cfd export` requires --out-dir DIR"))?;
+    let (spec, base_dir) = load_case_arg(case_str, as_json)?;
+
+    let report = export_case(
+        &spec,
+        dir,
+        &ExportOptions {
+            base_dir,
+            target,
+            variant,
+        },
+    )
+    .map_err(|e| CliErr::from_cfd(e, as_json))?;
+
+    if as_json {
+        let text = serde_json::to_string_pretty(&report)
+            .map_err(|e| CliErr::runtime(format!("JSON serialization failed: {e}"), as_json))?;
+        println!("{text}");
+    } else {
+        println!("{}", report.format_compact());
+    }
+    if report.ok {
+        Ok(ExitCode::Ok)
+    } else {
+        Ok(ExitCode::CheckFail)
+    }
+}
+
+fn parse_backend_flag(raw: &str) -> Result<VerifyBackend, CliErr> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "openfoam" | "of" => Ok(VerifyBackend::OpenFoam),
+        "fluent" => Ok(VerifyBackend::Fluent),
+        other => Err(CliErr::usage(format!(
+            "unknown --backend '{other}' (expected openfoam|fluent)"
+        ))),
+    }
+}
+
+fn parse_bridge_mode(raw: &str) -> Result<BridgeMode, CliErr> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "dry-run" | "dry_run" | "dryrun" => Ok(BridgeMode::DryRun),
+        "local" => Ok(BridgeMode::Local),
+        "docker" => Ok(BridgeMode::Docker),
+        "ssh" => Ok(BridgeMode::Ssh),
+        other => Err(CliErr::usage(format!(
+            "unknown --mode '{other}' (expected dry-run|local|docker|ssh)"
+        ))),
+    }
+}
+
+fn run_cmd_verify(args: &[String]) -> Result<ExitCode, CliErr> {
+    let mut case_dir: Option<PathBuf> = None;
+    let mut backend: Option<VerifyBackend> = None;
+    let mut mode = BridgeMode::DryRun;
+    let mut mpi_ranks: usize = 4;
+    let mut docker_image: Option<String> = None;
+    let mut openfoam_solver: Option<String> = None;
+    let mut fluent_executable: Option<String> = None;
+    let mut fluent_journal: Option<String> = None;
+    let mut ssh_host: Option<String> = None;
+    let mut ssh_user: Option<String> = None;
+    let mut ssh_port: Option<u16> = None;
+    let mut remote_dir: Option<String> = None;
+    let mut ssh_key: Option<PathBuf> = None;
+    let mut results_dir: Option<PathBuf> = None;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let raw = args[i].as_str();
+        let (flag, inline) = split_flag(raw);
+        match flag {
+            "--backend" => {
+                backend = Some(parse_backend_flag(next_value(args, &mut i, inline, flag)?)?);
+            }
+            "--mode" => {
+                mode = parse_bridge_mode(next_value(args, &mut i, inline, flag)?)?;
+            }
+            "--mpi-ranks" => {
+                let v = next_value(args, &mut i, inline, flag)?;
+                mpi_ranks = v.parse::<usize>().map_err(|_| {
+                    CliErr::usage(format!("--mpi-ranks requires a positive integer, got '{v}'"))
+                })?;
+            }
+            "--docker-image" => {
+                docker_image = Some(next_value(args, &mut i, inline, flag)?.to_string());
+            }
+            "--solver" => {
+                openfoam_solver = Some(next_value(args, &mut i, inline, flag)?.to_string());
+            }
+            "--fluent-exe" => {
+                fluent_executable = Some(next_value(args, &mut i, inline, flag)?.to_string());
+            }
+            "--journal" => {
+                fluent_journal = Some(next_value(args, &mut i, inline, flag)?.to_string());
+            }
+            "--ssh-host" => {
+                ssh_host = Some(next_value(args, &mut i, inline, flag)?.to_string());
+            }
+            "--ssh-user" => {
+                ssh_user = Some(next_value(args, &mut i, inline, flag)?.to_string());
+            }
+            "--ssh-port" => {
+                let v = next_value(args, &mut i, inline, flag)?;
+                ssh_port = Some(v.parse::<u16>().map_err(|_| {
+                    CliErr::usage(format!("--ssh-port requires a valid TCP port, got '{v}'"))
+                })?);
+            }
+            "--remote-dir" => {
+                remote_dir = Some(next_value(args, &mut i, inline, flag)?.to_string());
+            }
+            "--ssh-key" => {
+                ssh_key = Some(PathBuf::from(next_value(args, &mut i, inline, flag)?));
+            }
+            "--results-dir" => {
+                results_dir = Some(PathBuf::from(next_value(args, &mut i, inline, flag)?));
+            }
+            "--json" => {
+                reject_inline(inline, flag)?;
+                as_json = true;
+                i += 1;
+            }
+            _ if raw.starts_with('-') => {
+                return Err(CliErr::usage(format!(
+                    "unknown flag '{raw}' for `forma-cfd verify`"
+                )));
+            }
+            _ => {
+                if case_dir.is_some() {
+                    return Err(CliErr::usage(format!(
+                        "unexpected extra argument '{raw}' for `forma-cfd verify`"
+                    )));
+                }
+                case_dir = Some(PathBuf::from(raw));
+                i += 1;
+            }
+        }
+    }
+
+    let dir = case_dir
+        .ok_or_else(|| CliErr::usage("`forma-cfd verify` requires <case_dir>"))?;
+    let be = backend
+        .ok_or_else(|| CliErr::usage("`forma-cfd verify` requires --backend openfoam|fluent"))?;
+
+    let mut req = VerifyRequest::new(be, mode, dir);
+    req.mpi_ranks = mpi_ranks;
+    req.docker_image = docker_image;
+    req.openfoam_solver = openfoam_solver;
+    req.fluent_executable = fluent_executable;
+    req.fluent_journal = fluent_journal;
+    req.results_dir = results_dir;
+    if let Some(host) = ssh_host {
+        req.ssh = Some(SshConfig {
+            host,
+            user: ssh_user,
+            port: ssh_port,
+            remote_dir: remote_dir.unwrap_or_else(|| "~/forma_cfd_verify".into()),
+            identity_file: ssh_key,
+        });
+    }
+
+    let res = execute_verify(&req).map_err(|e| CliErr::from_cfd(e, as_json))?;
+    if as_json {
+        let text = serde_json::to_string_pretty(&res)
+            .map_err(|e| CliErr::runtime(format!("JSON serialization failed: {e}"), as_json))?;
+        println!("{text}");
+    } else {
+        println!("{}", res.summary);
+        for step in &res.plan.steps {
+            println!("  [{}] {}", step.label, step.shell_preview);
+        }
+    }
+    if res.succeeded {
+        Ok(ExitCode::Ok)
+    } else {
+        Ok(ExitCode::RuntimeErr)
+    }
+}
+
+fn dispatch() -> Result<ExitCode, CliErr> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
+        print_help();
+        return Ok(ExitCode::Ok);
+    }
+
+    match args[0].as_str() {
+        "-V" | "--version" | "version" => {
+            println!("forma-cfd {VERSION}");
+            Ok(ExitCode::Ok)
+        }
+        "--mcp" | "mcp" => {
+            if args.len() > 1 {
+                return Err(CliErr::usage("`--mcp` does not take extra arguments"));
+            }
+            mcp::run_mcp_stdio().map_err(|e| CliErr::from_cfd(e, false))?;
+            Ok(ExitCode::Ok)
+        }
+        "run" => run_cmd_run(&args[1..]),
+        "inspect" => run_cmd_inspect(&args[1..]),
+        "lint-udf" => run_cmd_lint_udf(&args[1..]),
+        "compare" => run_cmd_compare(&args[1..]),
+        "export" => run_cmd_export(&args[1..]),
+        "verify" => run_cmd_verify(&args[1..]),
+        other => Err(CliErr::usage(format!(
+            "unknown subcommand '{other}'. Run `forma-cfd --help`."
+        ))),
     }
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
-        print_help();
-        return;
-    }
-    let code = match args[0].as_str() {
-        "-V" | "--version" | "version" => {
-            println!("forma-cfd {VERSION}");
-            0
+    match dispatch() {
+        Ok(code) => {
+            if !matches!(code, ExitCode::Ok) {
+                process::exit(code as i32);
+            }
         }
-        "inspect" => run_inspect(&args[1..]),
-        other => {
-            eprintln!("ERR: unknown subcommand '{other}'. Run `forma-cfd --help`.");
-            2
+        Err(err) => {
+            if err.json {
+                println!(
+                    "{}",
+                    serde_json::json!({ "ok": false, "error": err.message })
+                );
+            } else {
+                eprintln!("ERR: {}", err.message);
+            }
+            process::exit(err.code as i32);
         }
-    };
-    if code != 0 {
-        process::exit(code);
     }
 }
