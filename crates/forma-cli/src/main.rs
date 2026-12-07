@@ -58,6 +58,57 @@ fn print_help() {
     );
 }
 
+fn find_addon_binary(subcmd: &str) -> Option<PathBuf> {
+    if subcmd.is_empty()
+        || subcmd.starts_with('-')
+        || !subcmd
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    let bin_name = format!("forma-{subcmd}{}", std::env::consts::EXE_SUFFIX);
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join(&bin_name);
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+        }
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(&bin_name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn dispatch_addon(subcmd: &str, rest: &[String]) -> ! {
+    if let Some(bin_path) = find_addon_binary(subcmd) {
+        match process::Command::new(&bin_path).args(rest).status() {
+            Ok(status) => process::exit(status.code().unwrap_or(1)),
+            Err(e) => {
+                eprintln!("ERR: failed to launch addon '{}': {e}", bin_path.display());
+                process::exit(1);
+            }
+        }
+    }
+    if matches!(subcmd, "cfd" | "print") {
+        eprintln!(
+            "ERR: optional addon 'forma-{subcmd}' not found beside `forma` or on PATH.\n\
+             Build it from the workspace with `cargo build --release -p forma-{subcmd}` \
+             or place `forma-{subcmd}` on PATH."
+        );
+        process::exit(2);
+    }
+    eprintln!("ERR: unknown subcommand '{subcmd}'. Run `forma --help`.");
+    process::exit(2);
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
@@ -229,10 +280,7 @@ fn main() {
             return;
         }
         "eval" | "lint" | "render" | "draw" => {}
-        other => {
-            eprintln!("ERR: unknown subcommand '{other}'. Run `forma --help`.");
-            process::exit(2);
-        }
+        other => dispatch_addon(other, &args[1..]),
     }
 
     let is_lint_cmd = args[0] == "lint";

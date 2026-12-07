@@ -1,0 +1,21 @@
+[package]
+name = "forma-cfd"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Opt-in pure-Rust CFD Optional Addon for Forma: Case Spec, Boundary Patches, unified Volume Mesh IR, Screening Solver, Reference Solver export, and headless charts"
+
+[[bin]]
+name = "forma-cfd"
+path = "src/main.rs"
+
+[dependencies]
+forma-core = { path = "../forma-core" }
+forma-lang = { path = "../forma-lang" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+
+[lints]
+workspace = true
