@@ -61,3 +61,19 @@ _Avoid_: UDF, custom C script, physics plugin
 **Case Spec**:
 A self-contained simulation definition pairing geometry, Boundary Patches, physical properties, Physics Hooks, solver targets, and reporting charts.
 _Avoid_: Run config, Fluent journal, case deck
+
+**Fluid Preset**:
+A built-in named thermo-physical fluid definition (such as water, air, glycol-water, or thermal oil) referenced by name in a Case Spec with optional per-property overrides.
+_Avoid_: Fluid template, material library, preset dict
+
+**Grid Convergence Index (GCI)**:
+A three-level mesh refinement check using Richardson extrapolation that estimates discretization uncertainty and apparent order of accuracy for a simulation metric.
+_Avoid_: Mesh sensitivity script, refinement check
+
+**Parametric Sweep**:
+A single-turn multi-point execution over declared geometry scalars or boundary and Physics Hook parameters that produces a comparison table and trend chart.
+_Avoid_: Batch loop, parameter scan, DOE script
+
+**Manufactured Solution (MMS)**:
+An analytical target field with derived volumetric source terms used to verify numerical discretization order of accuracy without relying on an external solver.
+_Avoid_: Synthetic test, fake field
