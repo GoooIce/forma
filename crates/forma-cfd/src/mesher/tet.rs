@@ -5,9 +5,10 @@
 
 use crate::case_spec::MeshConfig;
 use crate::error::{CfdError, Result};
-use crate::mesher::structured::{add3, cross3, dot3, norm3, scale3, sub3, SurfaceIndex};
+use crate::mesher::structured::SurfaceIndex;
 use crate::mesher::subdivide::subdivide_long_edges;
 use crate::patches::BoundGeometry;
+use crate::vec3::{add3, cross3, dot3, norm3, scale3, sub3};
 use crate::volume_mesh::{CellKind, MeshPatch, VolumeMesh};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 

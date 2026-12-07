@@ -4,8 +4,9 @@
 
 use crate::case_spec::{MeshConfig, PatchKind};
 use crate::error::Result;
-use crate::mesher::structured::{add3, dot3, norm3, scale3, sub3, SurfaceIndex};
+use crate::mesher::structured::SurfaceIndex;
 use crate::patches::BoundGeometry;
+use crate::vec3::{add3, dot3, norm3, scale3, sub3};
 use crate::volume_mesh::VolumeMesh;
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;

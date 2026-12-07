@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Default license-free OpenFOAM Docker image used when no image override is supplied.
-pub const DEFAULT_OPENFOAM_DOCKER_IMAGE: &str = "openfoam/openfoam11-paraview510";
+/// Default license-free ESI OpenFOAM Docker image (`simpleFoam` + `turbulenceProperties`).
+pub const DEFAULT_OPENFOAM_DOCKER_IMAGE: &str = "opencfd/openfoam-default:2406";
 /// Default OpenFOAM incompressible laminar steady solver.
 pub const DEFAULT_OPENFOAM_SOLVER: &str = "simpleFoam";
 /// Default ANSYS Fluent CLI executable name.
