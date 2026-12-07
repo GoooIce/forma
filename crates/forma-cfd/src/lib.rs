@@ -10,6 +10,7 @@ pub mod charts;
 pub mod error;
 pub mod export_fluent;
 pub mod export_openfoam;
+pub mod gci;
 pub mod mcp;
 pub mod mesher;
 pub mod patches;
@@ -48,6 +49,10 @@ pub use export_fluent::{
 pub use export_openfoam::{
     export_openfoam_case, validate_openfoam_case, OpenFoamCase, OpenFoamCaseSummary,
     OpenFoamPatchSummary,
+};
+pub use gci::{
+    compute_roache_gci, compute_roache_gci_named, run_gci, GciLevelSummary, GciMetric, GciOptions,
+    GciReport, GciStatus, ROACHE_SAFETY_FACTOR,
 };
 pub use mesher::{
     build_fallback_bundle, detect_canonical_box, detect_canonical_pipe, evaluate_mesh_quality,
