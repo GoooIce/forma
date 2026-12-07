@@ -7,6 +7,7 @@
 pub mod case_spec;
 pub mod charts;
 pub mod error;
+pub mod mesher;
 pub mod patches;
 pub mod physics_hook;
 pub mod post;
@@ -26,6 +27,12 @@ pub use charts::{
     render_metric_comparison_svg, render_residuals_png, render_residuals_svg, ChartOptions,
 };
 pub use error::{CfdError, Result};
+pub use mesher::{
+    build_fallback_bundle, detect_canonical_box, detect_canonical_pipe, evaluate_mesh_quality,
+    generate_volume_mesh, mesh_structured_duct, mesh_structured_pipe, mesh_unstructured_tet,
+    subdivide_long_edges, CanonicalBox, CanonicalPipe, FallbackBundle, MeshOutcome,
+    MeshQualityGate, MeshQualityReport, MesherKind, PatchAreaReport,
+};
 pub use patches::{
     bind_case_geometry, bind_mesh_patches, parse_face_selector, BoundGeometry, BoundPatch,
     PatchBindingSummary, PatchSummary,
