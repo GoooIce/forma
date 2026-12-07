@@ -15,6 +15,7 @@ pub mod patches;
 pub mod physics_hook;
 pub mod post;
 pub mod slice;
+pub mod solver;
 pub mod toml_lite;
 pub mod udf_codegen;
 pub mod udf_lint;
@@ -65,6 +66,9 @@ pub use post::{
 pub use slice::{
     render_field_slice_png, render_field_slice_svg, render_slice_grid_png, render_slice_grid_svg,
     sample_colormap, sample_field_slice, Colormap, SliceGrid, SliceOptions,
+};
+pub use solver::{
+    solve_both_variants, solve_screening, PatchFlowStats, SolveOutput, SolvePairOutput,
 };
 pub use udf_codegen::{
     emit_fluent_udf, emit_fluent_udf_pair, emit_openfoam_coded_hooks,
