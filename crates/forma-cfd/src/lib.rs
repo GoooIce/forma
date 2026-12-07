@@ -21,6 +21,7 @@ pub mod presets;
 pub mod slice;
 pub mod solver;
 pub mod spec_doc;
+pub mod sweep;
 pub mod toml_lite;
 pub mod udf_codegen;
 pub mod udf_lint;
@@ -39,7 +40,8 @@ pub use case_spec::{
 };
 pub use charts::{
     encode_rgba_png, render_comparison_png, render_comparison_svg, render_metric_comparison_png,
-    render_metric_comparison_svg, render_residuals_png, render_residuals_svg, ChartOptions,
+    render_metric_comparison_svg, render_residuals_png, render_residuals_svg, render_sweep_png,
+    render_sweep_svg, ChartOptions,
 };
 pub use error::{CfdError, Result};
 pub use export_fluent::{
@@ -93,6 +95,9 @@ pub use solver::{
     solve_both_variants, solve_screening, PatchFlowStats, SolveOutput, SolvePairOutput,
 };
 pub use spec_doc::SPEC_CFD;
+pub use sweep::{
+    run_sweep, SweepOptions, SweepParamTarget, SweepPointResult, SweepRankings, SweepReport,
+};
 pub use udf_codegen::{
     emit_fluent_udf, emit_fluent_udf_pair, emit_openfoam_coded_hooks,
     emit_openfoam_coded_hooks_pair, emit_openfoam_coded_hooks_pair_with_fluid,

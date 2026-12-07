@@ -8,6 +8,7 @@
 use crate::case_spec::ChartSpec;
 use crate::error::{CfdError, Result};
 use crate::post::{compare_series, ExternalSeries, ResidualHistory, VariantComparison};
+use crate::sweep::SweepReport;
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 
@@ -414,11 +415,16 @@ pub fn render_residuals_svg(history: &ResidualHistory, opts: &ChartOptions) -> R
             pad_l + plot_w
         );
         if let Some(tol_v) = opts.tolerance_line {
+            let text_y = if ty - 4.0 < pad_t + 12.0 {
+                ty + 12.0
+            } else {
+                ty - 4.0
+            };
             let _ = writeln!(
                 svg,
-                "<text x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"end\" font-family=\"monospace,sans-serif\" font-size=\"10\" fill=\"#b45309\">tol={tol_v:.1e}</text>",
-                pad_l + plot_w - 6.0,
-                ty - 4.0
+                "<text x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"start\" font-family=\"monospace,sans-serif\" font-size=\"10\" fill=\"#b45309\">tol={tol_v:.1e}</text>",
+                pad_l + 6.0,
+                text_y
             );
         }
     }
@@ -535,13 +541,12 @@ pub fn render_residuals_png(history: &ResidualHistory, opts: &ChartOptions) -> R
         canvas.draw_dashed_line((pad_l, ty), (pad_l + plot_w, ty), 1, (6.0, 4.0), TOL_COLOR);
         if let Some(tol_v) = opts.tolerance_line {
             let lbl = format!("tol={tol_v:.1e}");
-            canvas.draw_text_right(
-                (pad_l + plot_w) as i32 - 6,
-                ty as i32 - 11,
-                &lbl,
-                1,
-                TOL_COLOR,
-            );
+            let text_y = if ty - 11.0 < pad_t + 2.0 {
+                ty as i32 + 4
+            } else {
+                ty as i32 - 11
+            };
+            canvas.draw_text(pad_l as i32 + 6, text_y, &lbl, 1, TOL_COLOR);
         }
     }
 
@@ -970,7 +975,402 @@ pub fn render_comparison_png(
 
 // ---------- Dual-Variant Metric Bar Comparison Charts ----------
 
+fn metric_delta_badge(m: &crate::post::MetricDelta) -> String {
+    if let Some(rel) = m.rel_delta_pct {
+        let sign = if rel >= 0.0 { "+" } else { "" };
+        format!("{sign}{rel:.1}%")
+    } else {
+        let sign = if m.abs_delta >= 0.0 { "+" } else { "" };
+        format!("{sign}{}", format_tick(m.abs_delta))
+    }
+}
+
+fn metric_value_pair(m: &crate::post::MetricDelta) -> String {
+    format!("{}->{}", format_tick(m.baseline), format_tick(m.variant))
+}
+
+fn metric_right_annotation(m: &crate::post::MetricDelta, max_chars: usize) -> String {
+    let badge = metric_delta_badge(m);
+    let full = format!("{badge} ({})", metric_value_pair(m));
+    if full.chars().count() <= max_chars {
+        full
+    } else if badge.chars().count() <= max_chars {
+        badge
+    } else {
+        badge.chars().take(max_chars).collect()
+    }
+}
+
+fn use_horizontal_metric_layout(cmp: &VariantComparison, width: usize) -> bool {
+    let n = cmp.metrics.len();
+    if n > 6 {
+        return true;
+    }
+    let vert_plot_w = (width as f64 - 64.0 - 28.0).max(16.0);
+    let group_w = vert_plot_w / (n.max(1) as f64);
+    let max_label_px = cmp
+        .metrics
+        .iter()
+        .map(|m| {
+            let name_px = compact_bar_label(&m.name, 10).chars().count() as f64 * 6.4;
+            let val_px = metric_value_pair(m).chars().count() as f64 * 6.0;
+            let badge_px = metric_delta_badge(m).chars().count() as f64 * 6.4;
+            name_px.max(val_px).max(badge_px)
+        })
+        .fold(0.0_f64, f64::max);
+    max_label_px + 10.0 > group_w
+}
+
+fn write_svg_two_item_legend(
+    svg: &mut String,
+    chart_w: usize,
+    ly: f64,
+    font_size: f64,
+    first: (&str, &str),
+    second: (&str, &str),
+) {
+    let (first_label, first_hex) = first;
+    let (second_label, second_hex) = second;
+    let char_w = font_size * 0.62;
+    let w1 = 16.0 + (first_label.chars().count() as f64) * char_w;
+    let w2 = 16.0 + (second_label.chars().count() as f64) * char_w;
+    let gap = 22.0;
+    let total_w = w1 + gap + w2;
+    let lx1 = ((chart_w as f64 - total_w) * 0.5).max(8.0);
+    let lx2 = lx1 + w1 + gap;
+
+    let _ = writeln!(
+        svg,
+        "<rect x=\"{lx1:.1}\" y=\"{:.1}\" width=\"12\" height=\"8\" fill=\"{first_hex}\"/>",
+        ly - 7.0
+    );
+    let _ = writeln!(
+        svg,
+        "<text x=\"{:.1}\" y=\"{ly:.1}\" font-family=\"monospace,sans-serif\" font-size=\"{font_size:.1}\" fill=\"#1e293b\">{}</text>",
+        lx1 + 16.0,
+        escape_xml(first_label)
+    );
+    let _ = writeln!(
+        svg,
+        "<rect x=\"{lx2:.1}\" y=\"{:.1}\" width=\"12\" height=\"8\" fill=\"{second_hex}\"/>",
+        ly - 7.0
+    );
+    let _ = writeln!(
+        svg,
+        "<text x=\"{:.1}\" y=\"{ly:.1}\" font-family=\"monospace,sans-serif\" font-size=\"{font_size:.1}\" fill=\"#1e293b\">{}</text>",
+        lx2 + 16.0,
+        escape_xml(second_label)
+    );
+}
+
+fn draw_canvas_two_item_legend(
+    canvas: &mut RgbaCanvas,
+    chart_w: usize,
+    y: i32,
+    first_label: &str,
+    first_rgba: [u8; 4],
+    second_label: &str,
+    second_rgba: [u8; 4],
+) {
+    let w1 = 16 + (first_label.chars().count() as i32) * 6;
+    let w2 = 16 + (second_label.chars().count() as i32) * 6;
+    let gap = 20;
+    let total_w = w1 + gap + w2;
+    let lx1 = ((chart_w as i32 - total_w) / 2).max(8);
+    let lx2 = lx1 + w1 + gap;
+    canvas.fill_rect(lx1, y, 12, 8, first_rgba);
+    canvas.draw_text(lx1 + 16, y, first_label, 1, TEXT_COLOR);
+    canvas.fill_rect(lx2, y, 12, 8, second_rgba);
+    canvas.draw_text(lx2 + 16, y, second_label, 1, TEXT_COLOR);
+}
+
+fn render_metric_comparison_horizontal_svg(
+    cmp: &VariantComparison,
+    opts: &ChartOptions,
+) -> Result<String> {
+    let w = opts.width;
+    let h = opts.height;
+    let n = cmp.metrics.len();
+    let pad_t = if opts.show_legend { 48.0_f64 } else { 36.0_f64 };
+    let pad_b = 28.0_f64;
+    let plot_h = (h as f64 - pad_t - pad_b).max(16.0);
+    let row_h = plot_h / (n as f64);
+
+    let label_font = (row_h * 0.52).clamp(6.5, 10.0);
+    let val_font = (row_h * 0.48).clamp(6.0, 9.0);
+
+    let left_labels: Vec<String> = cmp
+        .metrics
+        .iter()
+        .map(|m| compact_bar_label(&m.name, 14))
+        .collect();
+    let max_left_chars = left_labels
+        .iter()
+        .map(|s| s.chars().count())
+        .max()
+        .unwrap_or(6);
+    let max_pad_l = (w as f64 * 0.28).max(72.0);
+    let pad_l = ((max_left_chars as f64) * (label_font * 0.62) + 18.0).clamp(72.0, max_pad_l);
+
+    let max_pad_r = (w as f64 * 0.32).clamp(96.0, 210.0);
+    let max_right_chars = ((max_pad_r - 16.0) / (val_font * 0.62)).floor().max(8.0) as usize;
+    let right_labels: Vec<String> = cmp
+        .metrics
+        .iter()
+        .map(|m| metric_right_annotation(m, max_right_chars))
+        .collect();
+    let max_right_used = right_labels
+        .iter()
+        .map(|s| s.chars().count())
+        .max()
+        .unwrap_or(8);
+    let pad_r = ((max_right_used as f64) * (val_font * 0.62) + 16.0).clamp(76.0, max_pad_r);
+
+    let plot_w = (w as f64 - pad_l - pad_r).max(32.0);
+
+    let mut svg = String::with_capacity(4096);
+    let _ = writeln!(
+        svg,
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\">"
+    );
+    let _ = writeln!(svg, "<rect width=\"{w}\" height=\"{h}\" fill=\"#fcfdff\"/>");
+    let _ = writeln!(
+        svg,
+        "<rect x=\"{pad_l:.1}\" y=\"{pad_t:.1}\" width=\"{plot_w:.1}\" height=\"{plot_h:.1}\" fill=\"#ffffff\" stroke=\"#cbd5e1\" stroke-width=\"1\"/>"
+    );
+
+    let _ = writeln!(
+        svg,
+        "<text x=\"{:.1}\" y=\"22\" text-anchor=\"middle\" font-family=\"monospace,sans-serif\" font-size=\"14\" font-weight=\"700\" fill=\"#0f172a\">{}</text>",
+        w as f64 * 0.5,
+        escape_xml(&opts.title)
+    );
+
+    if opts.show_legend {
+        write_svg_two_item_legend(
+            &mut svg,
+            w,
+            39.0,
+            10.0,
+            (&cmp.baseline_label, PALETTE[0].1),
+            (&cmp.variant_label, PALETTE[4].1),
+        );
+    }
+
+    // Subtle alternating row bands
+    for i in 0..n {
+        if i % 2 == 1 {
+            let ry = pad_t + (i as f64) * row_h;
+            let _ = writeln!(
+                svg,
+                "<rect x=\"{:.1}\" y=\"{ry:.1}\" width=\"{:.1}\" height=\"{row_h:.1}\" fill=\"#f8fafc\"/>",
+                pad_l + 0.5,
+                (plot_w - 1.0).max(1.0)
+            );
+        }
+    }
+
+    // Vertical gridlines & bottom X-axis percentage ticks (0%..100%)
+    let tick_y = pad_t + plot_h + 15.0;
+    for pct in [0, 25, 50, 75, 100] {
+        let frac = (pct as f64) / 100.0;
+        let px = pad_l + frac * plot_w;
+        if opts.show_grid {
+            let _ = writeln!(
+                svg,
+                "<line x1=\"{px:.1}\" y1=\"{pad_t:.1}\" x2=\"{px:.1}\" y2=\"{:.1}\" stroke=\"#e2e8f0\" stroke-width=\"1\"/>",
+                pad_t + plot_h
+            );
+        }
+        let _ = writeln!(
+            svg,
+            "<text x=\"{px:.1}\" y=\"{tick_y:.1}\" text-anchor=\"middle\" font-family=\"monospace,sans-serif\" font-size=\"9\" fill=\"#475569\">{pct}%</text>"
+        );
+    }
+
+    let bar_h = ((row_h - 5.0) * 0.45).clamp(2.0, 9.5);
+    let bar_gap = (row_h * 0.06).clamp(0.8, 2.0);
+    for (i, m) in cmp.metrics.iter().enumerate() {
+        let cy = pad_t + (i as f64 + 0.5) * row_h;
+        let scale = m.baseline.abs().max(m.variant.abs()).max(1e-12);
+        let bw = (m.baseline.abs() / scale) * plot_w * 0.96;
+        let vw = (m.variant.abs() / scale) * plot_w * 0.96;
+
+        let by = cy - bar_gap * 0.5 - bar_h;
+        let vy = cy + bar_gap * 0.5;
+        let _ = writeln!(
+            svg,
+            "<rect x=\"{pad_l:.1}\" y=\"{by:.1}\" width=\"{bw:.1}\" height=\"{bar_h:.1}\" fill=\"{}\" rx=\"1.5\"/>",
+            PALETTE[0].1
+        );
+        let _ = writeln!(
+            svg,
+            "<rect x=\"{pad_l:.1}\" y=\"{vy:.1}\" width=\"{vw:.1}\" height=\"{bar_h:.1}\" fill=\"{}\" rx=\"1.5\"/>",
+            PALETTE[4].1
+        );
+
+        let _ = writeln!(
+            svg,
+            "<text x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"end\" font-family=\"monospace,sans-serif\" font-size=\"{label_font:.1}\" fill=\"#1e293b\">{}</text>",
+            pad_l - 8.0,
+            cy + label_font * 0.30,
+            escape_xml(&left_labels[i])
+        );
+        let _ = writeln!(
+            svg,
+            "<text x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"start\" font-family=\"monospace,sans-serif\" font-size=\"{val_font:.1}\" font-weight=\"600\" fill=\"#0f172a\">{}</text>",
+            pad_l + plot_w + 8.0,
+            cy + val_font * 0.30,
+            escape_xml(&right_labels[i])
+        );
+    }
+
+    // Axes border
+    let _ = writeln!(
+        svg,
+        "<polyline points=\"{pad_l:.1},{pad_t:.1} {pad_l:.1},{:.1} {:.1},{:.1}\" fill=\"none\" stroke=\"#334155\" stroke-width=\"1.5\"/>",
+        pad_t + plot_h,
+        pad_l + plot_w,
+        pad_t + plot_h
+    );
+
+    svg.push_str("</svg>\n");
+    Ok(svg)
+}
+
+fn render_metric_comparison_horizontal_png(
+    cmp: &VariantComparison,
+    opts: &ChartOptions,
+) -> Result<Vec<u8>> {
+    let w = opts.width;
+    let h = opts.height;
+    let n = cmp.metrics.len();
+    let mut canvas = RgbaCanvas::new(w, h, BG_COLOR);
+
+    let pad_t = if opts.show_legend { 48.0_f64 } else { 36.0_f64 };
+    let pad_b = 26.0_f64;
+    let plot_h = (h as f64 - pad_t - pad_b).max(16.0);
+    let row_h = plot_h / (n as f64);
+
+    let left_labels: Vec<String> = cmp
+        .metrics
+        .iter()
+        .map(|m| compact_bar_label(&m.name, 14))
+        .collect();
+    let max_left_chars = left_labels
+        .iter()
+        .map(|s| s.chars().count())
+        .max()
+        .unwrap_or(6);
+    let max_pad_l = (w as f64 * 0.28).max(72.0);
+    let pad_l = ((max_left_chars as f64) * 6.0 + 18.0).clamp(72.0, max_pad_l);
+
+    let max_pad_r = (w as f64 * 0.32).clamp(96.0, 210.0);
+    let max_right_chars = ((max_pad_r - 16.0) / 6.0).floor().max(8.0) as usize;
+    let right_labels: Vec<String> = cmp
+        .metrics
+        .iter()
+        .map(|m| metric_right_annotation(m, max_right_chars))
+        .collect();
+    let max_right_used = right_labels
+        .iter()
+        .map(|s| s.chars().count())
+        .max()
+        .unwrap_or(8);
+    let pad_r = ((max_right_used as f64) * 6.0 + 16.0).clamp(76.0, max_pad_r);
+
+    let plot_w = (w as f64 - pad_l - pad_r).max(32.0);
+
+    canvas.fill_rect(
+        pad_l as i32,
+        pad_t as i32,
+        plot_w as i32,
+        plot_h as i32,
+        PLOT_BG_COLOR,
+    );
+    canvas.draw_text_center((w / 2) as i32, 8, &opts.title, 2, TEXT_COLOR);
+
+    if opts.show_legend {
+        draw_canvas_two_item_legend(
+            &mut canvas,
+            w,
+            30,
+            &cmp.baseline_label,
+            PALETTE[0].0,
+            &cmp.variant_label,
+            PALETTE[4].0,
+        );
+    }
+
+    for i in 0..n {
+        if i % 2 == 1 {
+            let ry = (pad_t + (i as f64) * row_h).round() as i32;
+            canvas.fill_rect(
+                pad_l as i32 + 1,
+                ry,
+                (plot_w as i32 - 2).max(1),
+                row_h.round().max(1.0) as i32,
+                [248, 250, 252, 255],
+            );
+        }
+    }
+
+    let y_axis_bot = (pad_t + plot_h) as i32;
+    for pct in [0, 25, 50, 75, 100] {
+        let frac = (pct as f64) / 100.0;
+        let px = pad_l + frac * plot_w;
+        if opts.show_grid {
+            canvas.draw_line(px, pad_t, px, pad_t + plot_h, 1, GRID_COLOR);
+        }
+        canvas.draw_text_center(
+            px.round() as i32,
+            y_axis_bot + 8,
+            &format!("{pct}%"),
+            1,
+            MUTED_TEXT_COLOR,
+        );
+    }
+
+    let bar_h = ((row_h - 5.0) * 0.45).clamp(2.0, 9.0).round().max(2.0) as i32;
+    let bar_gap = (row_h * 0.06).clamp(1.0, 2.0).round() as i32;
+    for (i, m) in cmp.metrics.iter().enumerate() {
+        let cy = (pad_t + (i as f64 + 0.5) * row_h).round() as i32;
+        let scale = m.baseline.abs().max(m.variant.abs()).max(1e-12);
+        let bw = ((m.baseline.abs() / scale) * plot_w * 0.96).round() as i32;
+        let vw = ((m.variant.abs() / scale) * plot_w * 0.96).round() as i32;
+
+        let by = cy - bar_gap / 2 - bar_h;
+        let vy = cy + (bar_gap + 1) / 2;
+        canvas.fill_rect(pad_l as i32, by, bw, bar_h, PALETTE[0].0);
+        canvas.fill_rect(pad_l as i32, vy, vw, bar_h, PALETTE[4].0);
+
+        canvas.draw_text_right(pad_l as i32 - 8, cy - 3, &left_labels[i], 1, TEXT_COLOR);
+        canvas.draw_text(
+            (pad_l + plot_w) as i32 + 8,
+            cy - 3,
+            &right_labels[i],
+            1,
+            TEXT_COLOR,
+        );
+    }
+
+    canvas.draw_line(pad_l, pad_t, pad_l, pad_t + plot_h, 2, AXIS_COLOR);
+    canvas.draw_line(
+        pad_l,
+        pad_t + plot_h,
+        pad_l + plot_w,
+        pad_t + plot_h,
+        2,
+        AXIS_COLOR,
+    );
+
+    Ok(canvas.encode_png())
+}
+
 /// Render a deterministic vector SVG grouped bar chart comparing [`VariantComparison`] metrics.
+///
+/// Automatically switches to a horizontal grouped bar layout whenever `metrics.len() > 6` or
+/// vertical column labels would otherwise crowd, preventing text overlap at `640×380`.
 pub fn render_metric_comparison_svg(
     cmp: &VariantComparison,
     opts: &ChartOptions,
@@ -980,6 +1380,10 @@ pub fn render_metric_comparison_svg(
         return Err(CfdError::PostProcess(
             "cannot render metric comparison chart with 0 metrics".into(),
         ));
+    }
+
+    if use_horizontal_metric_layout(cmp, opts.width) {
+        return render_metric_comparison_horizontal_svg(cmp, opts);
     }
 
     let w = opts.width;
@@ -1055,13 +1459,7 @@ pub fn render_metric_comparison_svg(
             PALETTE[4].1
         );
 
-        let badge = if let Some(rel) = m.rel_delta_pct {
-            let sign = if rel >= 0.0 { "+" } else { "" };
-            format!("{sign}{rel:.1}%")
-        } else {
-            let sign = if m.abs_delta >= 0.0 { "+" } else { "" };
-            format!("{sign}{}", format_tick(m.abs_delta))
-        };
+        let badge = metric_delta_badge(m);
         let top_y = (y_base - bh.max(vh) - 6.0).max(pad_t + 12.0);
         let _ = writeln!(
             svg,
@@ -1069,12 +1467,12 @@ pub fn render_metric_comparison_svg(
             escape_xml(&badge)
         );
 
-        let val_line = format!("{}->{}", format_tick(m.baseline), format_tick(m.variant));
+        let val_line = metric_value_pair(m);
         let _ = writeln!(
             svg,
             "<text x=\"{cx:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-family=\"monospace,sans-serif\" font-size=\"10\" fill=\"#334155\">{}</text>",
             y_base + 16.0,
-            escape_xml(&compact_bar_label(&m.name))
+            escape_xml(&compact_bar_label(&m.name, 10))
         );
         let _ = writeln!(
             svg,
@@ -1094,32 +1492,13 @@ pub fn render_metric_comparison_svg(
     );
 
     if opts.show_legend {
-        let lx = pad_l + plot_w * 0.5 - 90.0;
-        let ly = 42.0;
-        let _ = writeln!(
-            svg,
-            "<rect x=\"{lx:.1}\" y=\"{:.1}\" width=\"12\" height=\"8\" fill=\"{}\"/>",
-            ly - 7.0,
-            PALETTE[0].1
-        );
-        let _ = writeln!(
-            svg,
-            "<text x=\"{:.1}\" y=\"{ly:.1}\" font-family=\"monospace,sans-serif\" font-size=\"11\" fill=\"#1e293b\">{}</text>",
-            lx + 16.0,
-            escape_xml(&cmp.baseline_label)
-        );
-        let lx2 = lx + 110.0;
-        let _ = writeln!(
-            svg,
-            "<rect x=\"{lx2:.1}\" y=\"{:.1}\" width=\"12\" height=\"8\" fill=\"{}\"/>",
-            ly - 7.0,
-            PALETTE[4].1
-        );
-        let _ = writeln!(
-            svg,
-            "<text x=\"{:.1}\" y=\"{ly:.1}\" font-family=\"monospace,sans-serif\" font-size=\"11\" fill=\"#1e293b\">{}</text>",
-            lx2 + 16.0,
-            escape_xml(&cmp.variant_label)
+        write_svg_two_item_legend(
+            &mut svg,
+            w,
+            43.0,
+            11.0,
+            (&cmp.baseline_label, PALETTE[0].1),
+            (&cmp.variant_label, PALETTE[4].1),
         );
     }
 
@@ -1128,6 +1507,9 @@ pub fn render_metric_comparison_svg(
 }
 
 /// Render a deterministic raster PNG grouped bar chart comparing [`VariantComparison`] metrics.
+///
+/// Automatically switches to a horizontal grouped bar layout whenever `metrics.len() > 6` or
+/// vertical column labels would otherwise crowd, preventing text overlap at `640×380`.
 pub fn render_metric_comparison_png(
     cmp: &VariantComparison,
     opts: &ChartOptions,
@@ -1137,6 +1519,10 @@ pub fn render_metric_comparison_png(
         return Err(CfdError::PostProcess(
             "cannot render metric comparison chart with 0 metrics".into(),
         ));
+    }
+
+    if use_horizontal_metric_layout(cmp, opts.width) {
+        return render_metric_comparison_horizontal_png(cmp, opts);
     }
 
     let w = opts.width;
@@ -1159,11 +1545,15 @@ pub fn render_metric_comparison_png(
     canvas.draw_text_center((w / 2) as i32, 12, &opts.title, 2, TEXT_COLOR);
 
     if opts.show_legend {
-        let lx = (w / 2) as i32 - 100;
-        canvas.fill_rect(lx, 36, 12, 8, PALETTE[0].0);
-        canvas.draw_text(lx + 16, 36, &cmp.baseline_label, 1, TEXT_COLOR);
-        canvas.fill_rect(lx + 110, 36, 12, 8, PALETTE[4].0);
-        canvas.draw_text(lx + 126, 36, &cmp.variant_label, 1, TEXT_COLOR);
+        draw_canvas_two_item_legend(
+            &mut canvas,
+            w,
+            36,
+            &cmp.baseline_label,
+            PALETTE[0].0,
+            &cmp.variant_label,
+            PALETTE[4].0,
+        );
     }
 
     for pct in [0, 25, 50, 75, 100] {
@@ -1198,23 +1588,17 @@ pub fn render_metric_comparison_png(
         canvas.fill_rect(bx, y_base - bh, bar_w.round() as i32, bh, PALETTE[0].0);
         canvas.fill_rect(vx, y_base - vh, bar_w.round() as i32, vh, PALETTE[4].0);
 
-        let badge = if let Some(rel) = m.rel_delta_pct {
-            let sign = if rel >= 0.0 { "+" } else { "" };
-            format!("{sign}{rel:.1}%")
-        } else {
-            let sign = if m.abs_delta >= 0.0 { "+" } else { "" };
-            format!("{sign}{}", format_tick(m.abs_delta))
-        };
+        let badge = metric_delta_badge(m);
         let top_y = (y_base - bh.max(vh) - 12).max(pad_t as i32 + 4);
         canvas.draw_text_center(cx.round() as i32, top_y, &badge, 1, TEXT_COLOR);
         canvas.draw_text_center(
             cx.round() as i32,
             y_base + 10,
-            &compact_bar_label(&m.name),
+            &compact_bar_label(&m.name, 10),
             1,
             TEXT_COLOR,
         );
-        let val_line = format!("{}->{}", format_tick(m.baseline), format_tick(m.variant));
+        let val_line = metric_value_pair(m);
         canvas.draw_text_center(cx.round() as i32, y_base + 24, &val_line, 1, MUTED_TEXT_COLOR);
     }
 
@@ -1231,7 +1615,7 @@ pub fn render_metric_comparison_png(
     Ok(canvas.encode_png())
 }
 
-fn compact_bar_label(name: &str) -> String {
+fn compact_bar_label(name: &str, max_chars: usize) -> String {
     match name {
         "pressure_drop_pa" => "dP(Pa)".into(),
         "max_velocity_m_s" => "Umax".into(),
@@ -1239,8 +1623,710 @@ fn compact_bar_label(name: &str) -> String {
         "bulk_outlet_temp_k" => "T_out".into(),
         "max_temp_k" => "T_max".into(),
         "energy_imbalance_pct" => "Q_err%".into(),
-        other => other.chars().take(10).collect(),
+        other => other.chars().take(max_chars).collect(),
     }
+}
+
+// ---------- Parametric Sweep Trend Charts ----------
+
+struct PreparedSweep {
+    primary: PreparedCurve,
+    secondary: Vec<PreparedCurve>,
+    x_min: f64,
+    x_max: f64,
+    x_ticks: Vec<(f64, String)>,
+    y1_min: f64,
+    y1_max: f64,
+    y1_ticks: Vec<f64>,
+    y2_min: f64,
+    y2_max: f64,
+    y2_ticks: Vec<f64>,
+    x_label: String,
+    y1_label: String,
+    y2_label: String,
+}
+
+fn prepare_sweep(report: &SweepReport, opts: &ChartOptions) -> Result<PreparedSweep> {
+    validate_dimensions(opts.width, opts.height)?;
+    if report.points.is_empty() {
+        return Err(CfdError::PostProcess(
+            "cannot render sweep chart for empty SweepReport".into(),
+        ));
+    }
+
+    let is_1d = report.param_names.len() == 1;
+    let ordered: Vec<(f64, &crate::sweep::SweepPointResult)> = if is_1d {
+        let key = &report.param_names[0];
+        let mut pairs: Vec<(f64, &crate::sweep::SweepPointResult)> = report
+            .points
+            .iter()
+            .map(|pt| {
+                let xv = pt.params.get(key).copied().unwrap_or(pt.index as f64);
+                (xv, pt)
+            })
+            .collect();
+        pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+        pairs
+    } else {
+        report
+            .points
+            .iter()
+            .map(|pt| (pt.index as f64, pt))
+            .collect()
+    };
+
+    if ordered.is_empty() {
+        return Err(CfdError::PostProcess(
+            "SweepReport contains no plottable points".into(),
+        ));
+    }
+
+    let (x_min, x_max, x_ticks, default_x_label) = if is_1d {
+        let x_lo = ordered
+            .iter()
+            .map(|(x, _)| *x)
+            .filter(|x| x.is_finite())
+            .fold(f64::INFINITY, f64::min);
+        let x_hi = ordered
+            .iter()
+            .map(|(x, _)| *x)
+            .filter(|x| x.is_finite())
+            .fold(f64::NEG_INFINITY, f64::max);
+        if !x_lo.is_finite() || !x_hi.is_finite() {
+            return Err(CfdError::PostProcess(
+                "SweepReport X coordinates contain no finite values".into(),
+            ));
+        }
+        let (lo, hi, ticks) = nice_ticks(x_lo, x_hi, 5);
+        let labeled: Vec<(f64, String)> = ticks.into_iter().map(|t| (t, format_tick(t))).collect();
+        (lo, hi, labeled, report.param_names[0].clone())
+    } else {
+        let n = ordered.len();
+        let (lo, hi) = if n == 1 {
+            (-0.5, 0.5)
+        } else {
+            (-0.3, (n - 1) as f64 + 0.3)
+        };
+        let step = n.div_ceil(8).max(1);
+        let mut labeled = Vec::new();
+        let mut i = 0usize;
+        while i < n {
+            labeled.push((ordered[i].0, format!("#{}", ordered[i].1.index)));
+            i += step;
+        }
+        if let Some((last_x, last_pt)) = ordered.last() {
+            if labeled
+                .last()
+                .is_none_or(|(prev_x, _)| (*prev_x - *last_x).abs() > 1e-9)
+            {
+                labeled.push((*last_x, format!("#{}", last_pt.index)));
+            }
+        }
+        (lo, hi, labeled, "Design Point (#)".to_string())
+    };
+
+    // Primary curve: dP (Pa)
+    let mut y1_lo = f64::INFINITY;
+    let mut y1_hi = f64::NEG_INFINITY;
+    let mut dp_pts = Vec::with_capacity(ordered.len());
+    for &(x, pt) in &ordered {
+        let y = pt.summary.pressure_drop_pa;
+        if x.is_finite() && y.is_finite() {
+            y1_lo = y1_lo.min(y);
+            y1_hi = y1_hi.max(y);
+            dp_pts.push((x, y));
+        } else {
+            dp_pts.push((x, f64::NAN));
+        }
+    }
+    if !y1_lo.is_finite() || !y1_hi.is_finite() {
+        return Err(CfdError::PostProcess(
+            "SweepReport contains no finite pressure_drop_pa values".into(),
+        ));
+    }
+    let (y1_min, y1_max, y1_ticks) = nice_ticks(y1_lo, y1_hi, 5);
+    let primary = PreparedCurve {
+        label: "dP (Pa)".into(),
+        rgba: PALETTE[0].0,
+        hex: PALETTE[0].1,
+        dashed: false,
+        points: dp_pts,
+    };
+
+    // Secondary curve(s): thermal T_out (+ T_max) or isothermal Umax
+    let mut secondary = Vec::new();
+    let mut y2_lo = f64::INFINITY;
+    let mut y2_hi = f64::NEG_INFINITY;
+    let y2_label: String;
+
+    let has_tout = ordered
+        .iter()
+        .any(|(_, pt)| pt.summary.bulk_outlet_temp_k.is_some_and(f64::is_finite));
+    let has_tmax = ordered
+        .iter()
+        .any(|(_, pt)| pt.summary.max_temp_k.is_some_and(f64::is_finite));
+
+    if report.thermal_active && (has_tout || has_tmax) {
+        y2_label = "Temperature (K)".into();
+        if has_tout {
+            let mut pts = Vec::with_capacity(ordered.len());
+            for &(x, pt) in &ordered {
+                if let Some(t) = pt.summary.bulk_outlet_temp_k.filter(|v| v.is_finite()) {
+                    y2_lo = y2_lo.min(t);
+                    y2_hi = y2_hi.max(t);
+                    pts.push((x, t));
+                } else {
+                    pts.push((x, f64::NAN));
+                }
+            }
+            secondary.push(PreparedCurve {
+                label: "T_out (K)".into(),
+                rgba: PALETTE[4].0,
+                hex: PALETTE[4].1,
+                dashed: true,
+                points: pts,
+            });
+        }
+        if has_tmax {
+            let mut pts = Vec::with_capacity(ordered.len());
+            for &(x, pt) in &ordered {
+                if let Some(t) = pt.summary.max_temp_k.filter(|v| v.is_finite()) {
+                    y2_lo = y2_lo.min(t);
+                    y2_hi = y2_hi.max(t);
+                    pts.push((x, t));
+                } else {
+                    pts.push((x, f64::NAN));
+                }
+            }
+            secondary.push(PreparedCurve {
+                label: "T_max (K)".into(),
+                rgba: PALETTE[5].0,
+                hex: PALETTE[5].1,
+                dashed: true,
+                points: pts,
+            });
+        }
+    } else {
+        y2_label = "Umax (m/s)".into();
+        let mut pts = Vec::with_capacity(ordered.len());
+        for &(x, pt) in &ordered {
+            let u = pt.summary.max_velocity_m_s;
+            if x.is_finite() && u.is_finite() {
+                y2_lo = y2_lo.min(u);
+                y2_hi = y2_hi.max(u);
+                pts.push((x, u));
+            } else {
+                pts.push((x, f64::NAN));
+            }
+        }
+        if y2_lo.is_finite() && y2_hi.is_finite() {
+            secondary.push(PreparedCurve {
+                label: "Umax (m/s)".into(),
+                rgba: PALETTE[1].0,
+                hex: PALETTE[1].1,
+                dashed: true,
+                points: pts,
+            });
+        }
+    }
+
+    let (y2_min, y2_max, y2_ticks) = if y2_lo.is_finite() && y2_hi.is_finite() {
+        nice_ticks(y2_lo, y2_hi, 5)
+    } else {
+        (0.0, 1.0, vec![0.0, 0.5, 1.0])
+    };
+
+    Ok(PreparedSweep {
+        primary,
+        secondary,
+        x_min,
+        x_max,
+        x_ticks,
+        y1_min,
+        y1_max,
+        y1_ticks,
+        y2_min,
+        y2_max,
+        y2_ticks,
+        x_label: opts.x_label.clone().unwrap_or(default_x_label),
+        y1_label: opts.y_label.clone().unwrap_or_else(|| "dP (Pa)".into()),
+        y2_label,
+    })
+}
+
+fn filter_spaced_x_ticks(
+    ticks: &[(f64, String)],
+    map_x: impl Fn(f64) -> f64,
+    char_px: f64,
+    min_gap: f64,
+) -> Vec<(f64, f64, &str)> {
+    let mut kept: Vec<(f64, f64, &str)> = Vec::with_capacity(ticks.len());
+    let mut prev_right = f64::NEG_INFINITY;
+    for (xv, lbl) in ticks {
+        let px = map_x(*xv);
+        let half_w = (lbl.chars().count() as f64) * char_px * 0.5;
+        let left = px - half_w;
+        if left >= prev_right + min_gap {
+            kept.push((*xv, px, lbl.as_str()));
+            prev_right = px + half_w;
+        }
+    }
+    kept
+}
+
+fn write_svg_inline_curve_legend(
+    svg: &mut String,
+    chart_w: usize,
+    ly: f64,
+    font_size: f64,
+    curves: &[&PreparedCurve],
+) {
+    if curves.is_empty() {
+        return;
+    }
+    let char_w = font_size * 0.62;
+    let gap = 18.0;
+    let item_widths: Vec<f64> = curves
+        .iter()
+        .map(|c| 22.0 + (c.label.chars().count() as f64) * char_w)
+        .collect();
+    let total_w: f64 =
+        item_widths.iter().sum::<f64>() + gap * ((curves.len().saturating_sub(1)) as f64);
+    let mut lx = ((chart_w as f64 - total_w) * 0.5).max(8.0);
+    for (curve, item_w) in curves.iter().zip(item_widths) {
+        let line_y = ly - font_size * 0.32;
+        if curve.dashed {
+            let _ = writeln!(
+                svg,
+                "<line x1=\"{lx:.1}\" y1=\"{line_y:.1}\" x2=\"{:.1}\" y2=\"{line_y:.1}\" stroke=\"{}\" stroke-width=\"2.2\" stroke-dasharray=\"5,3\"/>",
+                lx + 16.0,
+                curve.hex
+            );
+        } else {
+            let _ = writeln!(
+                svg,
+                "<line x1=\"{lx:.1}\" y1=\"{line_y:.1}\" x2=\"{:.1}\" y2=\"{line_y:.1}\" stroke=\"{}\" stroke-width=\"2.2\"/>",
+                lx + 16.0,
+                curve.hex
+            );
+        }
+        let _ = writeln!(
+            svg,
+            "<text x=\"{:.1}\" y=\"{ly:.1}\" font-family=\"monospace,sans-serif\" font-size=\"{font_size:.1}\" fill=\"#1e293b\">{}</text>",
+            lx + 20.0,
+            escape_xml(&curve.label)
+        );
+        lx += item_w + gap;
+    }
+}
+
+fn draw_canvas_inline_curve_legend(
+    canvas: &mut RgbaCanvas,
+    chart_w: usize,
+    y: i32,
+    curves: &[&PreparedCurve],
+) {
+    if curves.is_empty() {
+        return;
+    }
+    let gap = 16;
+    let item_widths: Vec<i32> = curves
+        .iter()
+        .map(|c| 22 + (c.label.chars().count() as i32) * 6)
+        .collect();
+    let total_w: i32 = item_widths.iter().sum::<i32>() + gap * ((curves.len() as i32) - 1).max(0);
+    let mut lx = ((chart_w as i32 - total_w) / 2).max(8);
+    for (curve, item_w) in curves.iter().zip(item_widths) {
+        let line_y = (y + 3) as f64;
+        if curve.dashed {
+            canvas.draw_dashed_line(
+                (lx as f64, line_y),
+                ((lx + 16) as f64, line_y),
+                2,
+                (5.0, 3.0),
+                curve.rgba,
+            );
+        } else {
+            canvas.draw_line(lx as f64, line_y, (lx + 16) as f64, line_y, 2, curve.rgba);
+        }
+        canvas.draw_text(lx + 20, y, &curve.label, 1, TEXT_COLOR);
+        lx += item_w + gap;
+    }
+}
+
+/// Render a deterministic vector SVG dual-axis trend chart for a [`SweepReport`].
+///
+/// Plots `dP (Pa)` on the left Y-axis and `T_out (K)` / `T_max (K)` (when thermal is active)
+/// or `Umax (m/s)` (when isothermal) on the right Y-axis against the swept parameter (1D)
+/// or design-point index `#0..#N` (multi-parameter).
+pub fn render_sweep_svg(report: &SweepReport, opts: &ChartOptions) -> Result<String> {
+    let prep = prepare_sweep(report, opts)?;
+    let w = opts.width;
+    let h = opts.height;
+    let has_right = !prep.secondary.is_empty();
+    let pad_l = 86.0_f64;
+    let pad_r = if has_right { 86.0_f64 } else { 28.0_f64 };
+    let pad_t = if opts.show_legend { 54.0_f64 } else { 40.0_f64 };
+    let pad_b = 54.0_f64;
+    let plot_w = (w as f64 - pad_l - pad_r).max(16.0);
+    let plot_h = (h as f64 - pad_t - pad_b).max(16.0);
+
+    let map_x = |x: f64| -> f64 {
+        pad_l + ((x - prep.x_min) / (prep.x_max - prep.x_min).max(1e-12)) * plot_w
+    };
+    let map_y1 = |y: f64| -> f64 {
+        pad_t + (1.0 - (y - prep.y1_min) / (prep.y1_max - prep.y1_min).max(1e-12)) * plot_h
+    };
+    let map_y2 = |y: f64| -> f64 {
+        pad_t + (1.0 - (y - prep.y2_min) / (prep.y2_max - prep.y2_min).max(1e-12)) * plot_h
+    };
+
+    let mut svg = String::with_capacity(4096);
+    let _ = writeln!(
+        svg,
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\">"
+    );
+    let _ = writeln!(svg, "<rect width=\"{w}\" height=\"{h}\" fill=\"#fcfdff\"/>");
+    let _ = writeln!(
+        svg,
+        "<rect x=\"{pad_l:.1}\" y=\"{pad_t:.1}\" width=\"{plot_w:.1}\" height=\"{plot_h:.1}\" fill=\"#ffffff\" stroke=\"#cbd5e1\" stroke-width=\"1\"/>"
+    );
+
+    // Title & top centered legend (outside plot area so it never collides with data curves)
+    let _ = writeln!(
+        svg,
+        "<text x=\"{:.1}\" y=\"22\" text-anchor=\"middle\" font-family=\"monospace,sans-serif\" font-size=\"14\" font-weight=\"700\" fill=\"#0f172a\">{}</text>",
+        w as f64 * 0.5,
+        escape_xml(&opts.title)
+    );
+    if opts.show_legend {
+        let mut legend_curves: Vec<&PreparedCurve> = Vec::with_capacity(1 + prep.secondary.len());
+        legend_curves.push(&prep.primary);
+        for c in &prep.secondary {
+            legend_curves.push(c);
+        }
+        write_svg_inline_curve_legend(&mut svg, w, 40.0, 10.0, &legend_curves);
+    }
+
+    // Left Y-axis (dP) grid & ticks
+    for &yt in &prep.y1_ticks {
+        let py = map_y1(yt);
+        if opts.show_grid {
+            let _ = writeln!(
+                svg,
+                "<line x1=\"{pad_l:.1}\" y1=\"{py:.1}\" x2=\"{:.1}\" y2=\"{py:.1}\" stroke=\"#e2e8f0\" stroke-width=\"1\"/>",
+                pad_l + plot_w
+            );
+        }
+        let _ = writeln!(
+            svg,
+            "<line x1=\"{:.1}\" y1=\"{py:.1}\" x2=\"{pad_l:.1}\" y2=\"{py:.1}\" stroke=\"{}\" stroke-width=\"1\"/>",
+            pad_l - 5.0,
+            prep.primary.hex
+        );
+        let _ = writeln!(
+            svg,
+            "<text x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"end\" font-family=\"monospace,sans-serif\" font-size=\"10\" fill=\"#475569\">{}</text>",
+            pad_l - 8.0,
+            py + 3.5,
+            escape_xml(&format_tick(yt))
+        );
+    }
+
+    // Right Y-axis (secondary metric) ticks
+    if has_right {
+        let right_x = pad_l + plot_w;
+        let sec_hex = prep.secondary[0].hex;
+        for &yt in &prep.y2_ticks {
+            let py = map_y2(yt);
+            let _ = writeln!(
+                svg,
+                "<line x1=\"{right_x:.1}\" y1=\"{py:.1}\" x2=\"{:.1}\" y2=\"{py:.1}\" stroke=\"{sec_hex}\" stroke-width=\"1\"/>",
+                right_x + 5.0
+            );
+            let _ = writeln!(
+                svg,
+                "<text x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"start\" font-family=\"monospace,sans-serif\" font-size=\"10\" fill=\"#475569\">{}</text>",
+                right_x + 8.0,
+                py + 3.5,
+                escape_xml(&format_tick(yt))
+            );
+        }
+    }
+
+    // X-axis grid & non-overlapping ticks
+    let spaced_x = filter_spaced_x_ticks(&prep.x_ticks, map_x, 6.2, 8.0);
+    for (_, px, lbl) in spaced_x {
+        if opts.show_grid {
+            let _ = writeln!(
+                svg,
+                "<line x1=\"{px:.1}\" y1=\"{pad_t:.1}\" x2=\"{px:.1}\" y2=\"{:.1}\" stroke=\"#e2e8f0\" stroke-width=\"1\"/>",
+                pad_t + plot_h
+            );
+        }
+        let _ = writeln!(
+            svg,
+            "<line x1=\"{px:.1}\" y1=\"{:.1}\" x2=\"{px:.1}\" y2=\"{:.1}\" stroke=\"#475569\" stroke-width=\"1\"/>",
+            pad_t + plot_h,
+            pad_t + plot_h + 5.0
+        );
+        let _ = writeln!(
+            svg,
+            "<text x=\"{px:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-family=\"monospace,sans-serif\" font-size=\"10\" fill=\"#475569\">{}</text>",
+            pad_t + plot_h + 17.0,
+            escape_xml(lbl)
+        );
+    }
+
+    // Primary curve + markers
+    write_svg_curve_segments(
+        &mut svg,
+        &prep.primary.points,
+        map_x,
+        map_y1,
+        prep.primary.hex,
+        prep.primary.dashed,
+    );
+    for &(x, y) in &prep.primary.points {
+        if x.is_finite() && y.is_finite() {
+            let _ = writeln!(
+                svg,
+                "<circle cx=\"{:.1}\" cy=\"{:.1}\" r=\"3.5\" fill=\"{}\"/>",
+                map_x(x),
+                map_y1(y),
+                prep.primary.hex
+            );
+        }
+    }
+
+    // Secondary curve(s) + markers
+    for curve in &prep.secondary {
+        write_svg_curve_segments(&mut svg, &curve.points, map_x, map_y2, curve.hex, curve.dashed);
+        for &(x, y) in &curve.points {
+            if x.is_finite() && y.is_finite() {
+                let cx = map_x(x);
+                let cy = map_y2(y);
+                let _ = writeln!(
+                    svg,
+                    "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"6\" height=\"6\" fill=\"{}\"/>",
+                    cx - 3.0,
+                    cy - 3.0,
+                    curve.hex
+                );
+            }
+        }
+    }
+
+    // Axes borders
+    let _ = writeln!(
+        svg,
+        "<polyline points=\"{pad_l:.1},{pad_t:.1} {pad_l:.1},{:.1} {:.1},{:.1}\" fill=\"none\" stroke=\"#334155\" stroke-width=\"1.5\"/>",
+        pad_t + plot_h,
+        pad_l + plot_w,
+        pad_t + plot_h
+    );
+    if has_right {
+        let rx = pad_l + plot_w;
+        let _ = writeln!(
+            svg,
+            "<line x1=\"{rx:.1}\" y1=\"{pad_t:.1}\" x2=\"{rx:.1}\" y2=\"{:.1}\" stroke=\"#334155\" stroke-width=\"1.5\"/>",
+            pad_t + plot_h
+        );
+    }
+
+    // Axis titles
+    let _ = writeln!(
+        svg,
+        "<text x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-family=\"monospace,sans-serif\" font-size=\"11\" font-weight=\"600\" fill=\"#1e293b\">{}</text>",
+        pad_l + plot_w * 0.5,
+        h as f64 - 14.0,
+        escape_xml(&prep.x_label)
+    );
+    let _ = writeln!(
+        svg,
+        "<text x=\"16\" y=\"{:.1}\" text-anchor=\"middle\" font-family=\"monospace,sans-serif\" font-size=\"11\" font-weight=\"600\" fill=\"{}\" transform=\"rotate(-90 16 {:.1})\">{}</text>",
+        pad_t + plot_h * 0.5,
+        prep.primary.hex,
+        pad_t + plot_h * 0.5,
+        escape_xml(&prep.y1_label)
+    );
+    if has_right {
+        let rx_title = w as f64 - 14.0;
+        let _ = writeln!(
+            svg,
+            "<text x=\"{rx_title:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-family=\"monospace,sans-serif\" font-size=\"11\" font-weight=\"600\" fill=\"{}\" transform=\"rotate(-90 {rx_title:.1} {:.1})\">{}</text>",
+            pad_t + plot_h * 0.5,
+            prep.secondary[0].hex,
+            pad_t + plot_h * 0.5,
+            escape_xml(&prep.y2_label)
+        );
+    }
+
+    svg.push_str("</svg>\n");
+    Ok(svg)
+}
+
+/// Render a deterministic raster PNG dual-axis trend chart for a [`SweepReport`].
+pub fn render_sweep_png(report: &SweepReport, opts: &ChartOptions) -> Result<Vec<u8>> {
+    let prep = prepare_sweep(report, opts)?;
+    let w = opts.width;
+    let h = opts.height;
+    let mut canvas = RgbaCanvas::new(w, h, BG_COLOR);
+
+    let has_right = !prep.secondary.is_empty();
+    let pad_l = 86.0_f64;
+    let pad_r = if has_right { 86.0_f64 } else { 28.0_f64 };
+    let pad_t = if opts.show_legend { 54.0_f64 } else { 40.0_f64 };
+    let pad_b = 54.0_f64;
+    let plot_w = (w as f64 - pad_l - pad_r).max(16.0);
+    let plot_h = (h as f64 - pad_t - pad_b).max(16.0);
+
+    canvas.fill_rect(
+        pad_l as i32,
+        pad_t as i32,
+        plot_w as i32,
+        plot_h as i32,
+        PLOT_BG_COLOR,
+    );
+
+    let map_x = |x: f64| -> f64 {
+        pad_l + ((x - prep.x_min) / (prep.x_max - prep.x_min).max(1e-12)) * plot_w
+    };
+    let map_y1 = |y: f64| -> f64 {
+        pad_t + (1.0 - (y - prep.y1_min) / (prep.y1_max - prep.y1_min).max(1e-12)) * plot_h
+    };
+    let map_y2 = |y: f64| -> f64 {
+        pad_t + (1.0 - (y - prep.y2_min) / (prep.y2_max - prep.y2_min).max(1e-12)) * plot_h
+    };
+
+    canvas.draw_text_center((w / 2) as i32, 8, &opts.title, 2, TEXT_COLOR);
+    if opts.show_legend {
+        let mut legend_curves: Vec<&PreparedCurve> = Vec::with_capacity(1 + prep.secondary.len());
+        legend_curves.push(&prep.primary);
+        for c in &prep.secondary {
+            legend_curves.push(c);
+        }
+        draw_canvas_inline_curve_legend(&mut canvas, w, 30, &legend_curves);
+    }
+
+    // Left Y ticks & horizontal grid
+    for &yt in &prep.y1_ticks {
+        let py = map_y1(yt);
+        if opts.show_grid {
+            canvas.draw_line(pad_l, py, pad_l + plot_w, py, 1, GRID_COLOR);
+        }
+        canvas.draw_line(pad_l - 4.0, py, pad_l, py, 1, prep.primary.rgba);
+        canvas.draw_text_right(
+            pad_l as i32 - 8,
+            py as i32 - 3,
+            &format_tick(yt),
+            1,
+            MUTED_TEXT_COLOR,
+        );
+    }
+
+    // Right Y ticks
+    if has_right {
+        let rx = pad_l + plot_w;
+        let sec_rgba = prep.secondary[0].rgba;
+        for &yt in &prep.y2_ticks {
+            let py = map_y2(yt);
+            canvas.draw_line(rx, py, rx + 4.0, py, 1, sec_rgba);
+            canvas.draw_text(
+                rx as i32 + 8,
+                py as i32 - 3,
+                &format_tick(yt),
+                1,
+                MUTED_TEXT_COLOR,
+            );
+        }
+    }
+
+    // X grid & non-overlapping ticks
+    let spaced_x = filter_spaced_x_ticks(&prep.x_ticks, map_x, 6.0, 8.0);
+    for (_, px, lbl) in spaced_x {
+        if opts.show_grid {
+            canvas.draw_line(px, pad_t, px, pad_t + plot_h, 1, GRID_COLOR);
+        }
+        canvas.draw_line(px, pad_t + plot_h, px, pad_t + plot_h + 4.0, 1, AXIS_COLOR);
+        canvas.draw_text_center(
+            px.round() as i32,
+            (pad_t + plot_h) as i32 + 10,
+            lbl,
+            1,
+            MUTED_TEXT_COLOR,
+        );
+    }
+
+    // Curves + markers
+    draw_canvas_curve(
+        &mut canvas,
+        &prep.primary.points,
+        map_x,
+        map_y1,
+        prep.primary.rgba,
+        prep.primary.dashed,
+        true,
+    );
+    for curve in &prep.secondary {
+        draw_canvas_curve(
+            &mut canvas,
+            &curve.points,
+            map_x,
+            map_y2,
+            curve.rgba,
+            curve.dashed,
+            true,
+        );
+    }
+
+    // Axes border
+    canvas.draw_line(pad_l, pad_t, pad_l, pad_t + plot_h, 2, AXIS_COLOR);
+    canvas.draw_line(
+        pad_l,
+        pad_t + plot_h,
+        pad_l + plot_w,
+        pad_t + plot_h,
+        2,
+        AXIS_COLOR,
+    );
+    if has_right {
+        canvas.draw_line(
+            pad_l + plot_w,
+            pad_t,
+            pad_l + plot_w,
+            pad_t + plot_h,
+            2,
+            AXIS_COLOR,
+        );
+    }
+
+    // Axis titles
+    canvas.draw_text_center(
+        (pad_l + plot_w * 0.5) as i32,
+        h as i32 - 18,
+        &prep.x_label,
+        1,
+        TEXT_COLOR,
+    );
+    canvas.draw_text_vertical(
+        10,
+        (pad_t + plot_h * 0.5) as i32,
+        &prep.y1_label,
+        1,
+        prep.primary.rgba,
+    );
+    if has_right {
+        canvas.draw_text_vertical(
+            w as i32 - 16,
+            (pad_t + plot_h * 0.5) as i32,
+            &prep.y2_label,
+            1,
+            prep.secondary[0].rgba,
+        );
+    }
+
+    Ok(canvas.encode_png())
 }
 
 fn write_svg_curve_segments(
