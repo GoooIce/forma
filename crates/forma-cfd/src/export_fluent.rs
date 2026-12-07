@@ -101,39 +101,36 @@ pub fn export_fluent_msh_string_with_spec(mesh: &VolumeMesh, spec: &CaseSpec) ->
     export_fluent_msh_internal(mesh, Some(spec))
 }
 
-fn fluent_bc_for_patch(
-    name: &str,
+/// Map a `Boundary Patch` kind and optional declarative spec to ANSYS Fluent's
+/// `(bc_type_id, zone_type_name)`, consistently distinguishing `pressure-inlet` vs `velocity-inlet`.
+pub(crate) fn fluent_bc_for_patch_spec(
     kind: PatchKind,
-    spec: Option<&CaseSpec>,
+    pspec: Option<&BoundaryPatchSpec>,
+    has_velocity_hook: bool,
 ) -> (u32, &'static str) {
     match kind {
         PatchKind::Wall => (3, "wall"),
         PatchKind::Outlet => (5, "pressure-outlet"),
         PatchKind::Symmetry => (7, "symmetry"),
         PatchKind::Inlet => {
-            if let Some(cs) = spec {
-                let is_pressure_inlet = is_pressure_inlet_patch(name, cs);
-                if is_pressure_inlet {
-                    return (4, "pressure-inlet");
-                }
+            let is_pressure_inlet = pspec.is_some_and(|p| {
+                p.kind == PatchKind::Inlet
+                    && p.pressure.is_some()
+                    && p.velocity.is_none()
+                    && p.velocity_magnitude.is_none()
+                    && !has_velocity_hook
+            });
+            if is_pressure_inlet {
+                (4, "pressure-inlet")
+            } else {
+                (10, "velocity-inlet")
             }
-            (10, "velocity-inlet")
         }
     }
 }
 
-fn is_pressure_inlet_patch(name: &str, spec: &CaseSpec) -> bool {
-    let Some(pspec): Option<&BoundaryPatchSpec> = spec.patches.iter().find(|p| p.name == name)
-    else {
-        return false;
-    };
-    if pspec.kind != PatchKind::Inlet || pspec.pressure.is_none() {
-        return false;
-    }
-    if pspec.velocity.is_some() || pspec.velocity_magnitude.is_some() {
-        return false;
-    }
-    let has_vel_hook = spec.hooks.iter().any(|h| {
+fn patch_has_velocity_hook(name: &str, spec: &CaseSpec) -> bool {
+    spec.hooks.iter().any(|h| {
         h.patch.as_deref() == Some(name)
             && matches!(
                 h.field,
@@ -142,8 +139,21 @@ fn is_pressure_inlet_patch(name: &str, spec: &CaseSpec) -> bool {
                     | HookField::VelocityY
                     | HookField::VelocityZ
             )
-    });
-    !has_vel_hook
+    })
+}
+
+fn fluent_bc_for_patch(
+    name: &str,
+    kind: PatchKind,
+    spec: Option<&CaseSpec>,
+) -> (u32, &'static str) {
+    let pspec = spec.and_then(|cs| cs.patches.iter().find(|p| p.name == name));
+    let has_vel_hook = spec.is_some_and(|cs| patch_has_velocity_hook(name, cs));
+    fluent_bc_for_patch_spec(kind, pspec, has_vel_hook)
+}
+
+fn is_pressure_inlet_patch(name: &str, spec: &CaseSpec) -> bool {
+    fluent_bc_for_patch(name, PatchKind::Inlet, Some(spec)).0 == 4
 }
 
 fn classify_face_zone_type(faces: &[Vec<usize>]) -> u32 {
@@ -951,22 +961,6 @@ pub fn validate_fluent_msh(msh: &str) -> Result<FluentMshSummary> {
     })
 }
 
-fn sanitize_filename_slug(name: &str) -> String {
-    let mut slug = String::with_capacity(name.len());
-    for ch in name.chars() {
-        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
-            slug.push(ch);
-        } else {
-            slug.push('_');
-        }
-    }
-    if slug.is_empty() {
-        "cfd_case".to_string()
-    } else {
-        slug
-    }
-}
-
 fn hook_field_label(field: HookField) -> &'static str {
     match field {
         HookField::Velocity => "velocity",
@@ -996,7 +990,7 @@ pub fn export_fluent_bundle(
 ) -> Result<FluentBundle> {
     spec.validate()?;
 
-    let slug = sanitize_filename_slug(&spec.name);
+    let slug = crate::sanitize_slug(&spec.name);
     let msh_filename = format!("{slug}.msh");
     let stl_filename = format!("{slug}.stl");
     let journal_filename = "run.jou".to_string();
@@ -1148,7 +1142,7 @@ fn render_fluent_solver_journal(ctx: &JournalInputs<'_>) -> String {
         .find(|s| s.macro_kind == "DEFINE_PROPERTY" && s.field == HookField::ThermalConductivity);
 
     let _ = writeln!(out, "; Fluid material '{}' (SI units)", spec.fluid.name);
-    let mat_name = sanitize_filename_slug(&spec.fluid.name);
+    let mat_name = crate::sanitize_slug(&spec.fluid.name);
     let rho_arg = match rho_sym {
         Some(s) => format!("yes user-defined \"{}::libudf\"", s.c_name),
         None => format!("yes constant {:.8e}", spec.fluid.density),

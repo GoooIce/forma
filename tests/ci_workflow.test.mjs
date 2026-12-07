@@ -85,6 +85,7 @@ test("Rust workspace test job runs across ubuntu-latest, macos-latest, and windo
     "forma-server",
     "forma-print",
     "forma-wasm",
+    "forma-cfd",
   ]) {
     assert.ok(
       cmd.includes(`-p ${crate}`),

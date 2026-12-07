@@ -724,7 +724,7 @@ fn bridge_dry_run_builds_deterministic_docker_openfoam_and_ssh_fluent_plans() {
         user: Some("cfduser".into()),
         port: Some(2222),
         remote_dir: "/scratch/cfduser/duct run".into(),
-        identity_file: Some("/home/cfduser/.ssh/id_ed25519".into()),
+        identity_file: Some("/home/user/.ssh/id_ed25519".into()),
     });
     fl_ssh.results_dir = Some("/tmp/my case/results".into());
 
@@ -962,4 +962,337 @@ fn bridge_plans_parallel_local_openfoam_and_ssh_openfoam() {
 
     #[cfg(unix)]
     assert!(is_tool_available("sh"));
+}
+
+#[test]
+fn openfoam_wall_heat_flux_hook_emits_neumann_coded_mixed_gradient_over_k() {
+    let toml = r#"
+name = "wall_flux_coded_mixed"
+unit = "m"
+
+[geometry]
+script = """
+duct = box(0.2, 0.04, 0.04)
+  | tag("inlet", faces=min_x)
+  | tag("outlet", faces=max_x)
+  | tag("heated_wall", faces=min_z)
+"""
+
+[fluid]
+name = "water"
+density = 998.0
+viscosity = 0.001
+specific_heat = 4182.0
+thermal_conductivity = 0.6
+
+[thermal]
+enabled = true
+initial_temperature = 300.0
+
+[[patches]]
+name = "inlet"
+kind = "inlet"
+velocity = [0.1, 0.0, 0.0]
+temperature = 300.0
+
+[[patches]]
+name = "outlet"
+kind = "outlet"
+pressure = 0.0
+
+[[patches]]
+name = "heated_wall"
+kind = "wall"
+hook = "spatial_flux"
+
+[[hooks]]
+name = "spatial_flux"
+target = "wall_heat_flux"
+field = "heat_flux"
+patch = "heated_wall"
+baseline = "q0 * (1.0 + 0.5 * x)"
+params = { q0 = 5000.0 }
+
+[mesh]
+strategy = "structured"
+divisions = [4, 2, 2]
+"#;
+    let (spec, bound, mesh) = mesh_from_toml(toml);
+    let hooks = CompiledHookSet::compile(&spec.hooks).expect("compile hooks");
+    let case = export_openfoam_case(&spec, &bound, &mesh, &hooks, HookVariant::Baseline)
+        .expect("export openfoam case");
+    let sum = validate_openfoam_case(&case).expect("validate openfoam case");
+
+    let t_file = case.file("0/T").expect("0/T");
+    assert!(
+        t_file.contains("type            codedMixed;"),
+        "WallHeatFlux must emit codedMixed in 0/T:\n{t_file}"
+    );
+    assert!(
+        !t_file.contains("codedFixedValue"),
+        "WallHeatFlux must NOT emit Dirichlet codedFixedValue in 0/T:\n{t_file}"
+    );
+    assert!(t_file.contains("refValue        uniform 0;"), "0/T:\n{t_file}");
+    assert!(t_file.contains("refGradient     uniform 0;"), "0/T:\n{t_file}");
+    assert!(t_file.contains("valueFraction   uniform 0;"), "0/T:\n{t_file}");
+    assert!(t_file.contains("this->refGrad()"), "0/T:\n{t_file}");
+    assert!(t_file.contains("const scalar _forma_k = 0.6;"), "0/T:\n{t_file}");
+    assert!(t_file.contains("_forma_val / _forma_k"), "0/T:\n{t_file}");
+    assert_eq!(sum.coded_fixed_value_count, 0);
+    assert_eq!(sum.coded_mixed_count, 1);
+}
+
+#[test]
+fn openfoam_coded_sources_and_pressure_hooks_apply_exact_kinematic_scaling() {
+    let toml = r#"
+name = "kinematic_scaling_case"
+unit = "m"
+
+[geometry]
+script = """
+duct = box(0.2, 0.04, 0.04)
+  | tag("inlet", faces=min_x)
+  | tag("outlet", faces=max_x)
+"""
+
+[fluid]
+name = "water"
+density = 998.0
+viscosity = 0.001
+specific_heat = 4182.0
+thermal_conductivity = 0.6
+reference_pressure = 101325.0
+
+[thermal]
+enabled = true
+initial_temperature = 300.0
+
+[[patches]]
+name = "inlet"
+kind = "inlet"
+pressure = 101400.0
+temperature = 300.0
+hook = "inlet_p"
+
+[[patches]]
+name = "outlet"
+kind = "outlet"
+pressure = 101325.0
+
+[[hooks]]
+name = "inlet_p"
+target = "boundary_profile"
+field = "pressure"
+patch = "inlet"
+baseline = "p0 + 10.0 * y"
+params = { p0 = 101400.0 }
+
+[[hooks]]
+name = "vol_heat"
+target = "volumetric_source"
+field = "heat_source"
+baseline = "q_dot"
+params = { q_dot = 25000.0 }
+
+[[hooks]]
+name = "drag_x"
+target = "volumetric_source"
+field = "momentum_source_x"
+baseline = "-12.0 * u"
+
+[mesh]
+strategy = "structured"
+divisions = [4, 2, 2]
+"#;
+    let (spec, bound, mesh) = mesh_from_toml(toml);
+    let hooks = CompiledHookSet::compile(&spec.hooks).expect("compile hooks");
+    let case = export_openfoam_case(&spec, &bound, &mesh, &hooks, HookVariant::Baseline)
+        .expect("export openfoam case");
+    validate_openfoam_case(&case).expect("validate openfoam case");
+
+    let fv_opts = case.file("constant/fvOptions").expect("constant/fvOptions");
+    assert!(
+        fv_opts.contains("const scalar _forma_rho = 998.0;")
+            && fv_opts.contains("const scalar _forma_cp = 4182.0;")
+            && fv_opts.contains("(_forma_val / (_forma_rho * _forma_cp)) * _forma_V[_forma_i]"),
+        "HeatSource scalarCodedSource must divide by (rho * cp):\n{fv_opts}"
+    );
+    assert!(
+        fv_opts.contains("(_forma_val / _forma_rho) * _forma_V[_forma_i]"),
+        "MomentumSource vectorCodedSource must divide by rho:\n{fv_opts}"
+    );
+
+    let p_file = case.file("0/p").expect("0/p");
+    assert!(
+        p_file.contains("const scalar _forma_rho = 998.0;")
+            && p_file.contains("const scalar _forma_pRef = 101325.0;")
+            && p_file.contains("(_forma_val - _forma_pRef) / _forma_rho"),
+        "Pressure codedFixedValue in 0/p must scale to kinematic gauge pressure (p - p_ref) / rho:\n{p_file}"
+    );
+}
+
+#[test]
+fn openfoam_combines_multiple_velocity_component_hooks_on_one_patch_in_0_u() {
+    let toml = r#"
+name = "multi_vel_component_inlet"
+unit = "m"
+
+[geometry]
+script = """
+duct = box(0.2, 0.04, 0.04)
+  | tag("inlet", faces=min_x)
+  | tag("outlet", faces=max_x)
+"""
+
+[fluid]
+name = "water"
+density = 998.0
+viscosity = 0.001
+
+[[patches]]
+name = "inlet"
+kind = "inlet"
+hook = "inlet_ux"
+
+[[patches]]
+name = "outlet"
+kind = "outlet"
+pressure = 0.0
+
+[[hooks]]
+name = "inlet_ux"
+target = "boundary_profile"
+field = "velocity_x"
+patch = "inlet"
+baseline = "u0 * (1.0 - (y / half_h)^2)"
+params = { u0 = 0.2, half_h = 0.02 }
+
+[[hooks]]
+name = "inlet_uy"
+target = "boundary_profile"
+field = "velocity_y"
+patch = "inlet"
+baseline = "u0 * sin(pi * y / half_h)"
+params = { u0 = 0.05, half_h = 0.02 }
+
+[mesh]
+strategy = "structured"
+divisions = [4, 2, 2]
+"#;
+    let (spec, bound, mesh) = mesh_from_toml(toml);
+    let hooks = CompiledHookSet::compile(&spec.hooks).expect("compile hooks");
+    let case = export_openfoam_case(&spec, &bound, &mesh, &hooks, HookVariant::Baseline)
+        .expect("export openfoam case");
+    let sum = validate_openfoam_case(&case).expect("validate openfoam case");
+
+    assert_eq!(
+        sum.coded_fixed_value_count, 1,
+        "inlet must have exactly one combined codedFixedValue entry in 0/U"
+    );
+    let u_file = case.file("0/U").expect("0/U");
+    assert!(u_file.contains("0.2"), "missing VelocityX param u0=0.2 in 0/U:\n{u_file}");
+    assert!(u_file.contains("0.05"), "missing VelocityY param u0=0.05 in 0/U:\n{u_file}");
+    assert!(
+        u_file.contains("Foam::pow("),
+        "missing VelocityX expression in 0/U:\n{u_file}"
+    );
+    assert!(
+        u_file.contains("Foam::sin("),
+        "missing VelocityY expression in 0/U:\n{u_file}"
+    );
+    assert!(
+        u_file.contains("vector(_forma_vx, _forma_vy, _forma_vz)"),
+        "combined hook must assign all three components simultaneously:\n{u_file}"
+    );
+}
+
+#[test]
+fn openfoam_material_property_hooks_update_nu_dt_and_kappa_fields_in_control_dict() {
+    let toml = r#"
+name = "variable_props_case"
+unit = "m"
+
+[geometry]
+script = """
+duct = box(0.2, 0.04, 0.04)
+  | tag("inlet", faces=min_x)
+  | tag("outlet", faces=max_x)
+"""
+
+[fluid]
+name = "water"
+density = 998.0
+viscosity = 0.001
+specific_heat = 4182.0
+thermal_conductivity = 0.6
+
+[thermal]
+enabled = true
+initial_temperature = 300.0
+
+[[patches]]
+name = "inlet"
+kind = "inlet"
+velocity = [0.1, 0.0, 0.0]
+temperature = 300.0
+
+[[patches]]
+name = "outlet"
+kind = "outlet"
+pressure = 0.0
+
+[[hooks]]
+name = "temp_viscosity"
+target = "material_property"
+field = "viscosity"
+baseline = "mu0 * exp(-0.01 * (T - 300.0))"
+params = { mu0 = 0.001 }
+
+[[hooks]]
+name = "temp_conductivity"
+target = "material_property"
+field = "thermal_conductivity"
+baseline = "k0 * (1.0 + 0.002 * (T - 300.0))"
+params = { k0 = 0.6 }
+
+[mesh]
+strategy = "structured"
+divisions = [4, 2, 2]
+"#;
+    let (spec, bound, mesh) = mesh_from_toml(toml);
+    let hooks = CompiledHookSet::compile(&spec.hooks).expect("compile hooks");
+    let case = export_openfoam_case(&spec, &bound, &mesh, &hooks, HookVariant::Baseline)
+        .expect("export openfoam case");
+    validate_openfoam_case(&case).expect("validate openfoam case");
+
+    let ctrl = case.file("system/controlDict").expect("system/controlDict");
+    assert!(
+        ctrl.contains("executeAtStart  true;"),
+        "MaterialProperty coded functionObject must executeAtStart true:\n{ctrl}"
+    );
+    assert!(
+        ctrl.contains("foundObject<volScalarField>(\"nu\")")
+            && ctrl.contains("lookupObjectRef<volScalarField>(\"nu\")")
+            && ctrl.contains("_forma_val / _forma_rho"),
+        "Viscosity MaterialProperty hook must update volScalarField 'nu' = mu(T) / rho:\n{ctrl}"
+    );
+    assert!(
+        ctrl.contains("foundObject<volScalarField>(\"DT\")")
+            && ctrl.contains("lookupObjectRef<volScalarField>(\"DT\")")
+            && ctrl.contains("_forma_val / (_forma_rho * _forma_cp)"),
+        "ThermalConductivity MaterialProperty hook must update volScalarField 'DT' = k(T) / (rho * cp):\n{ctrl}"
+    );
+    assert!(
+        ctrl.contains("foundObject<volScalarField>(\"kappa\")")
+            && ctrl.contains("lookupObjectRef<volScalarField>(\"kappa\")"),
+        "ThermalConductivity MaterialProperty hook must also update 'kappa' when present:\n{ctrl}"
+    );
+    assert!(
+        ctrl.contains("correctBoundaryConditions()"),
+        "MaterialProperty field update must call correctBoundaryConditions():\n{ctrl}"
+    );
+    assert!(
+        ctrl.contains("returnReduce("),
+        "MaterialProperty functionObject must retain parallel returnReduce logging:\n{ctrl}"
+    );
 }

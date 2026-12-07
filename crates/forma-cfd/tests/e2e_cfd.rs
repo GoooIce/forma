@@ -361,10 +361,17 @@ fn mcp_tools_list_exposes_exact_4_compact_tools_and_handles_protocol_lifecycle()
 
     let schema_bytes = serde_json::to_string(&tools).expect("serialize tools").len();
     assert!(
-        schema_bytes < 1800,
+        schema_bytes < 1600,
         "MCP tool schema too large: {schema_bytes} bytes (~{} tokens)",
         schema_bytes / 4
     );
+    for tool in arr {
+        assert_eq!(
+            tool["inputSchema"]["properties"]["verbose"]["type"], "boolean",
+            "tool '{}' must expose optional boolean 'verbose' property",
+            tool["name"]
+        );
+    }
 
     let init = handle_rpc_request(&json!({
         "jsonrpc": "2.0",
@@ -422,8 +429,8 @@ fn mcp_in_process_calls_all_four_tools_end_to_end() {
     let tmp = TempDirGuard::new("mcp_inproc");
     let out_dir = tmp.join("run_out");
 
-    // 1. cfd_inspect
-    let insp_resp = handle_rpc_request(&json!({
+    // 1. cfd_inspect (compact default + opt-in verbose JSON)
+    let insp_compact_resp = handle_rpc_request(&json!({
         "jsonrpc": "2.0",
         "id": 10,
         "method": "tools/call",
@@ -435,7 +442,37 @@ fn mcp_in_process_calls_all_four_tools_end_to_end() {
             }
         }
     }))
-    .expect("cfd_inspect response");
+    .expect("cfd_inspect compact response");
+    assert_eq!(insp_compact_resp["result"]["isError"], false);
+    let insp_compact_text = insp_compact_resp["result"]["content"][0]["text"]
+        .as_str()
+        .expect("inspect compact text");
+    assert!(
+        !insp_compact_text.trim_start().starts_with('{'),
+        "default cfd_inspect must return compact text, not JSON:\n{insp_compact_text}"
+    );
+    assert!(
+        insp_compact_text.len() < 700,
+        "default cfd_inspect too verbose ({} bytes):\n{insp_compact_text}",
+        insp_compact_text.len()
+    );
+    assert!(insp_compact_text.contains("OK case=e2e_heated_duct"));
+    assert!(insp_compact_text.contains("mesh=ready"));
+
+    let insp_resp = handle_rpc_request(&json!({
+        "jsonrpc": "2.0",
+        "id": 100,
+        "method": "tools/call",
+        "params": {
+            "name": "cfd_inspect",
+            "arguments": {
+                "case": dual_variant_heated_duct_toml(),
+                "mesh": true,
+                "verbose": true
+            }
+        }
+    }))
+    .expect("cfd_inspect verbose response");
     assert_eq!(insp_resp["result"]["isError"], false);
     let insp_payload: Value = serde_json::from_str(
         insp_resp["result"]["content"][0]["text"]
@@ -452,8 +489,8 @@ fn mcp_in_process_calls_all_four_tools_end_to_end() {
         3
     );
 
-    // 2. cfd_run
-    let run_resp = handle_rpc_request(&json!({
+    // 2. cfd_run (compact default + opt-in verbose JSON)
+    let run_compact_resp = handle_rpc_request(&json!({
         "jsonrpc": "2.0",
         "id": 11,
         "method": "tools/call",
@@ -465,19 +502,54 @@ fn mcp_in_process_calls_all_four_tools_end_to_end() {
             }
         }
     }))
-    .expect("cfd_run response");
-    assert_eq!(run_resp["result"]["isError"], false);
-    let run_payload: Value = serde_json::from_str(
-        run_resp["result"]["content"][0]["text"]
-            .as_str()
-            .expect("run text"),
-    )
-    .expect("run json");
-    assert_eq!(run_payload["report"]["status"], "ok");
+    .expect("cfd_run compact response");
+    assert_eq!(run_compact_resp["result"]["isError"], false);
+    let run_compact_text = run_compact_resp["result"]["content"][0]["text"]
+        .as_str()
+        .expect("run compact text");
+    assert!(
+        !run_compact_text.trim_start().starts_with('{'),
+        "default cfd_run must return compact text, not JSON:\n{run_compact_text}"
+    );
+    assert!(
+        run_compact_text.len() < 750,
+        "default cfd_run response too large ({} bytes, ~{} tokens):\n{run_compact_text}",
+        run_compact_text.len(),
+        run_compact_text.len() / 4
+    );
+    assert!(run_compact_text.contains("CFD OK [e2e_heated_duct]"));
+    assert!(run_compact_text.contains("delta(variant vs baseline):"));
     assert!(out_dir.join("baseline_summary.json").is_file());
     assert!(out_dir.join("variant_summary.json").is_file());
 
-    // 3. cfd_lint_udf (bad MPI UDF)
+    let run_resp = handle_rpc_request(&json!({
+        "jsonrpc": "2.0",
+        "id": 110,
+        "method": "tools/call",
+        "params": {
+            "name": "cfd_run",
+            "arguments": {
+                "case": dual_variant_heated_duct_toml(),
+                "out_dir": out_dir.to_str().expect("utf8"),
+                "verbose": true
+            }
+        }
+    }))
+    .expect("cfd_run verbose response");
+    assert_eq!(run_resp["result"]["isError"], false);
+    let run_verbose_text = run_resp["result"]["content"][0]["text"]
+        .as_str()
+        .expect("run verbose text");
+    assert!(
+        run_compact_text.len() * 3 < run_verbose_text.len(),
+        "compact cfd_run ({}B) should be >3x smaller than verbose JSON ({}B)",
+        run_compact_text.len(),
+        run_verbose_text.len()
+    );
+    let run_payload: Value = serde_json::from_str(run_verbose_text).expect("run json");
+    assert_eq!(run_payload["report"]["status"], "ok");
+
+    // 3. cfd_lint_udf (bad MPI UDF: compact default + verbose JSON)
     let bad_udf = r#"
 #include "udf.h"
 DEFINE_EXECUTE_AT_END(bad_hook) {
@@ -494,7 +566,7 @@ DEFINE_EXECUTE_AT_END(bad_hook) {
     fclose(fp);
 }
 "#;
-    let lint_resp = handle_rpc_request(&json!({
+    let lint_compact_resp = handle_rpc_request(&json!({
         "jsonrpc": "2.0",
         "id": 12,
         "method": "tools/call",
@@ -503,7 +575,30 @@ DEFINE_EXECUTE_AT_END(bad_hook) {
             "arguments": { "source": bad_udf }
         }
     }))
-    .expect("cfd_lint_udf response");
+    .expect("cfd_lint_udf compact response");
+    assert_eq!(lint_compact_resp["result"]["isError"], false);
+    let lint_compact_text = lint_compact_resp["result"]["content"][0]["text"]
+        .as_str()
+        .expect("lint compact text");
+    assert!(!lint_compact_text.trim_start().starts_with('{'));
+    assert!(
+        lint_compact_text.len() < 750,
+        "compact cfd_lint_udf too large ({} bytes):\n{lint_compact_text}",
+        lint_compact_text.len()
+    );
+    assert!(lint_compact_text.contains("UDF lint FAIL"));
+    assert!(lint_compact_text.contains("MPI-"));
+
+    let lint_resp = handle_rpc_request(&json!({
+        "jsonrpc": "2.0",
+        "id": 120,
+        "method": "tools/call",
+        "params": {
+            "name": "cfd_lint_udf",
+            "arguments": { "source": bad_udf, "verbose": true }
+        }
+    }))
+    .expect("cfd_lint_udf verbose response");
     assert_eq!(lint_resp["result"]["isError"], false);
     let lint_payload: Value = serde_json::from_str(
         lint_resp["result"]["content"][0]["text"]
@@ -514,10 +609,10 @@ DEFINE_EXECUTE_AT_END(bad_hook) {
     assert_eq!(lint_payload["report"]["passed"], false);
     assert!(lint_payload["report"]["error_count"].as_u64().expect("u64") >= 2);
 
-    // 4. cfd_compare (baseline_summary.json vs variant_summary.json + external Fluent .out)
+    // 4. cfd_compare (compact default + verbose JSON + external Fluent .out)
     let chart_svg = tmp.join("mcp_cmp.svg");
     let chart_png = tmp.join("mcp_cmp.png");
-    let cmp_resp = handle_rpc_request(&json!({
+    let cmp_compact_resp = handle_rpc_request(&json!({
         "jsonrpc": "2.0",
         "id": 13,
         "method": "tools/call",
@@ -531,7 +626,37 @@ DEFINE_EXECUTE_AT_END(bad_hook) {
             }
         }
     }))
-    .expect("cfd_compare response");
+    .expect("cfd_compare compact response");
+    assert_eq!(cmp_compact_resp["result"]["isError"], false);
+    let cmp_compact_text = cmp_compact_resp["result"]["content"][0]["text"]
+        .as_str()
+        .expect("cmp compact text");
+    assert!(!cmp_compact_text.trim_start().starts_with('{'));
+    assert!(
+        cmp_compact_text.len() < 750,
+        "compact cfd_compare too large ({} bytes):\n{cmp_compact_text}",
+        cmp_compact_text.len()
+    );
+    assert!(cmp_compact_text.contains("chart_svg:"));
+    assert!(std::fs::read_to_string(&chart_svg)
+        .expect("svg")
+        .starts_with("<svg"));
+    assert_valid_png(&std::fs::read(&chart_png).expect("png"));
+
+    let cmp_resp = handle_rpc_request(&json!({
+        "jsonrpc": "2.0",
+        "id": 130,
+        "method": "tools/call",
+        "params": {
+            "name": "cfd_compare",
+            "arguments": {
+                "baseline": out_dir.join("baseline_summary.json").to_str().expect("utf8"),
+                "variant": out_dir.join("variant_summary.json").to_str().expect("utf8"),
+                "verbose": true
+            }
+        }
+    }))
+    .expect("cfd_compare verbose response");
     assert_eq!(cmp_resp["result"]["isError"], false);
     let cmp_payload: Value = serde_json::from_str(
         cmp_resp["result"]["content"][0]["text"]
@@ -540,12 +665,8 @@ DEFINE_EXECUTE_AT_END(bad_hook) {
     )
     .expect("cmp json");
     assert_eq!(cmp_payload["report"]["mode"], "runs");
-    assert!(std::fs::read_to_string(&chart_svg)
-        .expect("svg")
-        .starts_with("<svg"));
-    assert_valid_png(&std::fs::read(&chart_png).expect("png"));
 
-    // Also test Screening RunSummary vs external Fluent .out table
+    // Also test Screening RunSummary vs external Fluent .out table (verbose JSON)
     let fluent_out = "iter continuity x-velocity y-velocity z-velocity energy\n\
                       1 1.0e-1 2.0e-1 1.0e-1 1.0e-1 5.0e-2\n\
                       50 4.0e-6 2.5e-6 1.5e-6 1.2e-6 8.0e-7\n";
@@ -557,7 +678,8 @@ DEFINE_EXECUTE_AT_END(bad_hook) {
             "name": "cfd_compare",
             "arguments": {
                 "baseline": out_dir.join("baseline_summary.json").to_str().expect("utf8"),
-                "variant": fluent_out
+                "variant": fluent_out,
+                "verbose": true
             }
         }
     }))
@@ -913,9 +1035,9 @@ fn mcp_live_stdio_subprocess_runs_initialize_list_and_all_four_tools() {
     let schema_bytes = serde_json::to_string(&list["result"]["tools"])
         .expect("serialize tools")
         .len();
-    assert!(schema_bytes < 1800, "schema bytes too large: {schema_bytes}");
+    assert!(schema_bytes < 1600, "schema bytes too large: {schema_bytes}");
 
-    // tools/call: cfd_inspect
+    // tools/call: cfd_inspect (compact default)
     let insp = send_and_recv(
         &mut stdin,
         &mut reader,
@@ -930,8 +1052,10 @@ fn mcp_live_stdio_subprocess_runs_initialize_list_and_all_four_tools() {
         }),
     );
     assert_eq!(insp["result"]["isError"], false);
+    let insp_text = insp["result"]["content"][0]["text"].as_str().expect("text");
+    assert!(insp_text.contains("OK case=e2e_heated_duct") && insp_text.len() < 700);
 
-    // tools/call: cfd_run
+    // tools/call: cfd_run (compact default)
     let run = send_and_recv(
         &mut stdin,
         &mut reader,
@@ -949,10 +1073,12 @@ fn mcp_live_stdio_subprocess_runs_initialize_list_and_all_four_tools() {
         }),
     );
     assert_eq!(run["result"]["isError"], false);
+    let run_text = run["result"]["content"][0]["text"].as_str().expect("text");
+    assert!(run_text.contains("CFD OK [e2e_heated_duct]") && run_text.len() < 750);
     assert!(out_dir.join("fluent/forma_hooks_baseline.c").is_file());
 
-    // tools/call: cfd_lint_udf (on generated Fluent UDF file)
-    let lint = send_and_recv(
+    // tools/call: cfd_lint_udf (compact default + verbose JSON on generated Fluent UDF file)
+    let lint_compact = send_and_recv(
         &mut stdin,
         &mut reader,
         &json!({
@@ -963,6 +1089,28 @@ fn mcp_live_stdio_subprocess_runs_initialize_list_and_all_four_tools() {
                 "name": "cfd_lint_udf",
                 "arguments": {
                     "source": out_dir.join("fluent/forma_hooks_baseline.c").to_str().expect("utf8")
+                }
+            }
+        }),
+    );
+    assert_eq!(lint_compact["result"]["isError"], false);
+    let lint_text = lint_compact["result"]["content"][0]["text"]
+        .as_str()
+        .expect("lint compact text");
+    assert!(lint_text.contains("UDF lint OK: 0 errors, 0 warnings") && lint_text.len() < 300);
+
+    let lint = send_and_recv(
+        &mut stdin,
+        &mut reader,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 50,
+            "method": "tools/call",
+            "params": {
+                "name": "cfd_lint_udf",
+                "arguments": {
+                    "source": out_dir.join("fluent/forma_hooks_baseline.c").to_str().expect("utf8"),
+                    "verbose": true
                 }
             }
         }),

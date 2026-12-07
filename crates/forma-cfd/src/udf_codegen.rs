@@ -7,7 +7,7 @@
 //!    `scalarCodedSource`/`vectorCodedSource`, and `coded` functionObjects)
 //!    using `Foam::` math, `returnReduce`, and `Pstream::master()`.
 
-use crate::case_spec::{HookField, HookTarget};
+use crate::case_spec::{FluidSpec, HookField, HookTarget};
 use crate::error::{CfdError, Result};
 use crate::physics_hook::{
     BinaryOp, BoolExpr, CompareOp, CompiledExpr, CompiledHook, CompiledHookSet, HookExpr, HookVar,
@@ -48,8 +48,43 @@ pub struct FluentUdfPair {
 #[serde(rename_all = "snake_case")]
 pub enum OpenFoamHookKind {
     CodedFixedValue,
+    CodedMixed,
     CodedSource,
     CodedFunctionObject,
+}
+
+/// Fluid reference properties used for OpenFOAM kinematic field and source scaling
+/// (`p_kin = (p - p_ref) / rho`, `S_T = q''' / (rho * cp)`, `S_U = f / rho`,
+/// `grad(T) = q'' / k`, `nu = mu / rho`, `DT = k / (rho * cp)`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct OpenFoamFluidProps {
+    pub density: f64,
+    pub specific_heat: f64,
+    pub thermal_conductivity: f64,
+    pub reference_pressure: f64,
+}
+
+impl Default for OpenFoamFluidProps {
+    fn default() -> Self {
+        Self {
+            density: 1.0,
+            specific_heat: 1.0,
+            thermal_conductivity: 1.0,
+            reference_pressure: 0.0,
+        }
+    }
+}
+
+impl OpenFoamFluidProps {
+    /// Extract OpenFOAM kinematic scaling properties from a `CaseSpec`'s [`FluidSpec`].
+    pub fn from_fluid(fluid: &FluidSpec) -> Self {
+        Self {
+            density: fluid.density,
+            specific_heat: fluid.specific_heat,
+            thermal_conductivity: fluid.thermal_conductivity,
+            reference_pressure: fluid.reference_pressure,
+        }
+    }
 }
 
 /// Single generated OpenFOAM C++ coded dictionary block.
@@ -201,16 +236,115 @@ pub fn emit_fluent_udf_pair(hooks: &CompiledHookSet) -> Result<FluentUdfPair> {
     Ok(FluentUdfPair { baseline, variant })
 }
 
-/// Emit OpenFOAM parallel C++ coded dictionary blocks for the requested `variant`.
+/// Emit OpenFOAM parallel C++ coded dictionary blocks for the requested `variant`
+/// using unit default fluid scaling (`rho = 1, cp = 1, k = 1, p_ref = 0`).
+///
+/// Prefer [`emit_openfoam_coded_hooks_with_fluid`] when exporting a concrete `CaseSpec`
+/// so kinematic scaling (`1/rho`, `1/(rho*cp)`, `1/k`, `p_ref`) matches the case fluid.
 pub fn emit_openfoam_coded_hooks(
     hooks: &CompiledHookSet,
     variant: HookVariant,
+) -> Result<GeneratedOpenFoamHooks> {
+    emit_openfoam_coded_hooks_with_fluid(hooks, variant, &OpenFoamFluidProps::default())
+}
+
+/// Emit OpenFOAM parallel C++ coded dictionary blocks for the requested `variant`
+/// with exact fluid property scaling (`rho`, `cp`, `k`, `p_ref`).
+pub fn emit_openfoam_coded_hooks_with_fluid(
+    hooks: &CompiledHookSet,
+    variant: HookVariant,
+    fluid: &OpenFoamFluidProps,
 ) -> Result<GeneratedOpenFoamHooks> {
     let v_tag = variant.as_str();
     let mut emitted = Vec::with_capacity(hooks.len());
     let mut used_names = BTreeSet::new();
 
+    // Detect patches with multiple velocity component hooks (VelocityX/Y/Z) so they are
+    // combined into a single `codedFixedValue` entry in `0/U` setting `(vx, vy, vz)` together.
+    let mut vel_comp_counts: std::collections::BTreeMap<&str, usize> =
+        std::collections::BTreeMap::new();
     for hook in hooks.hooks() {
+        if hook.target() == HookTarget::BoundaryProfile
+            && matches!(
+                hook.field(),
+                HookField::VelocityX | HookField::VelocityY | HookField::VelocityZ
+            )
+        {
+            if let Some(patch_name) = hook.patch() {
+                *vel_comp_counts.entry(patch_name).or_insert(0) += 1;
+            }
+        }
+    }
+    let mut emitted_combined_vel_patches: BTreeSet<String> = BTreeSet::new();
+
+    for hook in hooks.hooks() {
+        if hook.target() == HookTarget::BoundaryProfile
+            && matches!(
+                hook.field(),
+                HookField::VelocityX | HookField::VelocityY | HookField::VelocityZ
+            )
+        {
+            if let Some(patch_name) = hook.patch() {
+                if vel_comp_counts.get(patch_name).copied().unwrap_or(0) > 1 {
+                    if !emitted_combined_vel_patches.insert(patch_name.to_string()) {
+                        continue;
+                    }
+                    let mut vx: Option<&CompiledHook> = None;
+                    let mut vy: Option<&CompiledHook> = None;
+                    let mut vz: Option<&CompiledHook> = None;
+                    let mut names: Vec<&str> = Vec::new();
+                    for h in hooks.hooks() {
+                        if h.target() == HookTarget::BoundaryProfile
+                            && h.patch() == Some(patch_name)
+                        {
+                            let slot = match h.field() {
+                                HookField::VelocityX => Some(&mut vx),
+                                HookField::VelocityY => Some(&mut vy),
+                                HookField::VelocityZ => Some(&mut vz),
+                                _ => None,
+                            };
+                            if let Some(target_slot) = slot {
+                                if target_slot.is_some() {
+                                    return Err(CfdError::PhysicsHook(format!(
+                                        "duplicate {:?} hook on Boundary Patch '{patch_name}'",
+                                        h.field()
+                                    )));
+                                }
+                                *target_slot = Some(h);
+                                names.push(h.name());
+                            }
+                        }
+                    }
+
+                    let entry_name =
+                        format!("forma_{}_velocity_{}", sanitize_ident(patch_name), v_tag);
+                    if !used_names.insert(entry_name.clone()) {
+                        return Err(CfdError::PhysicsHook(format!(
+                            "duplicate generated OpenFOAM entry name '{entry_name}'"
+                        )));
+                    }
+                    let dict_block = emit_openfoam_combined_velocity_fixed_value(
+                        &entry_name,
+                        patch_name,
+                        vx,
+                        vy,
+                        vz,
+                        variant,
+                    );
+                    emitted.push(GeneratedOpenFoamHook {
+                        hook_name: names.join("+"),
+                        variant,
+                        dict_kind: OpenFoamHookKind::CodedFixedValue,
+                        patch: Some(patch_name.to_string()),
+                        field: HookField::Velocity,
+                        entry_name,
+                        dict_block,
+                    });
+                    continue;
+                }
+            }
+        }
+
         let entry_name = format!("forma_{}_{}", sanitize_ident(hook.name()), v_tag);
         if !used_names.insert(entry_name.clone()) {
             return Err(CfdError::PhysicsHook(format!(
@@ -219,17 +353,25 @@ pub fn emit_openfoam_coded_hooks(
         }
         let expr = hook.expr_for(variant);
         let (dict_kind, dict_block) = match hook.target() {
-            HookTarget::BoundaryProfile | HookTarget::WallHeatFlux => (
+            HookTarget::WallHeatFlux => (
+                OpenFoamHookKind::CodedMixed,
+                emit_openfoam_coded_mixed_heat_flux(&entry_name, hook, expr, fluid),
+            ),
+            HookTarget::BoundaryProfile if hook.field() == HookField::HeatFlux => (
+                OpenFoamHookKind::CodedMixed,
+                emit_openfoam_coded_mixed_heat_flux(&entry_name, hook, expr, fluid),
+            ),
+            HookTarget::BoundaryProfile => (
                 OpenFoamHookKind::CodedFixedValue,
-                emit_openfoam_coded_fixed_value(&entry_name, hook, expr),
+                emit_openfoam_coded_fixed_value(&entry_name, hook, expr, fluid),
             ),
             HookTarget::VolumetricSource => (
                 OpenFoamHookKind::CodedSource,
-                emit_openfoam_coded_source(&entry_name, hook, expr),
+                emit_openfoam_coded_source(&entry_name, hook, expr, fluid),
             ),
             HookTarget::MaterialProperty | HookTarget::Adjust => (
                 OpenFoamHookKind::CodedFunctionObject,
-                emit_openfoam_coded_function_object(&entry_name, hook, expr),
+                emit_openfoam_coded_function_object(&entry_name, hook, expr, fluid),
             ),
         };
 
@@ -255,9 +397,21 @@ pub fn emit_openfoam_coded_hooks(
 
 /// Emit `baseline` and (if any hook defines a variant) `variant` OpenFOAM parallel C++ hook bundles.
 pub fn emit_openfoam_coded_hooks_pair(hooks: &CompiledHookSet) -> Result<OpenFoamHookPair> {
-    let baseline = emit_openfoam_coded_hooks(hooks, HookVariant::Baseline)?;
+    emit_openfoam_coded_hooks_pair_with_fluid(hooks, &OpenFoamFluidProps::default())
+}
+
+/// Emit `baseline` and optional `variant` OpenFOAM parallel C++ hook bundles with fluid scaling.
+pub fn emit_openfoam_coded_hooks_pair_with_fluid(
+    hooks: &CompiledHookSet,
+    fluid: &OpenFoamFluidProps,
+) -> Result<OpenFoamHookPair> {
+    let baseline = emit_openfoam_coded_hooks_with_fluid(hooks, HookVariant::Baseline, fluid)?;
     let variant = if hooks.has_variant() {
-        Some(emit_openfoam_coded_hooks(hooks, HookVariant::Variant)?)
+        Some(emit_openfoam_coded_hooks_with_fluid(
+            hooks,
+            HookVariant::Variant,
+            fluid,
+        )?)
     } else {
         None
     };
@@ -569,33 +723,42 @@ fn emit_fluent_monitor(out: &mut String, monitor_name: &str, variant_tag: &str) 
     let _ = writeln!(out, "    real _forma_vol_sum = 0.0;");
     let _ = writeln!(out, "    real _forma_temp_max = -1.0e30;");
     let _ = writeln!(out, "    real _forma_temp_min = 1.0e30;");
+    let _ = writeln!(out, "    int _forma_has_temp = 0;");
     let _ = writeln!(out, "#if !RP_HOST");
     let _ = writeln!(out, "    Domain *_forma_d = Get_Domain(1);");
     let _ = writeln!(out, "    Thread *_forma_t;");
     let _ = writeln!(out, "    cell_t _forma_c;");
     let _ = writeln!(out, "    thread_loop_c(_forma_t, _forma_d)");
     let _ = writeln!(out, "    {{");
-    let _ = writeln!(out, "        if (FLUID_CELL_THREAD_P(_forma_t))");
+    let _ = writeln!(out, "        if (FLUID_THREAD_P(_forma_t))");
     let _ = writeln!(out, "        {{");
+    let _ = writeln!(
+        out,
+        "            int _forma_thread_has_T = NNULLP(THREAD_STORAGE(_forma_t, SV_T));"
+    );
     let _ = writeln!(out, "            begin_c_loop_int(_forma_c, _forma_t)");
     let _ = writeln!(out, "            {{");
     let _ = writeln!(
         out,
         "                real _forma_cv = C_VOLUME(_forma_c, _forma_t);"
     );
-    let _ = writeln!(
-        out,
-        "                real _forma_ct = C_T(_forma_c, _forma_t);"
-    );
     let _ = writeln!(out, "                _forma_vol_sum += _forma_cv;");
+    let _ = writeln!(out, "                if (_forma_thread_has_T)");
+    let _ = writeln!(out, "                {{");
     let _ = writeln!(
         out,
-        "                if (_forma_ct > _forma_temp_max) _forma_temp_max = _forma_ct;"
+        "                    real _forma_ct = C_T(_forma_c, _forma_t);"
+    );
+    let _ = writeln!(out, "                    _forma_has_temp = 1;");
+    let _ = writeln!(
+        out,
+        "                    if (_forma_ct > _forma_temp_max) _forma_temp_max = _forma_ct;"
     );
     let _ = writeln!(
         out,
-        "                if (_forma_ct < _forma_temp_min) _forma_temp_min = _forma_ct;"
+        "                    if (_forma_ct < _forma_temp_min) _forma_temp_min = _forma_ct;"
     );
+    let _ = writeln!(out, "                }}");
     let _ = writeln!(out, "            }}");
     let _ = writeln!(out, "            end_c_loop_int(_forma_c, _forma_t)");
     let _ = writeln!(out, "        }}");
@@ -604,17 +767,29 @@ fn emit_fluent_monitor(out: &mut String, monitor_name: &str, variant_tag: &str) 
     let _ = writeln!(out, "    _forma_vol_sum = PRF_GRSUM1(_forma_vol_sum);");
     let _ = writeln!(out, "    _forma_temp_max = PRF_GRHIGH1(_forma_temp_max);");
     let _ = writeln!(out, "    _forma_temp_min = PRF_GRLOW1(_forma_temp_min);");
+    let _ = writeln!(out, "    _forma_has_temp = PRF_GIHIGH1(_forma_has_temp);");
     let _ = writeln!(out, "#endif");
     let _ = writeln!(out, "#endif");
     let _ = writeln!(
         out,
         "    node_to_host_real_3(_forma_vol_sum, _forma_temp_max, _forma_temp_min);"
     );
+    let _ = writeln!(out, "    node_to_host_int_1(_forma_has_temp);");
     let _ = writeln!(out, "#if !RP_NODE");
+    let _ = writeln!(out, "    if (_forma_has_temp)");
+    let _ = writeln!(out, "    {{");
     let _ = writeln!(
         out,
-        "    Message(\"[{monitor_name}] volume=%g T_min=%g T_max=%g\\n\", _forma_vol_sum, _forma_temp_min, _forma_temp_max);"
+        "        Message(\"[{monitor_name}] volume=%g T_min=%g T_max=%g\\n\", _forma_vol_sum, _forma_temp_min, _forma_temp_max);"
     );
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out, "    else");
+    let _ = writeln!(out, "    {{");
+    let _ = writeln!(
+        out,
+        "        Message(\"[{monitor_name}] volume=%g (isothermal)\\n\", _forma_vol_sum);"
+    );
+    let _ = writeln!(out, "    }}");
     let _ = writeln!(out, "#endif");
     let _ = writeln!(out, "}}");
 }
@@ -759,19 +934,36 @@ fn emit_c_expr(out: &mut String, expr: &HookExpr) {
 // ============================================================================
 
 fn emit_of_param_decls(out: &mut String, expr: &CompiledExpr, indent: &str) {
+    emit_of_param_decls_with_prefix(out, expr, "p_", indent);
+}
+
+fn emit_of_param_decls_with_prefix(
+    out: &mut String,
+    expr: &CompiledExpr,
+    prefix: &str,
+    indent: &str,
+) {
     for (name, &val) in expr.param_names().iter().zip(expr.param_values().iter()) {
-        let _ = writeln!(out, "{indent}const scalar p_{name} = {};", format_real(val));
+        let _ = writeln!(
+            out,
+            "{indent}const scalar {prefix}{name} = {};",
+            format_real(val)
+        );
     }
 }
 
-fn emit_of_field_lookups(
+fn any_expr_uses_var(exprs: &[&CompiledExpr], var: HookVar) -> bool {
+    exprs.iter().any(|e| e.uses_var(var))
+}
+
+fn emit_of_field_lookups_multi(
     out: &mut String,
-    expr: &CompiledExpr,
+    exprs: &[&CompiledExpr],
     db_expr: &str,
     patch_index_expr: Option<&str>,
     indent: &str,
 ) {
-    if expr.uses_var(HookVar::Temp) {
+    if any_expr_uses_var(exprs, HookVar::Temp) {
         if let Some(pidx) = patch_index_expr {
             let _ = writeln!(
                 out,
@@ -784,7 +976,7 @@ fn emit_of_field_lookups(
             );
         }
     }
-    if expr.uses_var(HookVar::P) {
+    if any_expr_uses_var(exprs, HookVar::P) {
         if let Some(pidx) = patch_index_expr {
             let _ = writeln!(
                 out,
@@ -797,7 +989,10 @@ fn emit_of_field_lookups(
             );
         }
     }
-    if expr.uses_var(HookVar::U) || expr.uses_var(HookVar::V) || expr.uses_var(HookVar::W) {
+    if any_expr_uses_var(exprs, HookVar::U)
+        || any_expr_uses_var(exprs, HookVar::V)
+        || any_expr_uses_var(exprs, HookVar::W)
+    {
         if let Some(pidx) = patch_index_expr {
             let _ = writeln!(
                 out,
@@ -812,6 +1007,79 @@ fn emit_of_field_lookups(
     }
 }
 
+fn emit_of_field_lookups(
+    out: &mut String,
+    expr: &CompiledExpr,
+    db_expr: &str,
+    patch_index_expr: Option<&str>,
+    indent: &str,
+) {
+    emit_of_field_lookups_multi(out, &[expr], db_expr, patch_index_expr, indent);
+}
+
+fn emit_of_loop_var_loads_multi(
+    out: &mut String,
+    exprs: &[&CompiledExpr],
+    coords_field: &str,
+    idx_var: &str,
+    indent: &str,
+) {
+    if any_expr_uses_var(exprs, HookVar::X) || any_expr_uses_var(exprs, HookVar::R) {
+        let _ = writeln!(
+            out,
+            "{indent}const scalar _forma_x = {coords_field}[{idx_var}].x();"
+        );
+    }
+    if any_expr_uses_var(exprs, HookVar::Y) || any_expr_uses_var(exprs, HookVar::R) {
+        let _ = writeln!(
+            out,
+            "{indent}const scalar _forma_y = {coords_field}[{idx_var}].y();"
+        );
+    }
+    if any_expr_uses_var(exprs, HookVar::Z) {
+        let _ = writeln!(
+            out,
+            "{indent}const scalar _forma_z = {coords_field}[{idx_var}].z();"
+        );
+    }
+    if any_expr_uses_var(exprs, HookVar::R) {
+        let _ = writeln!(
+            out,
+            "{indent}const scalar _forma_r = Foam::sqrt(_forma_x * _forma_x + _forma_y * _forma_y);"
+        );
+    }
+    if any_expr_uses_var(exprs, HookVar::Temp) {
+        let _ = writeln!(
+            out,
+            "{indent}const scalar _forma_T = _forma_TField[{idx_var}];"
+        );
+    }
+    if any_expr_uses_var(exprs, HookVar::P) {
+        let _ = writeln!(
+            out,
+            "{indent}const scalar _forma_p = _forma_pField[{idx_var}];"
+        );
+    }
+    if any_expr_uses_var(exprs, HookVar::U) {
+        let _ = writeln!(
+            out,
+            "{indent}const scalar _forma_u = _forma_UField[{idx_var}].x();"
+        );
+    }
+    if any_expr_uses_var(exprs, HookVar::V) {
+        let _ = writeln!(
+            out,
+            "{indent}const scalar _forma_v = _forma_UField[{idx_var}].y();"
+        );
+    }
+    if any_expr_uses_var(exprs, HookVar::W) {
+        let _ = writeln!(
+            out,
+            "{indent}const scalar _forma_w = _forma_UField[{idx_var}].z();"
+        );
+    }
+}
+
 fn emit_of_loop_var_loads(
     out: &mut String,
     expr: &CompiledExpr,
@@ -819,42 +1087,14 @@ fn emit_of_loop_var_loads(
     idx_var: &str,
     indent: &str,
 ) {
-    if expr.uses_var(HookVar::X) || expr.uses_var(HookVar::R) {
-        let _ = writeln!(out, "{indent}const scalar _forma_x = {coords_field}[{idx_var}].x();");
-    }
-    if expr.uses_var(HookVar::Y) || expr.uses_var(HookVar::R) {
-        let _ = writeln!(out, "{indent}const scalar _forma_y = {coords_field}[{idx_var}].y();");
-    }
-    if expr.uses_var(HookVar::Z) {
-        let _ = writeln!(out, "{indent}const scalar _forma_z = {coords_field}[{idx_var}].z();");
-    }
-    if expr.uses_var(HookVar::R) {
-        let _ = writeln!(
-            out,
-            "{indent}const scalar _forma_r = Foam::sqrt(_forma_x * _forma_x + _forma_y * _forma_y);"
-        );
-    }
-    if expr.uses_var(HookVar::Temp) {
-        let _ = writeln!(out, "{indent}const scalar _forma_T = _forma_TField[{idx_var}];");
-    }
-    if expr.uses_var(HookVar::P) {
-        let _ = writeln!(out, "{indent}const scalar _forma_p = _forma_pField[{idx_var}];");
-    }
-    if expr.uses_var(HookVar::U) {
-        let _ = writeln!(out, "{indent}const scalar _forma_u = _forma_UField[{idx_var}].x();");
-    }
-    if expr.uses_var(HookVar::V) {
-        let _ = writeln!(out, "{indent}const scalar _forma_v = _forma_UField[{idx_var}].y();");
-    }
-    if expr.uses_var(HookVar::W) {
-        let _ = writeln!(out, "{indent}const scalar _forma_w = _forma_UField[{idx_var}].z();");
-    }
+    emit_of_loop_var_loads_multi(out, &[expr], coords_field, idx_var, indent);
 }
 
 fn emit_openfoam_coded_fixed_value(
     entry_name: &str,
     hook: &CompiledHook,
     expr: &CompiledExpr,
+    fluid: &OpenFoamFluidProps,
 ) -> String {
     let mut out = String::with_capacity(1024);
     let patch_name = hook.patch().unwrap_or("patch");
@@ -884,6 +1124,18 @@ fn emit_openfoam_coded_fixed_value(
         }
     } else {
         let _ = writeln!(out, "        scalarField& _forma_field = *this;");
+    }
+    if hook.field() == HookField::Pressure {
+        let _ = writeln!(
+            out,
+            "        const scalar _forma_rho = {};",
+            format_real(fluid.density)
+        );
+        let _ = writeln!(
+            out,
+            "        const scalar _forma_pRef = {};",
+            format_real(fluid.reference_pressure)
+        );
     }
     if expr.uses_var(HookVar::T) {
         let _ = writeln!(out, "        const scalar _forma_time = this->db().time().value();");
@@ -928,6 +1180,12 @@ fn emit_openfoam_coded_fixed_value(
                 "            _forma_field[_forma_i] = vector(0.0, 0.0, _forma_val);"
             );
         }
+        HookField::Pressure => {
+            let _ = writeln!(
+                out,
+                "            _forma_field[_forma_i] = (_forma_val - _forma_pRef) / _forma_rho;"
+            );
+        }
         _ => {
             let _ = writeln!(out, "            _forma_field[_forma_i] = _forma_val;");
         }
@@ -947,10 +1205,183 @@ fn emit_openfoam_coded_fixed_value(
     out
 }
 
+fn emit_openfoam_combined_velocity_fixed_value(
+    entry_name: &str,
+    patch_name: &str,
+    vx: Option<&CompiledHook>,
+    vy: Option<&CompiledHook>,
+    vz: Option<&CompiledHook>,
+    variant: HookVariant,
+) -> String {
+    let mut out = String::with_capacity(1280);
+    let mut all_exprs: Vec<&CompiledExpr> = Vec::with_capacity(3);
+    if let Some(h) = vx {
+        all_exprs.push(h.expr_for(variant));
+    }
+    if let Some(h) = vy {
+        all_exprs.push(h.expr_for(variant));
+    }
+    if let Some(h) = vz {
+        all_exprs.push(h.expr_for(variant));
+    }
+
+    let _ = writeln!(out, "{patch_name}");
+    let _ = writeln!(out, "{{");
+    let _ = writeln!(out, "    type            codedFixedValue;");
+    let _ = writeln!(out, "    value           uniform (0 0 0);");
+    let _ = writeln!(out, "    name            {entry_name};");
+    let _ = writeln!(out, "    code");
+    let _ = writeln!(out, "    #{{");
+    let _ = writeln!(
+        out,
+        "        // Combined multi-component velocity hooks on '{patch_name}'"
+    );
+    let _ = writeln!(out, "        const fvPatch& _forma_patch = patch();");
+    let _ = writeln!(out, "        const vectorField& _forma_Cf = _forma_patch.Cf();");
+    let _ = writeln!(out, "        const scalarField& _forma_magSf = _forma_patch.magSf();");
+    let _ = writeln!(out, "        vectorField& _forma_field = *this;");
+    if any_expr_uses_var(&all_exprs, HookVar::T) {
+        let _ = writeln!(out, "        const scalar _forma_time = this->db().time().value();");
+    }
+    if let Some(h) = vx {
+        let _ = writeln!(out, "        // VelocityX hook '{}'", h.name());
+        emit_of_param_decls_with_prefix(&mut out, h.expr_for(variant), "p_x_", "        ");
+    }
+    if let Some(h) = vy {
+        let _ = writeln!(out, "        // VelocityY hook '{}'", h.name());
+        emit_of_param_decls_with_prefix(&mut out, h.expr_for(variant), "p_y_", "        ");
+    }
+    if let Some(h) = vz {
+        let _ = writeln!(out, "        // VelocityZ hook '{}'", h.name());
+        emit_of_param_decls_with_prefix(&mut out, h.expr_for(variant), "p_z_", "        ");
+    }
+    emit_of_field_lookups_multi(
+        &mut out,
+        &all_exprs,
+        "this->db()",
+        Some("_forma_patch.index()"),
+        "        ",
+    );
+    let _ = writeln!(out, "        scalar _forma_localFlux = 0.0;");
+    let _ = writeln!(out, "        forAll(_forma_Cf, _forma_i)");
+    let _ = writeln!(out, "        {{");
+    emit_of_loop_var_loads_multi(&mut out, &all_exprs, "_forma_Cf", "_forma_i", "            ");
+    if let Some(h) = vx {
+        let _ = write!(out, "            const scalar _forma_vx = ");
+        emit_of_expr_with_param_prefix(&mut out, h.expr_for(variant).ast(), "p_x_");
+        let _ = writeln!(out, ";");
+    } else {
+        let _ = writeln!(out, "            const scalar _forma_vx = 0.0;");
+    }
+    if let Some(h) = vy {
+        let _ = write!(out, "            const scalar _forma_vy = ");
+        emit_of_expr_with_param_prefix(&mut out, h.expr_for(variant).ast(), "p_y_");
+        let _ = writeln!(out, ";");
+    } else {
+        let _ = writeln!(out, "            const scalar _forma_vy = 0.0;");
+    }
+    if let Some(h) = vz {
+        let _ = write!(out, "            const scalar _forma_vz = ");
+        emit_of_expr_with_param_prefix(&mut out, h.expr_for(variant).ast(), "p_z_");
+        let _ = writeln!(out, ";");
+    } else {
+        let _ = writeln!(out, "            const scalar _forma_vz = 0.0;");
+    }
+    let _ = writeln!(
+        out,
+        "            _forma_field[_forma_i] = vector(_forma_vx, _forma_vy, _forma_vz);"
+    );
+    let _ = writeln!(
+        out,
+        "            _forma_localFlux += Foam::mag(_forma_field[_forma_i]) * _forma_magSf[_forma_i];"
+    );
+    let _ = writeln!(out, "        }}");
+    let _ = writeln!(
+        out,
+        "        const scalar _forma_globalFlux = returnReduce(_forma_localFlux, sumOp<scalar>());"
+    );
+    let _ = writeln!(out, "        (void)_forma_globalFlux;");
+    let _ = writeln!(out, "    #}};");
+    let _ = writeln!(out, "}}");
+    out
+}
+
+fn emit_openfoam_coded_mixed_heat_flux(
+    entry_name: &str,
+    hook: &CompiledHook,
+    expr: &CompiledExpr,
+    fluid: &OpenFoamFluidProps,
+) -> String {
+    let mut out = String::with_capacity(1152);
+    let patch_name = hook.patch().unwrap_or("patch");
+
+    let _ = writeln!(out, "{patch_name}");
+    let _ = writeln!(out, "{{");
+    let _ = writeln!(out, "    type            codedMixed;");
+    let _ = writeln!(out, "    refValue        uniform 0;");
+    let _ = writeln!(out, "    refGradient     uniform 0;");
+    let _ = writeln!(out, "    valueFraction   uniform 0;");
+    let _ = writeln!(out, "    name            {entry_name};");
+    let _ = writeln!(out, "    code");
+    let _ = writeln!(out, "    #{{");
+    let _ = writeln!(
+        out,
+        "        // Hook '{}': Neumann wall heat flux dT/dn = q'' / k",
+        hook.name()
+    );
+    let _ = writeln!(out, "        const fvPatch& _forma_patch = patch();");
+    let _ = writeln!(out, "        const vectorField& _forma_Cf = _forma_patch.Cf();");
+    let _ = writeln!(out, "        const scalarField& _forma_magSf = _forma_patch.magSf();");
+    let _ = writeln!(out, "        scalarField& _forma_refGrad = this->refGrad();");
+    let _ = writeln!(out, "        this->refValue() = 0.0;");
+    let _ = writeln!(out, "        this->valueFraction() = 0.0;");
+    let _ = writeln!(
+        out,
+        "        const scalar _forma_k = {};",
+        format_real(fluid.thermal_conductivity)
+    );
+    if expr.uses_var(HookVar::T) {
+        let _ = writeln!(out, "        const scalar _forma_time = this->db().time().value();");
+    }
+    emit_of_param_decls(&mut out, expr, "        ");
+    emit_of_field_lookups(
+        &mut out,
+        expr,
+        "this->db()",
+        Some("_forma_patch.index()"),
+        "        ",
+    );
+    let _ = writeln!(out, "        scalar _forma_localFlux = 0.0;");
+    let _ = writeln!(out, "        forAll(_forma_Cf, _forma_i)");
+    let _ = writeln!(out, "        {{");
+    emit_of_loop_var_loads(&mut out, expr, "_forma_Cf", "_forma_i", "            ");
+    let _ = write!(out, "            const scalar _forma_val = ");
+    emit_of_expr(&mut out, expr.ast());
+    let _ = writeln!(out, ";");
+    let _ = writeln!(
+        out,
+        "            _forma_refGrad[_forma_i] = _forma_val / _forma_k;"
+    );
+    let _ = writeln!(
+        out,
+        "            _forma_localFlux += _forma_val * _forma_magSf[_forma_i];"
+    );
+    let _ = writeln!(out, "        }}");
+    let _ = writeln!(
+        out,
+        "        const scalar _forma_globalFlux = returnReduce(_forma_localFlux, sumOp<scalar>());"
+    );
+    let _ = writeln!(out, "        (void)_forma_globalFlux;");
+    let _ = writeln!(out, "    #}};");
+    let _ = writeln!(out, "}}");
+    out
+}
+
 fn emit_openfoam_coded_source(
     entry_name: &str,
     hook: &CompiledHook,
     expr: &CompiledExpr,
+    fluid: &OpenFoamFluidProps,
 ) -> String {
     let mut out = String::with_capacity(1280);
     let is_momentum = matches!(
@@ -984,8 +1415,23 @@ fn emit_openfoam_coded_source(
     let _ = writeln!(out, "        const scalarField& _forma_V = mesh_.V();");
     if is_momentum {
         let _ = writeln!(out, "        vectorField& _forma_source = eqn.source();");
+        let _ = writeln!(
+            out,
+            "        const scalar _forma_rho = {};",
+            format_real(fluid.density)
+        );
     } else {
         let _ = writeln!(out, "        scalarField& _forma_source = eqn.source();");
+        let _ = writeln!(
+            out,
+            "        const scalar _forma_rho = {};",
+            format_real(fluid.density)
+        );
+        let _ = writeln!(
+            out,
+            "        const scalar _forma_cp = {};",
+            format_real(fluid.specific_heat)
+        );
     }
     if expr.uses_var(HookVar::T) {
         let _ = writeln!(out, "        const scalar _forma_time = mesh_.time().value();");
@@ -999,10 +1445,17 @@ fn emit_openfoam_coded_source(
     let _ = write!(out, "            const scalar _forma_val = ");
     emit_of_expr(&mut out, expr.ast());
     let _ = writeln!(out, ";");
-    let _ = writeln!(
-        out,
-        "            const scalar _forma_contrib = _forma_val * _forma_V[_forma_i];"
-    );
+    if is_momentum {
+        let _ = writeln!(
+            out,
+            "            const scalar _forma_contrib = (_forma_val / _forma_rho) * _forma_V[_forma_i];"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "            const scalar _forma_contrib = (_forma_val / (_forma_rho * _forma_cp)) * _forma_V[_forma_i];"
+        );
+    }
     match hook.field() {
         HookField::MomentumSourceX => {
             let _ = writeln!(out, "            _forma_source[_forma_i].x() -= _forma_contrib;");
@@ -1042,14 +1495,20 @@ fn emit_openfoam_coded_function_object(
     entry_name: &str,
     hook: &CompiledHook,
     expr: &CompiledExpr,
+    fluid: &OpenFoamFluidProps,
 ) -> String {
-    let mut out = String::with_capacity(1280);
+    let is_material = hook.target() == HookTarget::MaterialProperty;
+    let mut out = String::with_capacity(1536);
     let _ = writeln!(out, "{entry_name}");
     let _ = writeln!(out, "{{");
     let _ = writeln!(out, "    type            coded;");
     let _ = writeln!(out, "    libs            (\"libutilityFunctionObjects.so\");");
     let _ = writeln!(out, "    name            {entry_name};");
+    if is_material {
+        let _ = writeln!(out, "    executeAtStart  true;");
+    }
     let _ = writeln!(out, "    executeControl  timeStep;");
+    let _ = writeln!(out, "    executeInterval 1;");
     let _ = writeln!(out, "    writeControl    writeTime;");
     let _ = writeln!(out, "    codeInclude");
     let _ = writeln!(out, "    #{{");
@@ -1066,6 +1525,48 @@ fn emit_openfoam_coded_function_object(
     );
     let _ = writeln!(out, "        const vectorField& _forma_C = mesh().C();");
     let _ = writeln!(out, "        const scalarField& _forma_V = mesh().V();");
+    if is_material {
+        match hook.field() {
+            HookField::Viscosity => {
+                let _ = writeln!(
+                    out,
+                    "        const scalar _forma_rho = {};",
+                    format_real(fluid.density)
+                );
+                let _ = writeln!(
+                    out,
+                    "        volScalarField* _forma_nuPtr = mesh().foundObject<volScalarField>(\"nu\") ? &mesh().lookupObjectRef<volScalarField>(\"nu\") : nullptr;"
+                );
+            }
+            HookField::ThermalConductivity => {
+                let _ = writeln!(
+                    out,
+                    "        const scalar _forma_rho = {};",
+                    format_real(fluid.density)
+                );
+                let _ = writeln!(
+                    out,
+                    "        const scalar _forma_cp = {};",
+                    format_real(fluid.specific_heat)
+                );
+                let _ = writeln!(
+                    out,
+                    "        volScalarField* _forma_DTPtr = mesh().foundObject<volScalarField>(\"DT\") ? &mesh().lookupObjectRef<volScalarField>(\"DT\") : nullptr;"
+                );
+                let _ = writeln!(
+                    out,
+                    "        volScalarField* _forma_kappaPtr = mesh().foundObject<volScalarField>(\"kappa\") ? &mesh().lookupObjectRef<volScalarField>(\"kappa\") : nullptr;"
+                );
+            }
+            HookField::Density => {
+                let _ = writeln!(
+                    out,
+                    "        volScalarField* _forma_rhoPtr = mesh().foundObject<volScalarField>(\"rho\") ? &mesh().lookupObjectRef<volScalarField>(\"rho\") : nullptr;"
+                );
+            }
+            _ => {}
+        }
+    }
     if expr.uses_var(HookVar::T) {
         let _ = writeln!(out, "        const scalar _forma_time = mesh().time().value();");
     }
@@ -1080,6 +1581,45 @@ fn emit_openfoam_coded_function_object(
     let _ = write!(out, "            const scalar _forma_val = ");
     emit_of_expr(&mut out, expr.ast());
     let _ = writeln!(out, ";");
+    if is_material {
+        match hook.field() {
+            HookField::Viscosity => {
+                let _ = writeln!(out, "            if (_forma_nuPtr != nullptr)");
+                let _ = writeln!(out, "            {{");
+                let _ = writeln!(
+                    out,
+                    "                (*_forma_nuPtr)[_forma_i] = _forma_val / _forma_rho;"
+                );
+                let _ = writeln!(out, "            }}");
+            }
+            HookField::ThermalConductivity => {
+                let _ = writeln!(out, "            if (_forma_DTPtr != nullptr)");
+                let _ = writeln!(out, "            {{");
+                let _ = writeln!(
+                    out,
+                    "                (*_forma_DTPtr)[_forma_i] = _forma_val / (_forma_rho * _forma_cp);"
+                );
+                let _ = writeln!(out, "            }}");
+                let _ = writeln!(out, "            if (_forma_kappaPtr != nullptr)");
+                let _ = writeln!(out, "            {{");
+                let _ = writeln!(
+                    out,
+                    "                (*_forma_kappaPtr)[_forma_i] = _forma_val;"
+                );
+                let _ = writeln!(out, "            }}");
+            }
+            HookField::Density => {
+                let _ = writeln!(out, "            if (_forma_rhoPtr != nullptr)");
+                let _ = writeln!(out, "            {{");
+                let _ = writeln!(
+                    out,
+                    "                (*_forma_rhoPtr)[_forma_i] = _forma_val;"
+                );
+                let _ = writeln!(out, "            }}");
+            }
+            _ => {}
+        }
+    }
     let _ = writeln!(
         out,
         "            _forma_localSum += _forma_val * _forma_V[_forma_i];"
@@ -1093,6 +1633,36 @@ fn emit_openfoam_coded_function_object(
         "            _forma_localMin = Foam::min(_forma_localMin, _forma_val);"
     );
     let _ = writeln!(out, "        }}");
+    if is_material {
+        match hook.field() {
+            HookField::Viscosity => {
+                let _ = writeln!(out, "        if (_forma_nuPtr != nullptr)");
+                let _ = writeln!(out, "        {{");
+                let _ = writeln!(out, "            _forma_nuPtr->correctBoundaryConditions();");
+                let _ = writeln!(out, "        }}");
+            }
+            HookField::ThermalConductivity => {
+                let _ = writeln!(out, "        if (_forma_DTPtr != nullptr)");
+                let _ = writeln!(out, "        {{");
+                let _ = writeln!(out, "            _forma_DTPtr->correctBoundaryConditions();");
+                let _ = writeln!(out, "        }}");
+                let _ = writeln!(out, "        if (_forma_kappaPtr != nullptr)");
+                let _ = writeln!(out, "        {{");
+                let _ = writeln!(
+                    out,
+                    "            _forma_kappaPtr->correctBoundaryConditions();"
+                );
+                let _ = writeln!(out, "        }}");
+            }
+            HookField::Density => {
+                let _ = writeln!(out, "        if (_forma_rhoPtr != nullptr)");
+                let _ = writeln!(out, "        {{");
+                let _ = writeln!(out, "            _forma_rhoPtr->correctBoundaryConditions();");
+                let _ = writeln!(out, "        }}");
+            }
+            _ => {}
+        }
+    }
     let _ = writeln!(
         out,
         "        const scalar _forma_globalSum = returnReduce(_forma_localSum, sumOp<scalar>());"
@@ -1184,37 +1754,41 @@ fn emit_openfoam_monitor_function_object(variant_tag: &str) -> String {
     out
 }
 
-fn emit_of_bool(out: &mut String, expr: &BoolExpr) {
+fn emit_of_bool_with_param_prefix(out: &mut String, expr: &BoolExpr, param_prefix: &str) {
     match expr {
         BoolExpr::Compare { op, lhs, rhs } => {
             out.push('(');
-            emit_of_expr(out, lhs);
+            emit_of_expr_with_param_prefix(out, lhs, param_prefix);
             let _ = write!(out, " {} ", cmp_op_str(*op));
-            emit_of_expr(out, rhs);
+            emit_of_expr_with_param_prefix(out, rhs, param_prefix);
             out.push(')');
         }
         BoolExpr::Logical { op, lhs, rhs } => {
             out.push('(');
-            emit_of_bool(out, lhs);
+            emit_of_bool_with_param_prefix(out, lhs, param_prefix);
             let _ = write!(out, " {} ", logical_op_str(*op));
-            emit_of_bool(out, rhs);
+            emit_of_bool_with_param_prefix(out, rhs, param_prefix);
             out.push(')');
         }
         BoolExpr::Not(inner) => {
             out.push_str("(!");
-            emit_of_bool(out, inner);
+            emit_of_bool_with_param_prefix(out, inner, param_prefix);
             out.push(')');
         }
     }
 }
 
 fn emit_of_expr(out: &mut String, expr: &HookExpr) {
+    emit_of_expr_with_param_prefix(out, expr, "p_");
+}
+
+fn emit_of_expr_with_param_prefix(out: &mut String, expr: &HookExpr, param_prefix: &str) {
     match expr {
         HookExpr::Number(v) => out.push_str(&format_real(*v)),
         HookExpr::Pi => out.push_str("Foam::constant::mathematical::pi"),
         HookExpr::Var(var) => out.push_str(c_var_ident(*var)),
         HookExpr::Param { name, .. } => {
-            out.push_str("p_");
+            out.push_str(param_prefix);
             out.push_str(name);
         }
         HookExpr::Unary { op, expr } => {
@@ -1223,16 +1797,16 @@ fn emit_of_expr(out: &mut String, expr: &HookExpr) {
                 UnaryOp::Neg => out.push('-'),
                 UnaryOp::Pos => out.push('+'),
             }
-            emit_of_expr(out, expr);
+            emit_of_expr_with_param_prefix(out, expr, param_prefix);
             out.push(')');
         }
         HookExpr::Binary { op, lhs, rhs } => {
             let sym = match op {
                 BinaryOp::Pow => {
                     out.push_str("Foam::pow(");
-                    emit_of_expr(out, lhs);
+                    emit_of_expr_with_param_prefix(out, lhs, param_prefix);
                     out.push_str(", ");
-                    emit_of_expr(out, rhs);
+                    emit_of_expr_with_param_prefix(out, rhs, param_prefix);
                     out.push(')');
                     return;
                 }
@@ -1242,20 +1816,20 @@ fn emit_of_expr(out: &mut String, expr: &HookExpr) {
                 BinaryOp::Div => "/",
             };
             out.push('(');
-            emit_of_expr(out, lhs);
+            emit_of_expr_with_param_prefix(out, lhs, param_prefix);
             let _ = write!(out, " {sym} ");
-            emit_of_expr(out, rhs);
+            emit_of_expr_with_param_prefix(out, rhs, param_prefix);
             out.push(')');
         }
         HookExpr::Call { func, args } => {
             let fn_name = match func {
                 MathFn::Clamp => {
                     out.push_str("Foam::min(Foam::max(");
-                    emit_of_expr(out, &args[0]);
+                    emit_of_expr_with_param_prefix(out, &args[0], param_prefix);
                     out.push_str(", ");
-                    emit_of_expr(out, &args[1]);
+                    emit_of_expr_with_param_prefix(out, &args[1], param_prefix);
                     out.push_str("), ");
-                    emit_of_expr(out, &args[2]);
+                    emit_of_expr_with_param_prefix(out, &args[2], param_prefix);
                     out.push(')');
                     return;
                 }
@@ -1275,7 +1849,7 @@ fn emit_of_expr(out: &mut String, expr: &HookExpr) {
                 if idx > 0 {
                     out.push_str(", ");
                 }
-                emit_of_expr(out, arg);
+                emit_of_expr_with_param_prefix(out, arg, param_prefix);
             }
             out.push(')');
         }
@@ -1285,11 +1859,11 @@ fn emit_of_expr(out: &mut String, expr: &HookExpr) {
             else_branch,
         } => {
             out.push('(');
-            emit_of_bool(out, cond);
+            emit_of_bool_with_param_prefix(out, cond, param_prefix);
             out.push_str(" ? ");
-            emit_of_expr(out, then_branch);
+            emit_of_expr_with_param_prefix(out, then_branch, param_prefix);
             out.push_str(" : ");
-            emit_of_expr(out, else_branch);
+            emit_of_expr_with_param_prefix(out, else_branch, param_prefix);
             out.push(')');
         }
     }
