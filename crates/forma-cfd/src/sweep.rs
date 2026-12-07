@@ -8,7 +8,7 @@ use crate::mesher::{generate_volume_mesh, MeshOutcome};
 use crate::patches::bind_case_geometry;
 use crate::physics_hook::{CompiledHookSet, HookVariant};
 use crate::pipeline::{ArtifactKind, ArtifactRecord};
-use crate::post::RunSummary;
+use crate::post::{fmt_compact_num, RunSummary};
 use crate::solver::solve_screening;
 use crate::vec3::{norm3, scale3};
 use serde::{Deserialize, Serialize};
@@ -299,28 +299,26 @@ pub fn run_sweep(spec: &CaseSpec, opts: &SweepOptions) -> Result<SweepReport> {
     // Build deterministic row-major Cartesian product combinations.
     let combinations = build_cartesian_product(&sweep_cfg.params);
 
-    // Pre-validate parameter keys against a dry-run clone before spending solver time.
+    // Pre-validate EVERY combination before solving point #0 so invalid points fail fast.
     let mut param_targets: BTreeMap<String, SweepParamTarget> = BTreeMap::new();
-    if let Some(first) = combinations.first() {
-        let mut dry = spec.clone();
-        for (k, &v) in first {
-            let target = apply_param_override(&mut dry, k, v, opts.base_dir.as_deref())?;
-            param_targets.insert(k.clone(), target);
+    let mut prepared_points: Vec<(BTreeMap<String, f64>, CaseSpec)> =
+        Vec::with_capacity(combinations.len());
+    for combo in combinations {
+        let mut pt_spec = spec.clone();
+        for (k, &v) in &combo {
+            let target = apply_param_override(&mut pt_spec, k, v, opts.base_dir.as_deref())?;
+            param_targets.entry(k.clone()).or_insert(target);
         }
-        dry.validate()?;
+        pt_spec.validate()?;
+        prepared_points.push((combo, pt_spec));
     }
 
-    let mut points = Vec::with_capacity(combinations.len());
+    let mut points = Vec::with_capacity(prepared_points.len());
     let mut warnings = Vec::new();
     let mut converged_points = 0usize;
 
-    for (index, combo) in combinations.into_iter().enumerate() {
+    for (index, (combo, pt_spec)) in prepared_points.into_iter().enumerate() {
         let pt_t0 = Instant::now();
-        let mut pt_spec = spec.clone();
-        for (k, &v) in &combo {
-            let _ = apply_param_override(&mut pt_spec, k, v, opts.base_dir.as_deref())?;
-        }
-        pt_spec.validate()?;
 
         let bound = bind_case_geometry(&pt_spec, opts.base_dir.as_deref())?;
         let resolved = pt_spec.resolve_for_geometry(&bound);
@@ -572,9 +570,12 @@ fn apply_thermal_override(
         "volumetric_heat_source" | "q_dot" => {
             spec.thermal.volumetric_heat_source = Some(value);
             spec.thermal.enabled = true;
+            spec.thermal.explicitly_disabled = false;
         }
         "initial_temperature" => {
             spec.thermal.initial_temperature = value;
+            spec.thermal.enabled = true;
+            spec.thermal.explicitly_disabled = false;
         }
         other => {
             return Err(CfdError::InvalidCaseSpec(format!(
@@ -647,6 +648,11 @@ fn apply_bc_override(
 
     match field {
         "u" | "velocity_magnitude" => {
+            if spec.patches[patch_idx].kind == PatchKind::Inlet && value < 0.0 {
+                return Err(CfdError::InvalidCaseSpec(format!(
+                    "sweep parameter '{full_key}' inlet velocity must be >= 0, got {value}"
+                )));
+            }
             // Preserve generated/shorthand parabolic profile hooks by updating `u_avg` in place.
             let patch_hook_name = spec.patches[patch_idx].hook.clone();
             let mut updated_hook = false;
@@ -729,6 +735,7 @@ fn apply_bc_override(
             patch.temperature = Some(value);
             patch.heat_flux = None;
             spec.thermal.enabled = true;
+            spec.thermal.explicitly_disabled = false;
         }
         "q" | "heat_flux" => {
             remove_patch_hooks_for_fields(
@@ -740,6 +747,7 @@ fn apply_bc_override(
             patch.heat_flux = Some(value);
             patch.temperature = None;
             spec.thermal.enabled = true;
+            spec.thermal.explicitly_disabled = false;
         }
         other => {
             return Err(CfdError::InvalidCaseSpec(format!(
@@ -825,6 +833,72 @@ fn is_top_level_assignment_for(line: &str, var: &str) -> bool {
     after_ws.starts_with('=') && !after_ws.starts_with("==")
 }
 
+fn script_contains_identifier(script: &str, ident: &str) -> bool {
+    let bytes = script.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        let b = bytes[i];
+        if b == b'#' {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'"' {
+            i += 1;
+            while i < len && bytes[i] != b'"' {
+                i += 1;
+            }
+            if i < len {
+                i += 1;
+            }
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            if &script[start..i] == ident {
+                return true;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn split_code_and_comment(line: &str) -> (&str, &str) {
+    let mut in_string = false;
+    for (idx, ch) in line.char_indices() {
+        if ch == '"' {
+            in_string = !in_string;
+        } else if ch == '#' && !in_string {
+            return (&line[..idx], &line[idx..]);
+        }
+    }
+    (line, "")
+}
+
+fn split_statements_outside_strings(code: &str) -> Vec<&str> {
+    let mut stmts = Vec::new();
+    let mut in_string = false;
+    let mut start = 0usize;
+    for (idx, ch) in code.char_indices() {
+        if ch == '"' {
+            in_string = !in_string;
+        } else if ch == ';' && !in_string {
+            stmts.push(&code[start..idx]);
+            start = idx + 1;
+        }
+    }
+    stmts.push(&code[start..]);
+    stmts
+}
+
 fn inject_geometry_scalar(script: &str, var: &str, value: f64) -> String {
     let mut replaced = false;
     let mut out = String::with_capacity(script.len() + var.len() + 24);
@@ -836,11 +910,30 @@ fn inject_geometry_scalar(script: &str, var: &str, value: f64) -> String {
         } else {
             (line, "")
         };
-        if is_top_level_assignment_for(body, var) {
-            let trimmed = body.trim_start();
-            let indent = &body[..body.len() - trimmed.len()];
-            let _ = write!(out, "{indent}{var} = {value}{ending}");
-            replaced = true;
+        let (code, comment) = split_code_and_comment(body);
+        let stmts = split_statements_outside_strings(code);
+        let mut line_replaced = false;
+        let mut rebuilt = String::new();
+        for (idx, stmt) in stmts.iter().enumerate() {
+            if idx > 0 {
+                rebuilt.push(';');
+            }
+            if is_top_level_assignment_for(stmt, var) {
+                let lead_len = stmt.len() - stmt.trim_start().len();
+                let trail_len = stmt.len() - stmt.trim_end().len();
+                let leading = &stmt[..lead_len];
+                let trailing = &stmt[stmt.len() - trail_len..];
+                let _ = write!(rebuilt, "{leading}{var} = {value}{trailing}");
+                line_replaced = true;
+                replaced = true;
+            } else {
+                rebuilt.push_str(stmt);
+            }
+        }
+        if line_replaced {
+            out.push_str(&rebuilt);
+            out.push_str(comment);
+            out.push_str(ending);
         } else {
             out.push_str(line);
         }
@@ -892,6 +985,12 @@ fn apply_geometry_scalar_override(
         )));
     };
 
+    if !script_contains_identifier(&base_script, var) {
+        return Err(CfdError::InvalidCaseSpec(format!(
+            "geometry scalar sweep parameter '{var}' does not appear as an identifier in the Forma-Pipe geometry script (hint: check spelling or use bc.<patch>.<field>, fluid.<prop>, or hooks.<name>.<param>)"
+        )));
+    }
+
     spec.geometry.script = Some(inject_geometry_scalar(&base_script, var, value));
     spec.geometry.script_file = None;
     Ok(SweepParamTarget::GeometryScalar)
@@ -903,39 +1002,4 @@ fn format_param_assignment(params: &BTreeMap<String, f64>) -> String {
         parts.push(format!("{k}={}", fmt_compact_num(v)));
     }
     parts.join(", ")
-}
-
-fn fmt_compact_num(v: f64) -> String {
-    if !v.is_finite() {
-        return format!("{v}");
-    }
-    let av = v.abs();
-    if av == 0.0 {
-        return "0".into();
-    }
-    if !(1e-3..1e5).contains(&av) {
-        return format!("{v:.2e}");
-    }
-    let mut s = if av >= 100.0 {
-        format!("{v:.1}")
-    } else if av >= 1.0 {
-        format!("{v:.2}")
-    } else if av >= 0.01 {
-        format!("{v:.4}")
-    } else {
-        format!("{v:.5}")
-    };
-    if s.contains('.') && !s.contains('e') && !s.contains('E') {
-        while s.ends_with('0') {
-            s.pop();
-        }
-        if s.ends_with('.') {
-            s.pop();
-        }
-    }
-    if s == "-0" {
-        "0".into()
-    } else {
-        s
-    }
 }

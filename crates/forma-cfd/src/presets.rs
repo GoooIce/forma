@@ -140,7 +140,7 @@ pub(crate) const EXPR_PARABOLIC_AUTO: &str =
 pub(crate) const EXPR_PARABOLIC_RADIUS: &str =
     "2.0 * u_avg * max(0.0, 1.0 - (r / r_ref) * (r / r_ref))";
 pub(crate) const EXPR_PARABOLIC_RECT: &str =
-    "2.25 * u_avg * max(0.0, (1.0 - (x / half_a_ref) * (x / half_a_ref)) * (1.0 - (y / half_b_ref) * (y / half_b_ref)))";
+    "2.25 * u_avg * max(0.0, 1.0 - (x / half_a_ref) * (x / half_a_ref)) * max(0.0, 1.0 - (y / half_b_ref) * (y / half_b_ref))";
 
 const PROFILE_HINT: &str =
     "hint: use parabolic(u_avg), parabolic(u_avg, r), parabolic(u_avg, half_a, half_b), uniform(u), or a valid Physics Hook expression";
@@ -404,8 +404,27 @@ fn rectangular_parabolic_expr(cs: &PatchCrossSection) -> String {
     let da = format_shifted_axis(cs.axis_a, cs.center_a);
     let db = format_shifted_axis(cs.axis_b, cs.center_b);
     format!(
-        "2.25 * u_avg * max(0.0, (1.0 - ({da} / half_a) * ({da} / half_a)) * (1.0 - ({db} / half_b) * ({db} / half_b)))"
+        "2.25 * u_avg * max(0.0, 1.0 - ({da} / half_a) * ({da} / half_a)) * max(0.0, 1.0 - ({db} / half_b) * ({db} / half_b))"
     )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParabolicExprKind {
+    Auto,
+    Radius,
+    Rect,
+}
+
+fn classify_parabolic_expr(expr: &str) -> Option<ParabolicExprKind> {
+    if expr == EXPR_PARABOLIC_AUTO {
+        Some(ParabolicExprKind::Auto)
+    } else if expr == EXPR_PARABOLIC_RADIUS {
+        Some(ParabolicExprKind::Radius)
+    } else if expr == EXPR_PARABOLIC_RECT {
+        Some(ParabolicExprKind::Rect)
+    } else {
+        None
+    }
 }
 
 /// Adapt any deferred `parabolic(...)` shorthand hook to the actual bound `Boundary Patch`
@@ -421,11 +440,9 @@ pub(crate) fn resolve_parabolic_hook_for_patch(
         return;
     }
 
-    let has_auto = hook.params.contains_key(PARAM_R_AUTO);
-    let has_r_ref = hook.params.contains_key(PARAM_R_REF);
-    let has_rect_ref =
-        hook.params.contains_key(PARAM_HALF_A_REF) && hook.params.contains_key(PARAM_HALF_B_REF);
-    if !has_auto && !has_r_ref && !has_rect_ref {
+    let base_kind = classify_parabolic_expr(&hook.baseline);
+    let var_kind = hook.variant.as_deref().and_then(classify_parabolic_expr);
+    if base_kind.is_none() && var_kind.is_none() {
         return;
     }
 
@@ -435,88 +452,111 @@ pub(crate) fn resolve_parabolic_hook_for_patch(
 
     let circ_expr = circular_parabolic_expr(&cs);
     let rect_expr = rectangular_parabolic_expr(&cs);
+    let auto_radius = 0.5 * (cs.half_a + cs.half_b);
 
-    if has_auto {
-        let replacement = if cs.is_circular {
-            hook.params.remove(PARAM_R_AUTO);
-            hook.variant_params.remove(PARAM_R_AUTO);
-            hook.params
-                .insert("r_pipe".to_string(), 0.5 * (cs.half_a + cs.half_b));
-            &circ_expr
-        } else {
-            hook.params.remove(PARAM_R_AUTO);
-            hook.variant_params.remove(PARAM_R_AUTO);
-            hook.params.insert("half_a".to_string(), cs.half_a);
-            hook.params.insert("half_b".to_string(), cs.half_b);
-            &rect_expr
-        };
-        if hook.baseline == EXPR_PARABOLIC_AUTO {
-            hook.baseline = replacement.clone();
-        }
-        if hook.variant.as_deref() == Some(EXPR_PARABOLIC_AUTO) {
-            hook.variant = Some(replacement.clone());
+    let base_r_ref = hook.params.remove(PARAM_R_REF);
+    let var_r_ref = hook.variant_params.remove(PARAM_R_REF);
+    let base_ha_ref = hook.params.remove(PARAM_HALF_A_REF);
+    let base_hb_ref = hook.params.remove(PARAM_HALF_B_REF);
+    let var_ha_ref = hook.variant_params.remove(PARAM_HALF_A_REF);
+    let var_hb_ref = hook.variant_params.remove(PARAM_HALF_B_REF);
+    hook.params.remove(PARAM_R_AUTO);
+    hook.variant_params.remove(PARAM_R_AUTO);
+
+    // 1. Resolve baseline placeholder independently into `hook.baseline` and `hook.params`.
+    if let Some(kind) = base_kind {
+        match kind {
+            ParabolicExprKind::Auto => {
+                if cs.is_circular {
+                    hook.params.insert("r_pipe".to_string(), auto_radius);
+                    hook.baseline = circ_expr.clone();
+                } else {
+                    hook.params.insert("half_a".to_string(), cs.half_a);
+                    hook.params.insert("half_b".to_string(), cs.half_b);
+                    hook.baseline = rect_expr.clone();
+                }
+            }
+            ParabolicExprKind::Radius => {
+                if let Some(r_val) = base_r_ref {
+                    if cs.is_circular {
+                        hook.params.insert("r_pipe".to_string(), r_val);
+                        hook.baseline = circ_expr.clone();
+                    } else {
+                        hook.params.insert("half_a".to_string(), r_val);
+                        hook.params.insert("half_b".to_string(), r_val);
+                        hook.baseline = rect_expr.clone();
+                    }
+                }
+            }
+            ParabolicExprKind::Rect => {
+                if let (Some(ha), Some(hb)) = (base_ha_ref, base_hb_ref) {
+                    hook.params.insert("half_a".to_string(), ha);
+                    hook.params.insert("half_b".to_string(), hb);
+                    hook.baseline = rect_expr.clone();
+                }
+            }
         }
     }
 
-    if has_r_ref {
-        if let Some(r_val) = hook.params.remove(PARAM_R_REF) {
-            let v_r = hook.variant_params.remove(PARAM_R_REF);
-            let only_variant = hook.baseline != EXPR_PARABOLIC_RADIUS
-                && hook.variant.as_deref() == Some(EXPR_PARABOLIC_RADIUS);
-            let replacement = if cs.is_circular {
-                if only_variant && hook.params.contains_key("r_pipe") {
+    // 2. Resolve variant placeholder independently into `hook.variant` and `hook.variant_params`
+    //    without overwriting baseline's `r_pipe`/`half_a`/`half_b`.
+    if let Some(kind) = var_kind {
+        match kind {
+            ParabolicExprKind::Auto => {
+                if cs.is_circular {
                     hook.variant_params
-                        .insert("r_pipe".to_string(), v_r.unwrap_or(r_val));
+                        .insert("r_pipe".to_string(), auto_radius);
+                    hook.variant = Some(circ_expr);
                 } else {
-                    hook.params.insert("r_pipe".to_string(), r_val);
-                    if let Some(vr) = v_r {
+                    hook.variant_params.insert("half_a".to_string(), cs.half_a);
+                    hook.variant_params.insert("half_b".to_string(), cs.half_b);
+                    hook.variant = Some(rect_expr);
+                }
+            }
+            ParabolicExprKind::Radius => {
+                if let Some(vr) = var_r_ref.or(base_r_ref) {
+                    if cs.is_circular {
                         hook.variant_params.insert("r_pipe".to_string(), vr);
+                        hook.variant = Some(circ_expr);
+                    } else {
+                        hook.variant_params.insert("half_a".to_string(), vr);
+                        hook.variant_params.insert("half_b".to_string(), vr);
+                        hook.variant = Some(rect_expr);
                     }
                 }
-                &circ_expr
-            } else {
-                if only_variant && hook.params.contains_key("half_a") {
-                    let vr = v_r.unwrap_or(r_val);
-                    hook.variant_params.insert("half_a".to_string(), vr);
-                    hook.variant_params.insert("half_b".to_string(), vr);
-                } else {
-                    hook.params.insert("half_a".to_string(), r_val);
-                    hook.params.insert("half_b".to_string(), r_val);
-                    if let Some(vr) = v_r {
+            }
+            ParabolicExprKind::Rect => {
+                if let (Some(vha), Some(vhb)) =
+                    (var_ha_ref.or(base_ha_ref), var_hb_ref.or(base_hb_ref))
+                {
+                    hook.variant_params.insert("half_a".to_string(), vha);
+                    hook.variant_params.insert("half_b".to_string(), vhb);
+                    hook.variant = Some(rect_expr);
+                }
+            }
+        }
+    } else if hook.variant.is_none() {
+        // Variant shares baseline expression and overrides placeholder parameters only.
+        match base_kind {
+            Some(ParabolicExprKind::Radius) => {
+                if let Some(vr) = var_r_ref {
+                    if cs.is_circular {
+                        hook.variant_params.insert("r_pipe".to_string(), vr);
+                    } else {
                         hook.variant_params.insert("half_a".to_string(), vr);
                         hook.variant_params.insert("half_b".to_string(), vr);
                     }
                 }
-                &rect_expr
-            };
-            if hook.baseline == EXPR_PARABOLIC_RADIUS {
-                hook.baseline = replacement.clone();
             }
-            if hook.variant.as_deref() == Some(EXPR_PARABOLIC_RADIUS) {
-                hook.variant = Some(replacement.clone());
+            Some(ParabolicExprKind::Rect) => {
+                if let Some(vha) = var_ha_ref {
+                    hook.variant_params.insert("half_a".to_string(), vha);
+                }
+                if let Some(vhb) = var_hb_ref {
+                    hook.variant_params.insert("half_b".to_string(), vhb);
+                }
             }
-        }
-    }
-
-    if has_rect_ref {
-        if let (Some(ha), Some(hb)) = (
-            hook.params.remove(PARAM_HALF_A_REF),
-            hook.params.remove(PARAM_HALF_B_REF),
-        ) {
-            hook.params.insert("half_a".to_string(), ha);
-            hook.params.insert("half_b".to_string(), hb);
-            if let Some(vha) = hook.variant_params.remove(PARAM_HALF_A_REF) {
-                hook.variant_params.insert("half_a".to_string(), vha);
-            }
-            if let Some(vhb) = hook.variant_params.remove(PARAM_HALF_B_REF) {
-                hook.variant_params.insert("half_b".to_string(), vhb);
-            }
-            if hook.baseline == EXPR_PARABOLIC_RECT {
-                hook.baseline = rect_expr.clone();
-            }
-            if hook.variant.as_deref() == Some(EXPR_PARABOLIC_RECT) {
-                hook.variant = Some(rect_expr);
-            }
+            _ => {}
         }
     }
 }

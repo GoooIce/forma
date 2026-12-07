@@ -874,6 +874,7 @@ struct BoundaryState {
     temp: Vec<TempBc>,
     has_fixed_pressure: bool,
     has_dynamic_bcs: bool,
+    zero_tangential_wall_patches: Vec<usize>,
 }
 
 fn resolve_patch_bindings<'a>(
@@ -924,6 +925,8 @@ fn evaluate_boundary_state(
     let mut pres_bcs = Vec::with_capacity(n_bf);
     let mut temp_bcs = Vec::with_capacity(n_bf);
     let mut has_fixed_pressure = false;
+    let mut wall_configured_nonzero = vec![false; bindings.len()];
+    let mut wall_tangential_nonzero = vec![false; bindings.len()];
 
     let mut has_dynamic_bcs = false;
     for b in bindings {
@@ -1022,7 +1025,15 @@ fn evaluate_boundary_state(
                     let raw = [vx, vy, vz];
                     // Enforce impermeability: project out any normal component across walls.
                     let vn = dot3(raw, bf.normal);
-                    VelBc::Fixed(sub3(raw, scale3(bf.normal, vn)))
+                    let tan = sub3(raw, scale3(bf.normal, vn));
+                    let raw_sq = dot3(raw, raw);
+                    if raw_sq > 1e-24 {
+                        wall_configured_nonzero[bf.patch_idx] = true;
+                        if dot3(tan, tan) > 1e-24 * raw_sq {
+                            wall_tangential_nonzero[bf.patch_idx] = true;
+                        }
+                    }
+                    VelBc::Fixed(tan)
                 } else if let Some(h) = b.vel_mag {
                     let mag = h.eval_checked(variant, &ctx)?;
                     let fallback_dir = if bf.normal[0].abs() < 0.9 {
@@ -1033,7 +1044,13 @@ fn evaluate_boundary_state(
                     let ref_dir = b.spec.and_then(|s| s.velocity).unwrap_or(fallback_dir);
                     let tan = sub3(ref_dir, scale3(bf.normal, dot3(ref_dir, bf.normal)));
                     let tan_len = norm3(tan);
+                    if mag.abs() > 1e-12 {
+                        wall_configured_nonzero[bf.patch_idx] = true;
+                    }
                     if tan_len > 1e-12 {
+                        if mag.abs() > 1e-12 {
+                            wall_tangential_nonzero[bf.patch_idx] = true;
+                        }
                         VelBc::Fixed(scale3(tan, mag / tan_len))
                     } else {
                         VelBc::Fixed([0.0, 0.0, 0.0])
@@ -1041,7 +1058,15 @@ fn evaluate_boundary_state(
                 } else if let Some(v_vec) = b.spec.and_then(|s| s.velocity) {
                     // Enforce zero normal flux across moving walls by keeping only tangential shear velocity.
                     let vn = dot3(v_vec, bf.normal);
-                    VelBc::Fixed(sub3(v_vec, scale3(bf.normal, vn)))
+                    let tan = sub3(v_vec, scale3(bf.normal, vn));
+                    let raw_sq = dot3(v_vec, v_vec);
+                    if raw_sq > 1e-24 {
+                        wall_configured_nonzero[bf.patch_idx] = true;
+                        if dot3(tan, tan) > 1e-24 * raw_sq {
+                            wall_tangential_nonzero[bf.patch_idx] = true;
+                        }
+                    }
+                    VelBc::Fixed(tan)
                 } else {
                     VelBc::Fixed([0.0, 0.0, 0.0])
                 };
@@ -1091,12 +1116,17 @@ fn evaluate_boundary_state(
         temp_bcs.push(tbc);
     }
 
+    let zero_tangential_wall_patches = (0..bindings.len())
+        .filter(|&p| wall_configured_nonzero[p] && !wall_tangential_nonzero[p])
+        .collect();
+
     Ok(BoundaryState {
         vel: vel_bcs,
         pres: pres_bcs,
         temp: temp_bcs,
         has_fixed_pressure,
         has_dynamic_bcs,
+        zero_tangential_wall_patches,
     })
 }
 
@@ -2567,8 +2597,14 @@ pub fn solve_screening(
         (None, None, None, None, None, None)
     };
 
-    // Build mandatory diagnostic warnings (turbulent regime boundary & non-convergence).
+    // Build mandatory diagnostic warnings (moving-wall projection, turbulent regime, non-convergence).
     let mut warnings = Vec::new();
+    for &pidx in &bcs.zero_tangential_wall_patches {
+        let pname = &mesh.patches[pidx].name;
+        warnings.push(format!(
+            "moving wall patch '{pname}' has non-zero configured velocity whose tangential projection onto the wall face is zero (normal component is projected out to enforce impermeability)"
+        ));
+    }
     if let Some(re) = reynolds_number {
         if re > spec.solver.laminar_re_limit {
             warnings.push(format!(

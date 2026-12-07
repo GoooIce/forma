@@ -1192,9 +1192,11 @@ fn render_metric_comparison_horizontal_svg(
     let bar_gap = (row_h * 0.06).clamp(0.8, 2.0);
     for (i, m) in cmp.metrics.iter().enumerate() {
         let cy = pad_t + (i as f64 + 0.5) * row_h;
-        let scale = m.baseline.abs().max(m.variant.abs()).max(1e-12);
-        let bw = (m.baseline.abs() / scale) * plot_w * 0.96;
-        let vw = (m.variant.abs() / scale) * plot_w * 0.96;
+        let base_abs = if m.baseline.is_finite() { m.baseline.abs() } else { 0.0 };
+        let var_abs = if m.variant.is_finite() { m.variant.abs() } else { 0.0 };
+        let scale = base_abs.max(var_abs).max(1e-12);
+        let bw = (base_abs / scale) * plot_w * 0.96;
+        let vw = (var_abs / scale) * plot_w * 0.96;
 
         let by = cy - bar_gap * 0.5 - bar_h;
         let vy = cy + bar_gap * 0.5;
@@ -1335,9 +1337,11 @@ fn render_metric_comparison_horizontal_png(
     let bar_gap = (row_h * 0.06).clamp(1.0, 2.0).round() as i32;
     for (i, m) in cmp.metrics.iter().enumerate() {
         let cy = (pad_t + (i as f64 + 0.5) * row_h).round() as i32;
-        let scale = m.baseline.abs().max(m.variant.abs()).max(1e-12);
-        let bw = ((m.baseline.abs() / scale) * plot_w * 0.96).round() as i32;
-        let vw = ((m.variant.abs() / scale) * plot_w * 0.96).round() as i32;
+        let base_abs = if m.baseline.is_finite() { m.baseline.abs() } else { 0.0 };
+        let var_abs = if m.variant.is_finite() { m.variant.abs() } else { 0.0 };
+        let scale = base_abs.max(var_abs).max(1e-12);
+        let bw = ((base_abs / scale) * plot_w * 0.96).round() as i32;
+        let vw = ((var_abs / scale) * plot_w * 0.96).round() as i32;
 
         let by = cy - bar_gap / 2 - bar_h;
         let vy = cy + (bar_gap + 1) / 2;
@@ -1439,9 +1443,11 @@ pub fn render_metric_comparison_svg(
 
     for (i, m) in cmp.metrics.iter().enumerate() {
         let cx = pad_l + (i as f64 + 0.5) * group_w;
-        let scale = m.baseline.abs().max(m.variant.abs()).max(1e-12);
-        let bh = (m.baseline.abs() / scale) * plot_h * 0.88;
-        let vh = (m.variant.abs() / scale) * plot_h * 0.88;
+        let base_abs = if m.baseline.is_finite() { m.baseline.abs() } else { 0.0 };
+        let var_abs = if m.variant.is_finite() { m.variant.abs() } else { 0.0 };
+        let scale = base_abs.max(var_abs).max(1e-12);
+        let bh = (base_abs / scale) * plot_h * 0.88;
+        let vh = (var_abs / scale) * plot_h * 0.88;
         let y_base = pad_t + plot_h;
 
         let bx = cx - gap * 0.5 - bar_w;
@@ -1579,9 +1585,11 @@ pub fn render_metric_comparison_png(
 
     for (i, m) in cmp.metrics.iter().enumerate() {
         let cx = pad_l + (i as f64 + 0.5) * group_w;
-        let scale = m.baseline.abs().max(m.variant.abs()).max(1e-12);
-        let bh = ((m.baseline.abs() / scale) * plot_h * 0.88).round() as i32;
-        let vh = ((m.variant.abs() / scale) * plot_h * 0.88).round() as i32;
+        let base_abs = if m.baseline.is_finite() { m.baseline.abs() } else { 0.0 };
+        let var_abs = if m.variant.is_finite() { m.variant.abs() } else { 0.0 };
+        let scale = base_abs.max(var_abs).max(1e-12);
+        let bh = ((base_abs / scale) * plot_h * 0.88).round() as i32;
+        let vh = ((var_abs / scale) * plot_h * 0.88).round() as i32;
         let bx = (cx - gap * 0.5 - bar_w).round() as i32;
         let vx = (cx + gap * 0.5).round() as i32;
 
@@ -1771,13 +1779,15 @@ fn prepare_sweep(report: &SweepReport, opts: &ChartOptions) -> Result<PreparedSw
         if has_tout {
             let mut pts = Vec::with_capacity(ordered.len());
             for &(x, pt) in &ordered {
-                if let Some(t) = pt.summary.bulk_outlet_temp_k.filter(|v| v.is_finite()) {
-                    y2_lo = y2_lo.min(t);
-                    y2_hi = y2_hi.max(t);
-                    pts.push((x, t));
-                } else {
-                    pts.push((x, f64::NAN));
+                if x.is_finite() {
+                    if let Some(t) = pt.summary.bulk_outlet_temp_k.filter(|v| v.is_finite()) {
+                        y2_lo = y2_lo.min(t);
+                        y2_hi = y2_hi.max(t);
+                        pts.push((x, t));
+                        continue;
+                    }
                 }
+                pts.push((x, f64::NAN));
             }
             secondary.push(PreparedCurve {
                 label: "T_out (K)".into(),
@@ -1790,13 +1800,15 @@ fn prepare_sweep(report: &SweepReport, opts: &ChartOptions) -> Result<PreparedSw
         if has_tmax {
             let mut pts = Vec::with_capacity(ordered.len());
             for &(x, pt) in &ordered {
-                if let Some(t) = pt.summary.max_temp_k.filter(|v| v.is_finite()) {
-                    y2_lo = y2_lo.min(t);
-                    y2_hi = y2_hi.max(t);
-                    pts.push((x, t));
-                } else {
-                    pts.push((x, f64::NAN));
+                if x.is_finite() {
+                    if let Some(t) = pt.summary.max_temp_k.filter(|v| v.is_finite()) {
+                        y2_lo = y2_lo.min(t);
+                        y2_hi = y2_hi.max(t);
+                        pts.push((x, t));
+                        continue;
+                    }
                 }
+                pts.push((x, f64::NAN));
             }
             secondary.push(PreparedCurve {
                 label: "T_max (K)".into(),

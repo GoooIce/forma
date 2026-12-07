@@ -8,7 +8,7 @@
 //!   Uncertainty Due to Discretization in CFD Applications", *ASME J. Fluids Eng.*,
 //!   130(7), 078001.
 
-use crate::case_spec::{CaseSpec, GciConfig, MeshConfig, MeshStrategy};
+use crate::case_spec::{CaseSpec, GciConfig, MeshConfig, MeshStrategy, PatchKind};
 use crate::error::{CfdError, Result};
 use crate::mesher::{
     detect_canonical_box, detect_canonical_pipe, generate_volume_mesh, CanonicalBox, CanonicalPipe,
@@ -16,7 +16,7 @@ use crate::mesher::{
 };
 use crate::patches::{bind_case_geometry, BoundGeometry};
 use crate::physics_hook::{CompiledHookSet, HookVariant};
-use crate::post::RunSummary;
+use crate::post::{fmt_compact_num, RunSummary};
 use crate::solver::solve_screening;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::TAU;
@@ -28,8 +28,10 @@ use std::time::Instant;
 /// Three-grid Roache safety factor (`F_s = 1.25`).
 pub const ROACHE_SAFETY_FACTOR: f64 = 1.25;
 
-/// Minimum allowed effective linear refinement ratio `r_21 = h_2 / h_1` and `r_32 = h_3 / h_2`.
-const MIN_EFFECTIVE_RATIO: f64 = 1.15;
+/// Minimum allowed linear refinement ratio `r` (`r_21 = h_2 / h_1` and `r_32 = h_3 / h_2`).
+pub const MIN_GCI_REFINEMENT_RATIO: f64 = 1.15;
+/// Alias for internal effective ratio checks.
+const MIN_EFFECTIVE_RATIO: f64 = MIN_GCI_REFINEMENT_RATIO;
 /// Lower clamp bound for apparent order of accuracy `p`.
 const ORDER_MIN: f64 = 0.5;
 /// Upper clamp bound for apparent order of accuracy `p`.
@@ -110,7 +112,8 @@ pub struct GciLevelSummary {
     pub n_cells: usize,
     /// Total fluid volume `V_k` in cubic metres.
     pub total_volume_m3: f64,
-    /// Representative linear grid spacing `h_k = (V_k / N_k)^(1/3)` in metres.
+    /// Representative linear grid spacing (`(V_k / N_k)^(1/3)` for 3D meshes,
+    /// `(A_k / N_k)^(1/2)` for 2D slabs) in metres.
     pub grid_spacing_m: f64,
     /// Whether the `Screening Solver` reached `solver.residual_tolerance`.
     pub converged: bool,
@@ -227,7 +230,7 @@ impl GciReport {
                 short_metric_label(&m.name),
                 m.gci_fine_pct,
                 m.apparent_order,
-                fmt_compact_val(m.phi_ext),
+                fmt_compact_num(m.phi_ext),
                 m.unit,
                 m.asymptotic_ratio,
                 m.status.as_str(),
@@ -253,11 +256,25 @@ impl GciReport {
 /// and convergence status for `delta_p_pa`, `max_velocity_m_s`, and (when thermal is active)
 /// `bulk_outlet_temp_k`.
 pub fn run_gci(spec: &CaseSpec, opts: &GciOptions) -> Result<GciReport> {
-    let t0 = Instant::now();
     spec.validate()?;
+    let bound = bind_case_geometry(spec, opts.base_dir.as_deref())?;
+    let resolved = spec.resolve_for_geometry(&bound);
+    let hooks = CompiledHookSet::compile(&resolved.hooks)?;
+    run_gci_bound(&resolved, &bound, &hooks, opts)
+}
+
+/// Run a 3-level Roache GCI study reusing an already-bound geometry, resolved `CaseSpec`,
+/// and compiled `CompiledHookSet` (avoids redundant geometry evaluation & hook compilation in [`crate::pipeline::run_case`]).
+pub(crate) fn run_gci_bound(
+    resolved: &CaseSpec,
+    bound: &BoundGeometry,
+    hooks: &CompiledHookSet,
+    opts: &GciOptions,
+) -> Result<GciReport> {
+    let t0 = Instant::now();
 
     let default_cfg = GciConfig::default();
-    let cfg_ref = spec.gci.as_ref().unwrap_or(&default_cfg);
+    let cfg_ref = resolved.gci.as_ref().unwrap_or(&default_cfg);
     let requested_ratio = opts.refinement_ratio.unwrap_or(cfg_ref.refinement_ratio);
     let target_gci_pct = opts.target_gci_pct.unwrap_or(cfg_ref.target_gci_pct);
 
@@ -272,18 +289,15 @@ pub fn run_gci(spec: &CaseSpec, opts: &GciOptions) -> Result<GciReport> {
         )));
     }
 
-    let bound = bind_case_geometry(spec, opts.base_dir.as_deref())?;
-    let resolved = spec.resolve_for_geometry(&bound);
-    let hooks = CompiledHookSet::compile(&resolved.hooks)?;
-    let level_configs = plan_mesh_levels(&bound, &resolved.mesh, requested_ratio)?;
+    let planned = plan_mesh_levels(bound, &resolved.mesh, requested_ratio)?;
 
     const LEVEL_LABELS: [&str; 3] = ["coarse", "medium", "fine"];
     let mut level_summaries: Vec<GciLevelSummary> = Vec::with_capacity(3);
     let mut warnings: Vec<String> = Vec::new();
 
-    for (idx, mesh_cfg) in level_configs.into_iter().enumerate() {
+    for (idx, mesh_cfg) in planned.configs.into_iter().enumerate() {
         let label = LEVEL_LABELS[idx];
-        let outcome = generate_volume_mesh(&bound, &mesh_cfg)?;
+        let outcome = generate_volume_mesh(bound, &mesh_cfg)?;
         let (mesh, mesher_kind) = match outcome {
             MeshOutcome::Ready {
                 mesh, mesher_kind, ..
@@ -297,7 +311,7 @@ pub fn run_gci(spec: &CaseSpec, opts: &GciOptions) -> Result<GciReport> {
 
         let mut level_spec = resolved.clone();
         level_spec.mesh = mesh_cfg;
-        let out = solve_screening(&level_spec, &mesh, &hooks, opts.variant)?;
+        let out = solve_screening(&level_spec, &mesh, hooks, opts.variant)?;
 
         let total_volume_m3: f64 = mesh.cell_volumes.iter().copied().sum();
         if !total_volume_m3.is_finite() || total_volume_m3 <= 0.0 || mesh.n_cells == 0 {
@@ -305,7 +319,12 @@ pub fn run_gci(spec: &CaseSpec, opts: &GciOptions) -> Result<GciReport> {
                 "GCI level '{label}' produced invalid volume ({total_volume_m3}) or 0 cells"
             )));
         }
-        let grid_spacing_m = (total_volume_m3 / (mesh.n_cells as f64)).cbrt();
+        let active_measure = total_volume_m3 / planned.slab_extent_product_m;
+        let grid_spacing_m = match planned.refined_dims {
+            2 => (active_measure / (mesh.n_cells as f64)).sqrt(),
+            3 => (total_volume_m3 / (mesh.n_cells as f64)).cbrt(),
+            d => (active_measure / (mesh.n_cells as f64)).powf(1.0 / (d.max(1) as f64)),
+        };
 
         if !out.summary.converged {
             warnings.push(format!(
@@ -353,9 +372,12 @@ pub fn run_gci(spec: &CaseSpec, opts: &GciOptions) -> Result<GciReport> {
 
     // Celik (2008) fine -> medium -> coarse ordering for compute_roache_gci_named.
     let h_fmc = [h_fine, h_med, h_coarse];
+    let has_inlet_outlet = resolved.patches.iter().any(|p| p.kind == PatchKind::Inlet)
+        && resolved.patches.iter().any(|p| p.kind == PatchKind::Outlet);
 
-    let mut metrics = vec![
-        compute_roache_gci_named(
+    let mut metrics = Vec::with_capacity(3);
+    if has_inlet_outlet {
+        metrics.push(compute_roache_gci_named(
             "delta_p_pa",
             "Pa",
             h_fmc,
@@ -365,19 +387,19 @@ pub fn run_gci(spec: &CaseSpec, opts: &GciOptions) -> Result<GciReport> {
                 levels[0].summary.pressure_drop_pa,
             ],
             target_gci_pct,
-        ),
-        compute_roache_gci_named(
-            "max_velocity_m_s",
-            "m/s",
-            h_fmc,
-            [
-                levels[2].summary.max_velocity_m_s,
-                levels[1].summary.max_velocity_m_s,
-                levels[0].summary.max_velocity_m_s,
-            ],
-            target_gci_pct,
-        ),
-    ];
+        ));
+    }
+    metrics.push(compute_roache_gci_named(
+        "max_velocity_m_s",
+        "m/s",
+        h_fmc,
+        [
+            levels[2].summary.max_velocity_m_s,
+            levels[1].summary.max_velocity_m_s,
+            levels[0].summary.max_velocity_m_s,
+        ],
+        target_gci_pct,
+    ));
 
     if resolved.thermal_active() {
         if let (Some(t_f), Some(t_m), Some(t_c)) = (
@@ -395,10 +417,13 @@ pub fn run_gci(spec: &CaseSpec, opts: &GciOptions) -> Result<GciReport> {
         }
     }
 
-    let overall_status = aggregate_status(&metrics);
+    let mut overall_status = aggregate_status(&metrics);
+    if overall_status == GciStatus::Converged && levels.iter().any(|l| !l.converged) {
+        overall_status = GciStatus::NeedsRefinement;
+    }
 
     Ok(GciReport {
-        case_name: resolved.name,
+        case_name: resolved.name.clone(),
         variant: opts.variant,
         status: overall_status,
         requested_refinement_ratio: requested_ratio,
@@ -494,7 +519,7 @@ pub fn compute_roache_gci_named(
     let eps21 = phi2 - phi1;
     let eps32 = phi3 - phi2;
     let scale_max = phi1.abs().max(phi2.abs()).max(phi3.abs());
-    let zero_tol = 1e-12 * phi1.abs().max(1.0);
+    let zero_tol = 1e-12 * scale_max.max(1e-30);
     let rel_denom = |v: f64| -> f64 {
         let s = scale_max.max(1e-30);
         if v.abs() > 1e-15 * s {
@@ -682,31 +707,56 @@ fn aggregate_status(metrics: &[GciMetric]) -> GciStatus {
 // 3-level geometrically similar Volume Mesh level planning
 // ============================================================================
 
+struct PlannedGciLevels {
+    configs: [MeshConfig; 3],
+    /// Number of refined spatial dimensions (`2` for 2D slabs where one duct axis has 1 cell,
+    /// `3` for full 3D meshes; `1` if two duct axes have 1 cell).
+    refined_dims: usize,
+    /// Product of extents along any unrefined 1-cell slab axes (`1.0` for 3D meshes).
+    slab_extent_product_m: f64,
+}
+
 fn plan_mesh_levels(
     bound: &BoundGeometry,
     base_cfg: &MeshConfig,
     r: f64,
-) -> Result<[MeshConfig; 3]> {
+) -> Result<PlannedGciLevels> {
     match base_cfg.strategy {
         MeshStrategy::Structured => {
             if let Some(cbox) = detect_canonical_box(bound) {
                 plan_duct_levels(cbox, base_cfg, r)
             } else if let Some(pipe) = detect_canonical_pipe(bound) {
-                plan_pipe_levels(pipe, base_cfg, r)
+                Ok(PlannedGciLevels {
+                    configs: plan_pipe_levels(pipe, base_cfg, r)?,
+                    refined_dims: 3,
+                    slab_extent_product_m: 1.0,
+                })
             } else {
                 Err(CfdError::MeshTopology(
                     "structured meshing requested for GCI, but geometry is neither a canonical box duct nor circular pipe".into(),
                 ))
             }
         }
-        MeshStrategy::Tet => plan_tet_levels(bound, base_cfg, r),
+        MeshStrategy::Tet => Ok(PlannedGciLevels {
+            configs: plan_tet_levels(bound, base_cfg, r)?,
+            refined_dims: 3,
+            slab_extent_product_m: 1.0,
+        }),
         MeshStrategy::Auto => {
             if let Some(cbox) = detect_canonical_box(bound) {
                 plan_duct_levels(cbox, base_cfg, r)
             } else if let Some(pipe) = detect_canonical_pipe(bound) {
-                plan_pipe_levels(pipe, base_cfg, r)
+                Ok(PlannedGciLevels {
+                    configs: plan_pipe_levels(pipe, base_cfg, r)?,
+                    refined_dims: 3,
+                    slab_extent_product_m: 1.0,
+                })
             } else {
-                plan_tet_levels(bound, base_cfg, r)
+                Ok(PlannedGciLevels {
+                    configs: plan_tet_levels(bound, base_cfg, r)?,
+                    refined_dims: 3,
+                    slab_extent_product_m: 1.0,
+                })
             }
         }
     }
@@ -716,11 +766,11 @@ fn duct_cells(d: [usize; 3]) -> usize {
     d[0].saturating_mul(d[1]).saturating_mul(d[2])
 }
 
-fn eff_ratio(n_lo: usize, n_hi: usize) -> f64 {
+fn eff_ratio(n_lo: usize, n_hi: usize, dims: usize) -> f64 {
     if n_lo == 0 || n_hi <= n_lo {
         return 1.0;
     }
-    ((n_hi as f64) / (n_lo as f64)).cbrt()
+    ((n_hi as f64) / (n_lo as f64)).powf(1.0 / (dims.max(1) as f64))
 }
 
 fn scale_div_preserve_parity(base: usize, factor: f64, min_val: usize) -> usize {
@@ -764,7 +814,7 @@ fn plan_duct_levels(
     cbox: CanonicalBox,
     base_cfg: &MeshConfig,
     r: f64,
-) -> Result<[MeshConfig; 3]> {
+) -> Result<PlannedGciLevels> {
     let size = [
         cbox.max[0] - cbox.min[0],
         cbox.max[1] - cbox.min[1],
@@ -796,6 +846,14 @@ fn plan_duct_levels(
         divs
     };
 
+    let refined_dims = (0..3).filter(|&i| base[i] >= 2).count().max(1);
+    let mut slab_extent_product_m = 1.0_f64;
+    for i in 0..3 {
+        if base[i] <= 1 {
+            slab_extent_product_m *= size[i].max(1e-30);
+        }
+    }
+
     // Start centered on base: [base/r, base, base*r].
     let mut coarse = scale_duct_divs(base, 1.0 / r, 2);
     let mut med = base;
@@ -819,14 +877,18 @@ fn plan_duct_levels(
         let down_coarse = scale_duct_divs(base, 1.0 / (r * r), 2);
         let down_med = scale_duct_divs(base, 1.0 / r, 2);
         if duct_cells(base) <= base_cfg.max_cells
-            && eff_ratio(duct_cells(down_coarse), duct_cells(down_med)) >= MIN_EFFECTIVE_RATIO
-            && eff_ratio(duct_cells(down_med), duct_cells(base)) >= MIN_EFFECTIVE_RATIO
+            && eff_ratio(duct_cells(down_coarse), duct_cells(down_med), refined_dims)
+                >= MIN_EFFECTIVE_RATIO
+            && eff_ratio(duct_cells(down_med), duct_cells(base), refined_dims)
+                >= MIN_EFFECTIVE_RATIO
         {
             coarse = down_coarse;
             med = down_med;
             fine = base;
         } else {
-            let shrink = ((base_cfg.max_cells as f64) / (duct_cells(fine) as f64)).cbrt() * 0.96;
+            let shrink = ((base_cfg.max_cells as f64) / (duct_cells(fine) as f64))
+                .powf(1.0 / (refined_dims as f64))
+                * 0.96;
             fine = scale_duct_divs(fine, shrink, 2);
             while duct_cells(fine) > base_cfg.max_cells {
                 let Some(max_axis) = (0..3).filter(|&i| fine[i] > 2).max_by_key(|&i| fine[i])
@@ -840,23 +902,27 @@ fn plan_duct_levels(
         }
     }
 
-    // Ensure strict effective ratio >= MIN_EFFECTIVE_RATIO after integer rounding.
+    // Ensure strict effective ratio >= MIN_EFFECTIVE_RATIO after integer rounding while preserving parity.
     let mut bump_guard = 0usize;
-    while eff_ratio(duct_cells(coarse), duct_cells(med)) < MIN_EFFECTIVE_RATIO && bump_guard < 32 {
+    while eff_ratio(duct_cells(coarse), duct_cells(med), refined_dims) < MIN_EFFECTIVE_RATIO
+        && bump_guard < 32
+    {
         bump_guard += 1;
         for i in 0..3 {
             if base[i] >= 2 {
-                med[i] += 1;
+                med[i] += if base[i] >= 4 { 2 } else { 1 };
             }
         }
     }
     bump_guard = 0;
-    while eff_ratio(duct_cells(med), duct_cells(fine)) < MIN_EFFECTIVE_RATIO && bump_guard < 32 {
+    while eff_ratio(duct_cells(med), duct_cells(fine), refined_dims) < MIN_EFFECTIVE_RATIO
+        && bump_guard < 32
+    {
         bump_guard += 1;
         let mut candidate = fine;
         for i in 0..3 {
             if base[i] >= 2 {
-                candidate[i] += 1;
+                candidate[i] += if base[i] >= 4 { 2 } else { 1 };
             }
         }
         if duct_cells(candidate) <= base_cfg.max_cells {
@@ -871,8 +937,8 @@ fn plan_duct_levels(
     let n2 = duct_cells(fine);
     if !(n0 < n1 && n1 < n2)
         || n2 > base_cfg.max_cells
-        || eff_ratio(n0, n1) < MIN_EFFECTIVE_RATIO
-        || eff_ratio(n1, n2) < MIN_EFFECTIVE_RATIO
+        || eff_ratio(n0, n1, refined_dims) < MIN_EFFECTIVE_RATIO
+        || eff_ratio(n1, n2, refined_dims) < MIN_EFFECTIVE_RATIO
     {
         return Err(CfdError::InvalidCaseSpec(format!(
             "unable to construct 3 structured duct GCI levels within max_cells={} (got {coarse:?} -> {med:?} -> {fine:?}); increase mesh.max_cells or adjust divisions",
@@ -887,7 +953,11 @@ fn plan_duct_levels(
         c
     };
 
-    Ok([make_cfg(coarse), make_cfg(med), make_cfg(fine)])
+    Ok(PlannedGciLevels {
+        configs: [make_cfg(coarse), make_cfg(med), make_cfg(fine)],
+        refined_dims,
+        slab_extent_product_m,
+    })
 }
 
 fn pipe_cells(d: (usize, usize, usize)) -> usize {
@@ -956,8 +1026,8 @@ fn plan_pipe_levels(
         let down_coarse = scale_pipe_divs(base, 1.0 / (r * r));
         let down_med = scale_pipe_divs(base, 1.0 / r);
         if pipe_cells(base) <= base_cfg.max_cells
-            && eff_ratio(pipe_cells(down_coarse), pipe_cells(down_med)) >= MIN_EFFECTIVE_RATIO
-            && eff_ratio(pipe_cells(down_med), pipe_cells(base)) >= MIN_EFFECTIVE_RATIO
+            && eff_ratio(pipe_cells(down_coarse), pipe_cells(down_med), 3) >= MIN_EFFECTIVE_RATIO
+            && eff_ratio(pipe_cells(down_med), pipe_cells(base), 3) >= MIN_EFFECTIVE_RATIO
         {
             coarse = down_coarse;
             med = down_med;
@@ -981,15 +1051,18 @@ fn plan_pipe_levels(
         }
     }
 
+    let nc_step = if base.0 >= 4 { 2 } else { 1 };
     let mut bump_guard = 0usize;
-    while eff_ratio(pipe_cells(coarse), pipe_cells(med)) < MIN_EFFECTIVE_RATIO && bump_guard < 24 {
+    while eff_ratio(pipe_cells(coarse), pipe_cells(med), 3) < MIN_EFFECTIVE_RATIO
+        && bump_guard < 24
+    {
         bump_guard += 1;
-        med = (med.0 + 1, med.1 + 1, med.2 + 1);
+        med = (med.0 + nc_step, med.1 + 1, med.2 + 1);
     }
     bump_guard = 0;
-    while eff_ratio(pipe_cells(med), pipe_cells(fine)) < MIN_EFFECTIVE_RATIO && bump_guard < 24 {
+    while eff_ratio(pipe_cells(med), pipe_cells(fine), 3) < MIN_EFFECTIVE_RATIO && bump_guard < 24 {
         bump_guard += 1;
-        let candidate = (fine.0 + 1, fine.1 + 1, fine.2 + 1);
+        let candidate = (fine.0 + nc_step, fine.1 + 1, fine.2 + 1);
         if pipe_cells(candidate) <= base_cfg.max_cells {
             fine = candidate;
         } else {
@@ -1002,8 +1075,8 @@ fn plan_pipe_levels(
     let n2 = pipe_cells(fine);
     if !(n0 < n1 && n1 < n2)
         || n2 > base_cfg.max_cells
-        || eff_ratio(n0, n1) < MIN_EFFECTIVE_RATIO
-        || eff_ratio(n1, n2) < MIN_EFFECTIVE_RATIO
+        || eff_ratio(n0, n1, 3) < MIN_EFFECTIVE_RATIO
+        || eff_ratio(n1, n2, 3) < MIN_EFFECTIVE_RATIO
     {
         return Err(CfdError::InvalidCaseSpec(format!(
             "unable to construct 3 structured pipe GCI levels within max_cells={} (got {coarse:?} -> {med:?} -> {fine:?}); increase mesh.max_cells or adjust pipe divisions",
@@ -1089,40 +1162,5 @@ fn short_metric_label(name: &str) -> &str {
         "max_velocity_m_s" => "Umax",
         "bulk_outlet_temp_k" => "T_out",
         other => other,
-    }
-}
-
-fn fmt_compact_val(v: f64) -> String {
-    if !v.is_finite() {
-        return format!("{v}");
-    }
-    let av = v.abs();
-    if av == 0.0 {
-        return "0".into();
-    }
-    if !(1e-3..1e5).contains(&av) {
-        return format!("{v:.2e}");
-    }
-    let mut s = if av >= 100.0 {
-        format!("{v:.2}")
-    } else if av >= 1.0 {
-        format!("{v:.3}")
-    } else if av >= 1e-2 {
-        format!("{v:.4}")
-    } else {
-        format!("{v:.5}")
-    };
-    if s.contains('.') && !s.contains('e') && !s.contains('E') {
-        while s.ends_with('0') {
-            s.pop();
-        }
-        if s.ends_with('.') {
-            s.pop();
-        }
-    }
-    if s == "-0" {
-        "0".into()
-    } else {
-        s
     }
 }

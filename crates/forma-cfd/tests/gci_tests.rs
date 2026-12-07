@@ -2,9 +2,11 @@
 //! mesh-independence checks (Issue #20 / ADR-0004).
 
 use forma_cfd::case_spec::CaseSpec;
+use forma_cfd::error::CfdError;
 use forma_cfd::gci::{compute_roache_gci, run_gci, GciOptions, GciReport, GciStatus};
 use forma_cfd::mesher::MesherKind;
 use forma_cfd::physics_hook::HookVariant;
+use forma_cfd::pipeline::{run_case, PipelineStatus, RunOptions};
 
 #[test]
 fn roache_gci_recovers_exact_second_order_convergence_and_extrapolation() {
@@ -461,4 +463,246 @@ max_cells = 1500
         ..GciOptions::default()
     };
     assert!(run_gci(&capped_spec, &bad_target).is_err());
+}
+
+#[test]
+fn roache_gci_preserves_nonzero_uncertainty_for_micro_scale_values() {
+    // Exact 2nd-order sequence at ~1e-12 magnitude must NOT be masked to 0.0% by a 1.0 floor in zero_tol.
+    let h = [0.10_f64, 0.15, 0.225];
+    let base = 1.0e-12_f64;
+    let coeff = 2.0e-12_f64;
+    let phi = [
+        base + coeff * h[0] * h[0],
+        base + coeff * h[1] * h[1],
+        base + coeff * h[2] * h[2],
+    ];
+    let m = compute_roache_gci(h, phi, 5.0);
+    assert!(
+        m.gci_fine_pct > 0.0,
+        "micro-scale GCI_fine must not be masked to 0.0%, got {}",
+        m.gci_fine_pct
+    );
+    assert!(
+        (m.apparent_order - 2.0).abs() < 1e-5,
+        "expected p ~= 2.0 for micro-scale 2nd-order triple, got {}",
+        m.apparent_order
+    );
+    assert!(
+        (m.phi_ext - base).abs() / base < 1e-6,
+        "expected phi_ext ~= {base:.3e}, got {:.3e}",
+        m.phi_ext
+    );
+}
+
+#[test]
+fn live_gci_2d_slab_uses_2d_ratios_and_skips_vacuous_dp_for_enclosed_cavity() {
+    // 1. 2D-slab enclosed lid-driven cavity (divisions = [16, 16, 1], r = 1.5 -> 10x10 / 16x16 / 24x24)
+    let cavity_toml = r#"
+name = "gci_2d_cavity"
+geometry = '''
+cav = box(1.0, 1.0, 0.05)
+  | tag("lid", faces="max_y")
+  | tag("sym_front", faces="max_z")
+  | tag("sym_back", faces="min_z")
+'''
+fluid = { name = "cav", density = 1.0, viscosity = 0.05 }
+[bc.lid]
+u = [1.0, 0.0, 0.0]
+[bc.sym_front]
+[bc.sym_back]
+[mesh]
+strategy = "structured"
+divisions = [16, 16, 1]
+[solver]
+max_iterations = 400
+residual_tolerance = 1e-5
+[gci]
+refinement_ratio = 1.5
+target_gci_pct = 5.0
+"#;
+    let cav_spec = CaseSpec::from_toml_str(cavity_toml).expect("parse 2D cavity spec");
+    let cav_rep = run_gci(&cav_spec, &GciOptions::default()).expect("run 2D cavity GCI");
+    assert_eq!(cav_rep.coarse().n_cells, 100);
+    assert_eq!(cav_rep.medium().n_cells, 256);
+    assert_eq!(cav_rep.fine().n_cells, 576);
+    assert!(
+        (cav_rep.r_32 - 1.60).abs() < 1e-9,
+        "expected exact 2D r_32 = 1.60, got {:.6}",
+        cav_rep.r_32
+    );
+    assert!(
+        (cav_rep.r_21 - 1.50).abs() < 1e-9,
+        "expected exact 2D r_21 = 1.50, got {:.6}",
+        cav_rep.r_21
+    );
+    assert!(
+        cav_rep.metric("delta_p_pa").is_none(),
+        "enclosed cavity must skip vacuous delta_p_pa GCI metric"
+    );
+    assert!(cav_rep.metric("max_velocity_m_s").is_some());
+
+    // 2. 2D-slab open parallel-plate channel (divisions = [16, 16, 1], r = 1.5 -> r_32=1.60, r_21=1.50)
+    let slab_channel_toml = r#"
+name = "gci_2d_channel"
+geometry = '''
+chan = box(0.40, 0.04, 0.02)
+  | tag("inlet", faces="min_x")
+  | tag("outlet", faces="max_x")
+  | tag("sym_front", faces="max_z")
+  | tag("sym_back", faces="min_z")
+'''
+fluid = "water"
+[bc.inlet]
+u = "1.5 * 0.002 * max(0.0, 1.0 - (y / 0.02) * (y / 0.02))"
+[bc.outlet]
+p = 0.0
+[bc.sym_front]
+[bc.sym_back]
+[mesh]
+strategy = "structured"
+divisions = [16, 16, 1]
+[gci]
+refinement_ratio = 1.5
+target_gci_pct = 5.0
+"#;
+    let ch_spec = CaseSpec::from_toml_str(slab_channel_toml).expect("parse 2D channel spec");
+    let ch_rep = run_gci(&ch_spec, &GciOptions::default()).expect("run 2D channel GCI");
+    assert!(
+        (ch_rep.r_32 - 1.60).abs() < 1e-9 && (ch_rep.r_21 - 1.50).abs() < 1e-9,
+        "expected 2D ratios 1.60/1.50, got {:.4}/{:.4}",
+        ch_rep.r_32,
+        ch_rep.r_21
+    );
+    let dp = ch_rep.metric("delta_p_pa").expect("open channel has dP");
+    assert!(
+        dp.apparent_order <= 2.6,
+        "2D-slab apparent order must not be inflated by 3D cbrt scaling, got p={:.3}",
+        dp.apparent_order
+    );
+}
+
+#[test]
+fn gci_validation_parity_unconverged_downgrade_and_pipeline_status_propagation() {
+    let base_toml = r#"
+name = "gci_status_check"
+geometry = '''
+duct = box(0.24, 0.04, 0.04)
+  | tag("inlet", faces="min_x")
+  | tag("outlet", faces="max_x")
+'''
+fluid = "water"
+[bc.inlet]
+u = "parabolic(0.002)"
+[bc.outlet]
+p = 0.0
+[mesh]
+divisions = [10, 6, 6]
+"#;
+    let spec = CaseSpec::from_toml_str(base_toml).expect("parse base duct");
+
+    // 1. CaseSpec::validate enforces refinement_ratio >= 1.15 and levels == 3
+    let bad_ratio_toml = format!("{base_toml}\n[gci]\nrefinement_ratio = 1.10\n");
+    assert!(
+        matches!(
+            CaseSpec::from_toml_str(&bad_ratio_toml),
+            Err(CfdError::InvalidCaseSpec(_))
+        ),
+        "gci.refinement_ratio = 1.10 (< 1.15) must fail CaseSpec::validate()"
+    );
+    let bad_levels_toml = format!("{base_toml}\n[gci]\nlevels = 4\n");
+    assert!(
+        matches!(
+            CaseSpec::from_toml_str(&bad_levels_toml),
+            Err(CfdError::InvalidCaseSpec(_))
+        ),
+        "gci.levels = 4 (!= 3) must fail CaseSpec::validate()"
+    );
+
+    // 2. Unconverged GCI level downgrades Converged -> NeedsRefinement even with huge target_gci_pct
+    let mut unconv_spec = spec.clone();
+    unconv_spec.solver.max_iterations = 2;
+    unconv_spec.solver.residual_tolerance = 1e-12;
+    let unconv_rep = run_gci(
+        &unconv_spec,
+        &GciOptions {
+            target_gci_pct: Some(500.0),
+            ..GciOptions::default()
+        },
+    )
+    .expect("unconverged GCI still produces report");
+    assert!(!unconv_rep.warnings.is_empty());
+    assert_ne!(
+        unconv_rep.status,
+        GciStatus::Converged,
+        "unconverged GCI levels must never report Converged"
+    );
+
+    // 3. Pipeline run_case propagates non-converged GCI into PipelineStatus::Warn and rejects gci + !solve
+    let warn_rep = run_case(
+        &spec,
+        None,
+        &RunOptions {
+            solve: true,
+            export: false,
+            charts: false,
+            gci: true,
+            gci_ratio: Some(1.3),
+            gci_target: Some(0.001),
+            ..RunOptions::default()
+        },
+    )
+    .expect("run_case with tight GCI target runs");
+    let gci = warn_rep.gci.as_ref().expect("gci present");
+    assert_ne!(gci.status, GciStatus::Converged);
+    assert_eq!(
+        warn_rep.status,
+        PipelineStatus::Warn,
+        "pipeline status must be Warn when GCI is {:?}, got {:?} (warnings={:?})",
+        gci.status,
+        warn_rep.status,
+        warn_rep.warnings
+    );
+    let compact = warn_rep.format_compact();
+    assert!(
+        compact.contains("CFD WARN"),
+        "compact must show CFD WARN alongside non-converged GCI:\n{compact}"
+    );
+
+    let invalid_combo = run_case(
+        &spec,
+        None,
+        &RunOptions {
+            solve: false,
+            export: false,
+            charts: false,
+            gci: true,
+            ..RunOptions::default()
+        },
+    );
+    assert!(
+        matches!(invalid_combo, Err(CfdError::InvalidCaseSpec(_))),
+        "run_case with gci=true and solve=false must fail cleanly"
+    );
+
+    // 4. Bump loop preserves even/odd parity for axes with base >= 4 (divisions=[6,6,6], r=1.15)
+    let mut parity_spec = spec;
+    parity_spec.mesh.divisions = Some([6, 6, 6]);
+    let parity_rep = run_gci(
+        &parity_spec,
+        &GciOptions {
+            refinement_ratio: Some(1.15),
+            ..GciOptions::default()
+        },
+    )
+    .expect("parity GCI runs");
+    for lvl in &parity_rep.levels {
+        // Every level for a cube with even divisions has n_cells = k^3 where k is even -> n_cells % 8 == 0
+        assert_eq!(
+            lvl.n_cells % 8,
+            0,
+            "level '{}' cells={} broke even parity during bump loop",
+            lvl.label,
+            lvl.n_cells
+        );
+    }
 }

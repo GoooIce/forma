@@ -931,3 +931,225 @@ r = [0.015, 0.020, 0.025]
     };
     assert!(render_sweep_svg(&iso_rep, &tiny).is_err());
 }
+
+#[test]
+fn sweep_safety_rejects_unreferenced_geom_preserves_semicolons_prevalidates_all_and_activates_thermal() {
+    // 1. Unreferenced geometry scalar (typo or only inside comment/string) rejected with InvalidCaseSpec
+    let pipe_toml = r#"
+name = "geom_safety"
+geometry = '''
+# unused_comment_var = 0.05
+r = 0.02; L = 0.30 # inline comment
+pipe = cyl(r, L, segs=20, axis="x")
+  | tag("inlet", faces="min_x")
+  | tag("outlet", faces="max_x")
+'''
+fluid = "water"
+[bc.inlet]
+u = "parabolic(0.01)"
+[bc.outlet]
+p = 0.0
+[mesh]
+circumferential_divisions = 12
+radial_divisions = 3
+axial_divisions = 8
+"#;
+    let spec = CaseSpec::from_toml_str(pipe_toml).expect("parse pipe safety spec");
+
+    for bad_geom_key in ["geom.raduis", "raduis", "geom.unused_comment_var", "geom.inlet"] {
+        let mut params = BTreeMap::new();
+        params.insert(bad_geom_key.to_string(), vec![0.015, 0.025]);
+        let err = run_sweep(
+            &spec,
+            &SweepOptions {
+                sweep: Some(SweepConfig {
+                    params,
+                    max_points: 4,
+                    chart: false,
+                }),
+                ..SweepOptions::default()
+            },
+        )
+        .expect_err(&format!("unreferenced geometry key '{bad_geom_key}' must fail"));
+        assert!(
+            matches!(err, CfdError::InvalidCaseSpec(_)),
+            "expected InvalidCaseSpec for '{bad_geom_key}', got {err:?}"
+        );
+    }
+
+    // 2. Semicolon-separated line `r = 0.02; L = 0.30` preserves `L = 0.30` when sweeping `r`
+    let mut r_params = BTreeMap::new();
+    r_params.insert("r".to_string(), vec![0.015, 0.025]);
+    let r_rep = run_sweep(
+        &spec,
+        &SweepOptions {
+            sweep: Some(SweepConfig {
+                params: r_params,
+                max_points: 4,
+                chart: false,
+            }),
+            ..SweepOptions::default()
+        },
+    )
+    .expect("semicolon-separated geometry scalar sweep must preserve L = 0.30");
+    assert_eq!(r_rep.converged_points, 2);
+    assert!(
+        r_rep.points[0].summary.pressure_drop_pa > r_rep.points[1].summary.pressure_drop_pa,
+        "smaller radius must have higher dP when L is preserved"
+    );
+
+    // 3. Pre-validation rejects invalid second sweep point BEFORE creating out_dir or solving point #0
+    let tmp_preval = TempDirGuard::new("sweep_preval_reject");
+    let nested_out = tmp_preval.path.join("must_not_be_created");
+    let mut bad_second = BTreeMap::new();
+    bad_second.insert("fluid.viscosity".to_string(), vec![1.0e-3, -1.0e-3]);
+    let preval_err = run_sweep(
+        &spec,
+        &SweepOptions {
+            out_dir: Some(nested_out.clone()),
+            sweep: Some(SweepConfig {
+                params: bad_second,
+                max_points: 4,
+                chart: false,
+            }),
+            ..SweepOptions::default()
+        },
+    )
+    .expect_err("invalid second sweep point must fail in pre-validation");
+    assert!(matches!(preval_err, CfdError::InvalidCaseSpec(_)));
+    assert!(
+        !nested_out.exists(),
+        "out_dir must not be created when second sweep point fails pre-validation"
+    );
+
+    // 4. Negative inlet velocity on parabolic hook rejected cleanly
+    let mut neg_u = BTreeMap::new();
+    neg_u.insert("bc.inlet.u".to_string(), vec![0.01, -0.01]);
+    let neg_err = run_sweep(
+        &spec,
+        &SweepOptions {
+            sweep: Some(SweepConfig {
+                params: neg_u,
+                max_points: 4,
+                chart: false,
+            }),
+            ..SweepOptions::default()
+        },
+    )
+    .expect_err("negative inlet u_avg must be rejected");
+    assert!(matches!(neg_err, CfdError::InvalidCaseSpec(_)));
+
+    // 5. Sweeping thermal.initial_temperature on an isothermal (even explicitly disabled) case activates thermal
+    let iso_disabled_toml = r#"
+name = "init_temp_sweep"
+geometry = '''
+duct = box(0.20, 0.04, 0.04)
+  | tag("inlet", faces="min_x")
+  | tag("outlet", faces="max_x")
+'''
+fluid = "water"
+[thermal]
+enabled = false
+[bc.inlet]
+u = "parabolic(0.01)"
+[bc.outlet]
+p = 0.0
+[mesh]
+divisions = [6, 4, 4]
+[sweep.params]
+"thermal.initial_temperature" = [300.0, 320.0]
+"#;
+    let t_spec = CaseSpec::from_toml_str(iso_disabled_toml).expect("parse init_temp sweep");
+    assert!(!t_spec.thermal_active());
+    let t_rep = run_sweep(&t_spec, &SweepOptions::default()).expect("run init_temp sweep");
+    assert!(
+        t_rep.thermal_active,
+        "sweeping thermal.initial_temperature must activate thermal solve"
+    );
+    let t0 = t_rep.points[0].summary.bulk_outlet_temp_k.expect("pt0 T_out");
+    let t1 = t_rep.points[1].summary.bulk_outlet_temp_k.expect("pt1 T_out");
+    assert!((t0 - 300.0).abs() < 0.5 && (t1 - 320.0).abs() < 0.5, "got T_out=[{t0}, {t1}]");
+}
+
+#[test]
+fn charts_handle_non_finite_metric_deltas_and_sweep_points_without_nan_svg() {
+    let opts = ChartOptions {
+        title: "Non-Finite Guard Check".into(),
+        width: 640,
+        height: 380,
+        ..ChartOptions::default()
+    };
+
+    // Vertical mode (<= 4 metrics) and horizontal mode (> 5 metrics) with NaN / Inf values
+    let mut metrics = vec![
+        MetricDelta::compute("pressure_drop_pa", "Pa", f64::NAN, 0.12),
+        MetricDelta::compute("max_velocity_m_s", "m/s", 0.02, f64::INFINITY),
+        MetricDelta::compute("bulk_outlet_temp_k", "K", 305.0, 308.0),
+    ];
+    let cmp_vert = VariantComparison {
+        baseline_label: "base".into(),
+        variant_label: "var".into(),
+        baseline_converged: true,
+        variant_converged: true,
+        metrics: metrics.clone(),
+        warnings: vec![],
+    };
+    let svg_v = render_metric_comparison_svg(&cmp_vert, &opts).expect("vertical svg");
+    assert_valid_svg(&svg_v, 640, 380);
+    assert!(!svg_v.contains("width=\"NaN\""), "NaN width in vertical SVG:\n{svg_v}");
+    assert!(!svg_v.contains("height=\"NaN\""), "NaN height in vertical SVG:\n{svg_v}");
+    assert!(!svg_v.contains("y=\"NaN\""), "NaN y in vertical SVG:\n{svg_v}");
+    let png_v = render_metric_comparison_png(&cmp_vert, &opts).expect("vertical png");
+    verify_png_header_and_crcs(&png_v, 640, 380);
+
+    for i in 0..4 {
+        metrics.push(MetricDelta::compute(
+            format!("extra_{i}"),
+            "",
+            1.0 + i as f64,
+            1.5 + i as f64,
+        ));
+    }
+    let cmp_horiz = VariantComparison {
+        baseline_label: "base".into(),
+        variant_label: "var".into(),
+        baseline_converged: true,
+        variant_converged: true,
+        metrics,
+        warnings: vec![],
+    };
+    let svg_h = render_metric_comparison_svg(&cmp_horiz, &opts).expect("horizontal svg");
+    assert_valid_svg(&svg_h, 640, 380);
+    assert!(!svg_h.contains("width=\"NaN\""), "NaN width in horizontal SVG:\n{svg_h}");
+    let png_h = render_metric_comparison_png(&cmp_horiz, &opts).expect("horizontal png");
+    verify_png_header_and_crcs(&png_h, 640, 380);
+
+    // Thermal sweep chart with a non-finite x parameter value must skip that point safely
+    let base_toml = r#"
+name = "nan_x_chart"
+geometry = '''
+duct = box(0.20, 0.04, 0.04)
+  | tag("inlet", faces="min_x")
+  | tag("outlet", faces="max_x")
+  | tag("heater", faces="min_z")
+'''
+fluid = "water"
+[bc.inlet]
+u = "parabolic(0.015)"
+T = 300.0
+[bc.outlet]
+p = 0.0
+[bc.heater]
+q = 10000.0
+[mesh]
+divisions = [6, 4, 4]
+[sweep.params]
+"bc.heater.q" = [10000.0, 20000.0]
+"#;
+    let spec = CaseSpec::from_toml_str(base_toml).expect("parse");
+    let mut rep = run_sweep(&spec, &SweepOptions::default()).expect("run");
+    rep.points[0].params.insert("bc.heater.q".to_string(), f64::NAN);
+    let sw_svg = render_sweep_svg(&rep, &opts).expect("sweep svg with NaN x");
+    assert_valid_svg(&sw_svg, 640, 380);
+    assert!(!sw_svg.contains("NaN"), "sweep SVG leaked NaN coordinate:\n{sw_svg}");
+}

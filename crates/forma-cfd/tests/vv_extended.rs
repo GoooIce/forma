@@ -359,12 +359,12 @@ relaxation_p = 0.3
         "minimum vertical centerline u(0.5, y) = {u_min_centerline:.4} outside [-0.26, -0.15] (Ghia: -0.2109)"
     );
     assert!(
-        u_rmse < 0.06,
-        "vertical centerline u RMSE vs Ghia 17-pt table = {u_rmse:.4} >= 0.06"
+        u_rmse < 0.02,
+        "vertical centerline u RMSE vs Ghia 17-pt table = {u_rmse:.4} >= 0.02"
     );
     assert!(
-        v_rmse < 0.06,
-        "horizontal centerline v RMSE vs Ghia 17-pt table = {v_rmse:.4} >= 0.06"
+        v_rmse < 0.02,
+        "horizontal centerline v RMSE vs Ghia 17-pt table = {v_rmse:.4} >= 0.02"
     );
 }
 
@@ -907,8 +907,8 @@ relaxation_t = 0.9
     );
 
     assert!(
-        nu_err_pct < 10.0,
-        "Graetz const-flux Nu error {nu_err_pct:.2}% >= 10% (got {nu_num:.3}, analytical {NU_PARALLEL_PLATES_CONST_FLUX:.3})"
+        nu_err_pct < 2.0,
+        "Graetz const-flux Nu error {nu_err_pct:.2}% >= 2.0% (got {nu_num:.3}, analytical {NU_PARALLEL_PLATES_CONST_FLUX:.3})"
     );
 }
 
@@ -1061,12 +1061,12 @@ relaxation_t = 0.9
     );
 
     assert!(
-        nu_err_pct < 10.0,
-        "Graetz const-temp local Nu error {nu_err_pct:.2}% >= 10% (got {nu_local:.3}, analytical {NU_PARALLEL_PLATES_CONST_TEMP:.3})"
+        nu_err_pct < 2.0,
+        "Graetz const-temp local Nu error {nu_err_pct:.2}% >= 2.0% (got {nu_local:.3}, analytical {NU_PARALLEL_PLATES_CONST_TEMP:.3})"
     );
     assert!(
-        nu_lmtd_err_pct < 10.0,
-        "Graetz const-temp LMTD Nu error {nu_lmtd_err_pct:.2}% >= 10% (got {nu_lmtd:.3}, analytical {NU_PARALLEL_PLATES_CONST_TEMP:.3})"
+        nu_lmtd_err_pct < 5.0,
+        "Graetz const-temp LMTD Nu error {nu_lmtd_err_pct:.2}% >= 5.0% (got {nu_lmtd:.3}, analytical {NU_PARALLEL_PLATES_CONST_TEMP:.3})"
     );
 }
 
@@ -1504,8 +1504,8 @@ relaxation_p = 0.25
     );
 
     assert!(
-        (2.0..=4.5).contains(&xr_over_s),
-        "Backstep reattachment length X_r/S = {xr_over_s:.3} outside laminar Re=100 band [2.0, 4.5]"
+        (2.4..=3.4).contains(&xr_over_s),
+        "Backstep reattachment length X_r/S = {xr_over_s:.3} outside laminar Re=100 band [2.4, 3.4]"
     );
 }
 
@@ -1572,6 +1572,27 @@ residual_tolerance = 1e-5
         (lid.avg_velocity_m_s - 0.8).abs() < 1e-9,
         "expected tangential speed 0.8 m/s after projecting out normal 0.4, got {:.6}",
         lid.avg_velocity_m_s
+    );
+    assert!(
+        out.warnings.is_empty(),
+        "moving wall with nonzero tangential velocity should not warn: {:?}",
+        out.warnings
+    );
+
+    // Purely normal velocity [0, 1, 0] on max_y lid projects to zero tangential velocity -> emit warning
+    let normal_only_toml = toml.replace("velocity = [0.8, 0.4, 0.0]", "velocity = [0.0, 1.0, 0.0]");
+    let norm_spec = CaseSpec::from_toml_str(&normal_only_toml).expect("parse normal-only lid");
+    let norm_mesh = mesh_case(&norm_spec);
+    let norm_hooks = CompiledHookSet::compile(&norm_spec.hooks).expect("compile hooks");
+    let norm_out = solve_screening(&norm_spec, &norm_mesh, &norm_hooks, HookVariant::Baseline)
+        .expect("normal-only lid solve succeeds");
+    assert!(
+        norm_out
+            .warnings
+            .iter()
+            .any(|w| w.contains("lid") && w.contains("tangential")),
+        "expected moving-wall zero-tangential warning, got: {:?}",
+        norm_out.warnings
     );
 }
 

@@ -1825,4 +1825,53 @@ fn mcp_v2_supports_spec_lookup_gci_and_sweep_within_4_compact_tools() {
     }))
     .expect("conflict response");
     assert_eq!(conflict["result"]["isError"], true);
+
+    // 7. Combining cfd_inspect(spec=true) with case / case_path / mesh / stl_out returns clean error
+    for (id, bad_args) in [
+        (207, json!({ "spec": true, "case": minimal_heated_duct_toml() })),
+        (208, json!({ "spec": true, "case_path": "case.toml" })),
+        (209, json!({ "spec": true, "mesh": true })),
+        (210, json!({ "spec": true, "stl_out": "out.stl" })),
+    ] {
+        let resp = handle_rpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {
+                "name": "cfd_inspect",
+                "arguments": bad_args
+            }
+        }))
+        .expect("cfd_inspect conflict response");
+        assert_eq!(
+            resp["result"]["isError"], true,
+            "cfd_inspect with conflicting spec=true args {bad_args} must error: {resp}"
+        );
+    }
+}
+
+#[test]
+fn cli_rejects_invalid_compare_stdin_gci_flags_no_solve_gci_and_zero_max_points_with_exit_2() {
+    for args in [
+        vec!["compare", "-"],
+        vec!["compare", "a.json", "-"],
+        vec!["run", "-", "--gci-ratio", "1.05"],
+        vec!["run", "-", "--gci-ratio", "nan"],
+        vec!["run", "-", "--gci-ratio", "inf"],
+        vec!["run", "-", "--gci-target", "0"],
+        vec!["run", "-", "--gci-target", "-2.5"],
+        vec!["run", "-", "--gci-target", "nan"],
+        vec!["run", "-", "--no-solve", "--gci"],
+        vec!["sweep", "-", "--max-points", "0"],
+    ] {
+        let out = run_cfd_cli(&args, None);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected usage error exit code 2 for `forma-cfd {}`, got {:?}, stderr={}",
+            args.join(" "),
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }

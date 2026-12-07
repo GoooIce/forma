@@ -3,6 +3,7 @@
 use forma_cfd::bridge::{
     execute_verify, BridgeMode, SshConfig, VerifyBackend, VerifyRequest,
 };
+use forma_cfd::gci::MIN_GCI_REFINEMENT_RATIO;
 use forma_cfd::mcp;
 use forma_cfd::pipeline::{
     compare_inputs, export_case, inspect_case, run_case, CompareOptions, CompareSource,
@@ -171,6 +172,11 @@ fn run_cmd_run(args: &[String]) -> Result<ExitCode, CliErr> {
                 let parsed = v.parse::<f64>().map_err(|_| {
                     CliErr::usage(format!("--gci-ratio requires a finite number, got '{v}'"))
                 })?;
+                if !parsed.is_finite() || parsed < MIN_GCI_REFINEMENT_RATIO {
+                    return Err(CliErr::usage(format!(
+                        "--gci-ratio must be finite and >= {MIN_GCI_REFINEMENT_RATIO}, got '{v}'"
+                    )));
+                }
                 gci_ratio = Some(parsed);
                 gci = true;
             }
@@ -179,6 +185,11 @@ fn run_cmd_run(args: &[String]) -> Result<ExitCode, CliErr> {
                 let parsed = v.parse::<f64>().map_err(|_| {
                     CliErr::usage(format!("--gci-target requires a finite percentage, got '{v}'"))
                 })?;
+                if !parsed.is_finite() || parsed <= 0.0 {
+                    return Err(CliErr::usage(format!(
+                        "--gci-target must be finite and > 0, got '{v}'"
+                    )));
+                }
                 gci_target = Some(parsed);
                 gci = true;
             }
@@ -202,6 +213,12 @@ fn run_cmd_run(args: &[String]) -> Result<ExitCode, CliErr> {
                 i += 1;
             }
         }
+    }
+
+    if gci && !solve {
+        return Err(CliErr::usage(
+            "`--gci` cannot be combined with `--no-solve` (GCI requires solving 3 mesh levels)",
+        ));
     }
 
     let case_str = case_arg
@@ -253,6 +270,9 @@ fn run_cmd_sweep(args: &[String]) -> Result<ExitCode, CliErr> {
                 let parsed = v.parse::<usize>().map_err(|_| {
                     CliErr::usage(format!("--max-points requires a positive integer, got '{v}'"))
                 })?;
+                if parsed == 0 {
+                    return Err(CliErr::usage("--max-points must be >= 1, got '0'"));
+                }
                 max_points_override = Some(parsed);
             }
             "--no-chart" | "--no-charts" => {
@@ -467,7 +487,12 @@ fn run_cmd_compare(args: &[String]) -> Result<ExitCode, CliErr> {
                 as_json = true;
                 i += 1;
             }
-            _ if raw != "-" && raw.starts_with('-') => {
+            "-" => {
+                return Err(CliErr::usage(
+                    "`forma-cfd compare` requires file paths and does not accept '-' (stdin)",
+                ));
+            }
+            _ if raw.starts_with('-') => {
                 return Err(CliErr::usage(format!(
                     "unknown flag '{raw}' for `forma-cfd compare`"
                 )));
