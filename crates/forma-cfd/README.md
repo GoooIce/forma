@@ -4,9 +4,10 @@
   <img src="./assets/readme/hero.svg" width="100%" alt="forma-cfd — Pure-Rust CFD Optional Addon for Forma: one Case Spec to Volume Mesh, sub-second Screening Solver, MPI-safe Fluent UDFs, OpenFOAM cases, and headless SVG/PNG charts">
 </p>
 
-**A pure-Rust, zero-C-FFI CFD `Optional Addon` for [Forma](../../README.md) that turns one declarative `Case Spec` into a face-based `Volume Mesh`, sub-second `Screening Solver` results, MPI-safe ANSYS Fluent UDFs + `.msh`, OpenFOAM `polyMesh` cases, and zero-GPU SVG/PNG flow charts in a single turn.**
+**A pure-Rust, zero-C-FFI CFD `Optional Addon` for [Forma](../../README.md) that turns a ~12-line declarative `Case Spec` into a face-based `Volume Mesh`, sub-second `Screening Solver` results, 3-level Roache `Grid Convergence Index (GCI)`, single-turn `Parametric Sweeps`, MPI-safe ANSYS Fluent UDFs + `.msh`, OpenFOAM `polyMesh` cases, and zero-GPU SVG/PNG charts in one turn.**
 
 - **Zero footprint on Forma core:** Excluded from `default-members` in [`Cargo.toml`](../../Cargo.toml) (`0 bytes` on `forma` / `forma.wasm`, `0 tokens` on core `forma-mcp`, `0` added external Cargo dependencies).
+- **Minimalist & agent-first:** Author a complete heated channel in ~12 lines using `Fluid Presets` (`water`, `air`, `glycol50`, `oil`), `[bc.<name>]` shorthands (`parabolic(...)`, `uniform(...)`), `charts = "auto"`, and a ~350-token `forma-cfd spec` zero-shot reference — 100% backward-compatible with full v1 `Case Spec` tables.
 - **Zero Python, zero GPU, offline-first:** Runs end-to-end on macOS, Linux, and Windows with no ANSYS Fluent license, no OpenFOAM install, and no matplotlib required.
 
 ---
@@ -29,16 +30,22 @@ CFD OK [heated_channel_ab] (377.5ms) mesh=structured_duct cells=3456 non_ortho=0
   udf: base=clean(0E/0W) var=clean(0E/0W) | out: 58 files (charts:14, fluent:5, openfoam:36, stl:1, summary:2)
 ```
 
-### Quantitative V&V Benchmarks (`cargo test --release -p forma-cfd --test vv_benchmarks`)
+### Quantitative V&V Benchmarks (`vv_benchmarks`, `gci_tests`, `vv_extended`)
 
-Measured on the built-in pure-Rust `Screening Solver` (3D collocated FVM SIMPLE + Rhie-Chow + energy equation):
+Measured completely offline on the built-in pure-Rust `Screening Solver` (3D collocated FVM SIMPLE + Rhie-Chow + energy equation) via `cargo test --locked --release -p forma-cfd`:
 
-| Verification Case | Mesh | Runtime (`--release`) | Primary Accuracy Metric | Conservation | Gate |
+| Verification / Validation Case | Mesh | Runtime (`--release`) | Primary Accuracy Metric | Conservation | Gate |
 |---|---|---:|---|---|---|
 | **3D Laminar Poiseuille Pipe** ($Re = 100.5$) | 2,880 O-grid hex | `601.9 ms` | $\Delta P$ error **`1.29%`**, $u_{\max}$ error **`0.08%`** | Mass error **`0.0000%`** | `< 5%` |
 | **3D Forced-Convection Heated Duct** ($Re = 531.3$) | 1,280 structured hex | `106.8 ms` | Bulk $\Delta T$ error **`0.004%`** (`5.9885 K` vs `5.9888 K`) | Energy error **`0.0044%`** | `< 1%` / `< 2%` |
 | **Dual-Variant `Physics Hook` A/B** | Structured hex | `115.6 ms` | Distinct `baseline` vs `variant` flow & thermal deltas | `0.006%` / `0.011%` | Fluent UDF `0E/0W` |
 | **High-Re Regime Check** ($Re \approx 9{,}962$) | Structured duct | `< 200 ms` | Emits explicit `Re > 2300` laminar-regime warning | Mass `< 1%` | Auto-warn |
+| **`Manufactured Solution (MMS)` 2D Thermal** ($Pe = 5$) | `8×8 -> 16×16 -> 32×32` | `380 ms` | Observed spatial order **`p = 2.006`** ($L_2 = 5.78 \times 10^{-3}$) | Exact analytic source | `p >= 1.5` |
+| **`Manufactured Solution (MMS)` Viscous Momentum** | `ny = 8 -> 16 -> 32` | `22 ms` | Observed spatial order **`p = 2.042`** ($L_2 = 4.92 \times 10^{-6}$) | Exact analytic source | `p >= 1.5` |
+| **Roache 3-Level `Grid Convergence Index (GCI)`** | Coarse / Medium / Fine | `< 1.0 s` | **`GCI_fine < 1%`** ($\Delta P$, $u_{\max}$, $T_{\text{out}}$ monotonic) | Mass `< 0.01%` | `< 5%` |
+| **Ghia (1982) Lid-Driven Cavity** ($Re = 100$) | `32×32×1` enclosed hex | `302 ms` | **`u_RMSE = 0.0022`**, **`v_RMSE = 0.0038`**; vortex `(0.609, 0.750)` | Enclosed mass `0.0000%` | `< 0.02` RMSE |
+| **Thermal Graetz Parallel Plates** ($Pe_{D_h} = 80$) | `32×1×20` structured hex | `105 ms` / `78 ms` | Const-$q''$ **`Nu = 8.250`** (**`0.18%`**); Const-$T_w$ **`Nu = 7.541`** (**`0.01%`**) | Energy `< 0.05%` | `< 2%` |
+| **Laminar Backward-Facing Step** ($Re_{2h} = 100$, $ER = 2$) | 1,560 structured hex | `639 ms` | Reattachment **`X_r/S = 2.823`** (Armaly/Biswas `~2.92–3.0`) | Mass error **`0.0000%`** | `2.4–3.4` |
 
 ---
 
@@ -48,162 +55,99 @@ Measured on the built-in pure-Rust `Screening Solver` (3D collocated FVM SIMPLE 
   <img src="./assets/readme/architecture.svg" width="100%" alt="forma-cfd architecture: Forma-Pipe, Case Spec, and Physics Hooks feed a unified face-based Volume Mesh and quality gate that target the Screening Solver, ANSYS Fluent, OpenFOAM, and headless SVG/PNG charts">
 </p>
 
-1. **Boundary-safe geometry:** `Forma-Pipe` tags exterior faces with `| tag("inlet", faces="min_x")` (with `FaceSelector` fallback in the `Case Spec`). Overlapping `Boundary Patch` assignments fail immediately; untagged faces default to `wall` with explicit area reporting.
-2. **One canonical face-based `Volume Mesh`:** Long high-aspect-ratio surface edges are pre-subdivided before tetrahedralization; canonical rectangular channels and circular pipes mesh into body-fitted hex / 5-block butterfly O-grid meshes (`0°–15°` non-orthogonality), while general watertight solids (such as boolean T-junctions) use pure-Rust 3D Delaunay tetrahedra. If a mesh trips the deterministic FVM quality gate, `forma-cfd` fails fast and emits a fallback bundle (multi-solid ASCII STL + `snappyHexMeshDict` + Fluent Meshing `.jou`).
-3. **Single-source `Physics Hook` compiler:** Write boundary profiles, volumetric heat/momentum sources, wall heat fluxes, or variable fluid properties once (with optional `baseline` + `variant` dual definitions). `forma-cfd` compiles them to three targets:
-   - **Screening Solver** (zero-allocation Rust evaluator for rapid sub-second iteration);
+1. **Boundary-safe geometry & minimal `Case Spec`:** `Forma-Pipe` tags exterior faces with `| tag("inlet", faces="min_x")` (with `FaceSelector` fallback). Overlapping `Boundary Patch` assignments fail immediately; untagged faces default to `wall` with explicit area reporting. Built-in `Fluid Presets`, `[bc.<name>]` profile shorthands (`parabolic(...)`, `uniform(...)`), moving-wall enclosed cavities, automatic thermal inference, and `charts = "auto"` compile into the canonical `Case Spec` IR.
+2. **One canonical face-based `Volume Mesh`:** Long high-aspect-ratio surface edges are pre-subdivided before tetrahedralization; canonical rectangular channels and circular pipes mesh into body-fitted hex / 5-block butterfly O-grid meshes (`0°–15°` non-orthogonality), while general watertight solids use pure-Rust 3D Delaunay tetrahedra. If a mesh trips the deterministic FVM quality gate, `forma-cfd` fails fast and emits a fallback bundle (multi-solid ASCII STL + `snappyHexMeshDict` + Fluent Meshing `.jou`).
+3. **First-class `GCI` & `Parametric Sweep`:** Verify discretization independence in one flag (`forma-cfd run --gci`) using 3-level Roache / Celik Richardson extrapolation (`p`, `phi_ext`, `GCI_fine %`, asymptotic ratio), or sweep `Forma-Pipe` geometry scalars, `Boundary Patch` values, and `Physics Hook` parameters in a single turn (`forma-cfd sweep`) to emit a ranked Markdown comparison table and SVG/PNG trend charts.
+4. **Single-source `Physics Hook` compiler:** Write boundary profiles, volumetric heat/momentum sources, wall heat fluxes, or variable fluid properties once (with optional `baseline` + `variant` dual definitions). `forma-cfd` compiles them to three targets:
+   - **`Screening Solver`** (zero-allocation Rust evaluator for rapid sub-second iteration);
    - **ANSYS Fluent** (legacy ASCII `.msh` + `.jou` + MPI-parallel C UDFs with `#if !RP_HOST`, `#if RP_NODE`, `begin_c_loop_int`, `PRF_GRSUM1`/`PRF_GRHIGH1`, and `SV_T` isothermal guards);
-   - **OpenFOAM** (`constant/polyMesh` + `0/`/`constant/`/`system/` + parallel `codedFixedValue`, Neumann `codedMixed` heat flux `q''/k`, kinematically scaled `codedSource`, and `MaterialProperty` field-updating `functionObjects`).
-4. **Offline static UDF linter & table ingestion:** Audit arbitrary hand-written Fluent C UDFs offline in milliseconds (`MPI-HOST-MESH`, `MPI-NODE-IO`, `MPI-HALO-DOUBLE-COUNT`, `MPI-MISSING-REDUCTION`, `MACRO-LOOP-MISMATCH`, `PREPROC-UNMATCHED-IF`), and ingest external Fluent (`.out`/`.xy`/`.csv`) or OpenFOAM `postProcessing` tables directly into comparison charts.
+   - **OpenFOAM** (`constant/polyMesh` + `0/`/`constant/`/`system/` + parallel `codedFixedValue`, Neumann `codedMixed` heat flux `q''/k`, kinematically scaled `codedSource`, and `MaterialProperty` field-updating `functionObjects`; optional Docker verification defaults to the ESI-compatible `opencfd/openfoam-default:2406` image matching `simpleFoam`).
+5. **Offline static UDF linter & table ingestion:** Audit arbitrary hand-written Fluent C UDFs offline in milliseconds (`MPI-HOST-MESH`, `MPI-NODE-IO`, `MPI-HALO-DOUBLE-COUNT`, `MPI-MISSING-REDUCTION`, `MACRO-LOOP-MISMATCH`, `PREPROC-UNMATCHED-IF`), and ingest external Fluent (`.out`/`.xy`/`.csv`) or OpenFOAM `postProcessing` tables directly into comparison charts.
 
 ---
 
 ## Quickstart
 
-### 1. Build the Optional Addon
+### 1. Build the Optional Addon & Read the Zero-Shot Spec
 
 ```bash
 cargo build --locked --release -p forma-cfd
 # Optional: also build core `forma` so `forma cfd ...` dispatches directly
 cargo build --locked --release -p forma-cli
+
+# Print the ~350-token zero-shot Case Spec guide for agents or humans
+target/release/forma-cfd spec    # or: forma cfd spec
 ```
 
-Release binary footprint: `~4.4 MB` (`target/release/forma-cfd`), pure Rust, zero external C/C++ runtime libraries.
-
-### 2. Write a Single-Source `Case Spec` (`heated_channel.toml`)
+### 2. Write a ~12-Line Minimal `Case Spec` (`heated_channel.toml`)
 
 ```toml
-name = "heated_channel_ab"
-
-[geometry]
-script = '''
+name = "heated_channel"
+geometry = '''
 duct = box(0.24, 0.04, 0.04)
-  | tag("inlet", faces="min_x")
-  | tag("outlet", faces="max_x")
-  | tag("heater", faces="min_z")
+  | tag("inlet", faces="min_x") | tag("outlet", faces="max_x")
 '''
-
-[fluid]
-name = "water"
-density = 998.2
-viscosity = 1.002e-3
-specific_heat = 4182.0
-thermal_conductivity = 0.60
-reference_temperature = 300.0
-
-[thermal]
-enabled = true
-initial_temperature = 300.0
-
-[[patches]]
-name = "inlet"
-kind = "inlet"
-hook = "inlet_profile"
-temperature = 300.0
-
-[[patches]]
-name = "outlet"
-kind = "outlet"
-pressure = 0.0
-
-[[patches]]
-name = "heater"
-kind = "wall"
-heat_flux = 40000.0
-
-[[hooks]]
-name = "inlet_profile"
-target = "boundary_profile"
-field = "velocity"
-patch = "inlet"
-baseline = "u_avg"
-variant = "2.25 * u_avg * max(0.0, (1.0 - (y / half_w) * (y / half_w)) * (1.0 - (z / half_w) * (z / half_w)))"
-[hooks.params]
-u_avg = 0.015
-half_w = 0.02
-
-[[hooks]]
-name = "core_heater"
-target = "volumetric_source"
-field = "heat_source"
-baseline = "q_base"
-variant = "q_base * boost"
-[hooks.params]
-q_base = 250000.0
-boost = 1.0
-[hooks.variant_params]
-boost = 2.0
-
-[mesh]
-strategy = "structured"
-divisions = [24, 12, 12]
-
-[solver]
-max_iterations = 400
-residual_tolerance = 1e-5
-
-[export]
-stl = true
-fluent = true
-openfoam = true
-mpi_ranks = 4
-
-[[charts]]
-kind = "residuals"
-name = "residuals"
-format = "both"
-
-[[charts]]
-kind = "slice"
-name = "temperature_xz"
-format = "both"
-field = "T"
-plane = "xz"
+fluid = "water"
+charts = "auto"
+[bc.inlet]
+u = "parabolic(0.015)"
+T = 300.0
+[bc.outlet]
+p = 0.0
+[bc.wall]
+q = 25000.0
 ```
 
-### 3. Run End-to-End in One Command
+Thermal modeling auto-enables from `T` / `q`, `parabolic(0.015)` auto-resolves inlet dimensions from geometry, untagged faces bind cleanly to `[bc.wall]`, and `charts = "auto"` renders residuals plus midplane `|U|` and `T` slices. Full verbose v1 `[[patches]]` / `[[hooks]]` / `[export]` / `[[charts]]` tables remain 100% supported.
+
+### 3. Run, Verify Mesh Independence (`--gci`), and Sweep in One Turn
 
 ```bash
-# Direct addon binary (or `forma cfd run ...` when both are on PATH / sibling dir)
+# Single-turn solve + auto SVG/PNG charts + multi-solid STL
 target/release/forma-cfd run heated_channel.toml --out-dir out
+
+# Add 3-level Roache Grid Convergence Index (GCI) check (persists out/gci_report.json)
+target/release/forma-cfd run heated_channel.toml --out-dir out --gci
+# (or via core wrapper: forma cfd run heated_channel.toml --out-dir out --gci)
+
+# Single-turn Parametric Sweep (add `[sweep.params]` e.g. `"bc.wall.q" = [10000, 25000, 40000]`)
+target/release/forma-cfd sweep heated_channel.toml --out-dir sweep_out
+# (or via core wrapper: forma cfd sweep heated_channel.toml --out-dir sweep_out)
 ```
 
-Generated layout under `out/`:
+Generated layout under `out/` (when `[export]` enables Fluent/OpenFOAM and `--gci` is passed):
 
 ```text
 out/
-├── heated_channel_ab.stl             # Named multi-solid ASCII STL (inlet / outlet / heater / wall)
+├── heated_channel.stl                # Named multi-solid ASCII STL (inlet / outlet / wall)
 ├── baseline_summary.json             # Screening Solver baseline metrics
-├── variant_summary.json              # Screening Solver variant metrics
-├── fluent/
-│   ├── heated_channel_ab.msh         # Legacy ASCII Fluent mesh (round-trip validated)
-│   ├── heated_channel_ab.stl         # Named boundary surface
-│   ├── forma_hooks_baseline.c        # MPI-parallel Fluent C UDF (0E/0W static lint)
-│   ├── forma_hooks_variant.c         # Variant MPI-parallel Fluent C UDF (0E/0W static lint)
-│   └── run.jou                       # Headless Fluent journal wired to exported UDF symbols
-├── openfoam/ & openfoam_variant/     # Runnable polyMesh + 0/ + constant/ + system/ + coded* hooks
-└── charts/                           # Zero-GPU SVG + PNG residuals, A/B comparisons, 2D slices
+├── gci_report.json                   # 3-level Roache GCI report (when --gci is passed)
+├── fluent/                           # Legacy ASCII .msh, MPI-safe C UDFs (0E/0W), run.jou
+├── openfoam/                         # Runnable polyMesh + 0/ + constant/ + system/ + coded* hooks
+└── charts/                           # Zero-GPU SVG + PNG residuals, A/B bars, 2D slices, sweep trends
 ```
 
 ---
 
 ## CLI & Opt-In 4-Tool MCP Server
 
-### CLI Commands
+### CLI Commands (Direct `forma-cfd` or `forma cfd ...`)
 
 | Command | Purpose |
 |---|---|
-| `forma-cfd run <case.(toml\|json)\|-> [--out-dir DIR] [--no-solve] [--no-export] [--no-charts] [--json]` | Single-turn fused run: geometry, `Volume Mesh`, `Screening Solver`, Fluent/OpenFOAM exports, SVG/PNG charts |
+| `forma-cfd spec` | Print the compact ~350-token zero-shot `Case Spec`, CLI, and MCP guide |
+| `forma-cfd run <case.(toml\|json)\|-> [--out-dir DIR] [--no-solve] [--no-export] [--no-charts] [--gci] [--gci-ratio R] [--gci-target PCT] [--json]` | Single-turn fused run: geometry, `Volume Mesh`, `Screening Solver`, Fluent/OpenFOAM exports, SVG/PNG charts, and optional 3-level `GCI` |
+| `forma-cfd sweep <case.(toml\|json)\|-> [--out-dir DIR] [--max-points N] [--no-chart] [--json]` | Single-turn `Parametric Sweep` across geometry scalars, `Boundary Patches`, `Physics Hooks`, or fluid/thermal properties with ranked Markdown table & trend charts |
 | `forma-cfd inspect <case.(toml\|json)\|-> [--mesh] [--stl FILE] [--json]` | Validate `Case Spec`, `Boundary Patch` areas, optional named STL export, and optional `Volume Mesh` quality without solving |
 | `forma-cfd lint-udf <file.c\|-> [--json]` | Offline static MPI & macro audit of any Fluent C UDF (exits code `3` when errors are found) |
 | `forma-cfd compare <a.(json\|out\|xy\|csv)> [b.(...)] [--column NAME] [--chart-svg FILE] [--chart-png FILE]` | Compare `baseline` vs `variant` runs or ingest external Fluent/OpenFOAM tables against Screening runs |
 | `forma-cfd export <case.(toml\|json)\|-> --out-dir DIR [--target all\|fluent\|openfoam\|stl] [--variant baseline\|variant]` | Export `Reference Solver` bundles without running the `Screening Solver` |
-| `forma-cfd verify <case_dir> --backend openfoam\|fluent [--mode dry-run\|local\|docker\|ssh] [--mpi-ranks N]` | Plan (dry-run) or dispatch optional external Docker OpenFOAM / local or SSH Fluent verification |
+| `forma-cfd verify <case_dir> --backend openfoam\|fluent [--mode dry-run\|local\|docker\|ssh] [--mpi-ranks N]` | Plan (dry-run) or dispatch optional external Docker OpenFOAM (`opencfd/openfoam-default:2406`) / local or SSH Fluent verification |
 | `forma-cfd --mcp` | Start the opt-in JSON-RPC 2.0 stdio MCP server |
 
 ### MCP Configuration (`forma-cfd --mcp`)
 
-Register `forma-cfd` separately only when working on CFD workflows so core `forma-mcp` keeps zero extra tool tokens:
+Register `forma-cfd` separately only when working on CFD workflows so core `forma-mcp` keeps **`0` extra tool tokens**. `forma-cfd --mcp` exposes **exact 4 compact tools** (~350 tokens total schema):
 
 ```json
 {
@@ -218,18 +162,18 @@ Register `forma-cfd` separately only when working on CFD workflows so core `form
 
 | MCP Tool | Purpose | Default Response |
 |---|---|---|
-| `cfd_run` | Run a `Case Spec` (inline TOML/JSON or path) end-to-end in 1 turn | Compact ~100-token summary + artifact counts (`verbose: true` for full JSON) |
-| `cfd_inspect` | Validate `Case Spec`, patch areas, optional STL & mesh quality | Compact patch/quality summary |
+| `cfd_run` | Run a `Case Spec` (inline TOML/JSON or path); optional `gci: true` (`gci_ratio`, `gci_target`) or `sweep: true` / `sweep_params` (`max_points`) | Compact summary (+ `GCI` block or ranked Markdown sweep table; `verbose: true` for full JSON) |
+| `cfd_inspect` | Validate `Case Spec`, patch areas, optional STL & mesh quality — or pass `{"spec": true}` to fetch the zero-shot `Case Spec` guide | Compact patch/quality summary or `SPEC_CFD` reference |
 | `cfd_lint_udf` | Audit raw Fluent C UDF source offline for MPI/macro hazards | Compact pass/fail + line-numbered rule issues |
 | `cfd_compare` | Diff `baseline` vs `variant` or external Fluent/OpenFOAM tables | Compact `%` delta summary + optional SVG/PNG |
 
 ---
 
-## Scope & v1 Boundaries
+## Scope & Boundaries
 
-- **Screening Solver physics envelope (v1):** 3D incompressible, steady/pseudo-transient, single-phase **laminar** internal flow and forced-convection heat transfer. Turbulence models ($k\text{-}\omega$ SST, $k\text{-}\varepsilon$, LES), compressible/transonic flow, multiphase (VOF/DPM), chemical reactions, and moving meshes are out of scope for the v1 `Screening Solver`—when estimated $Re > 2300$, diagnostics emit an explicit warning to verify in a `Reference Solver`.
-- **Fluent format & verification status:** Exports legacy ASCII `.msh` (not binary HDF5 `.msh.h5` CFF). Both Fluent `.msh`/UDF bundles and OpenFOAM `polyMesh` cases are verified by built-in pure-Rust structural parsers and static linters; live execution against commercial ANSYS Fluent or containerized OpenFOAM is supported via the opt-in `verify` bridge and is not run inside default offline tests.
-- **Architecture & vocabulary:** Governed by [`GLOSSARY.md`](../../GLOSSARY.md) and [`ADR-0003`](../../docs/adr/0003-forma-cfd-optional-addon-and-unified-fvm.md).
+- **`Screening Solver` physics envelope:** 3D incompressible, steady/pseudo-transient, single-phase **laminar** internal flow, enclosed driven cavities, and forced-convection heat transfer. Turbulence models ($k\text{-}\omega$ SST, $k\text{-}\varepsilon$, LES), compressible/transonic flow, multiphase (VOF/DPM), chemical reactions, and moving meshes are out of scope for the built-in `Screening Solver`—when estimated $Re > 2300$, diagnostics emit an explicit warning to verify in a `Reference Solver`.
+- **External `Reference Solver` handoff:** Exports legacy ASCII Fluent `.msh` + MPI-parallel C UDFs and ESI-compatible OpenFOAM `polyMesh` cases (`simpleFoam` / `opencfd/openfoam-default:2406`). All exported cases and UDFs are verified offline by pure-Rust structural parsers and static linters; live commercial Fluent or Docker OpenFOAM execution is opt-in via `forma-cfd verify`.
+- **Architecture & vocabulary:** Governed by [`GLOSSARY.md`](../../GLOSSARY.md), [`ADR-0003`](../../docs/adr/0003-forma-cfd-optional-addon-and-unified-fvm.md), and [`ADR-0004`](../../docs/adr/0004-minimalist-agent-cfd-and-self-contained-vv.md).
 
 ## License
 

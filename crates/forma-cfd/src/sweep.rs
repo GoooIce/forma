@@ -213,6 +213,13 @@ impl SweepReport {
             }
             let _ = write!(out, "warn: {}", self.warnings.join("; "));
         }
+        if !self.artifacts.is_empty() {
+            if !best_parts.is_empty() || !self.warnings.is_empty() {
+                out.push('\n');
+            }
+            let paths: Vec<&str> = self.artifacts.iter().map(|a| a.path.as_str()).collect();
+            let _ = write!(out, "out: {}", paths.join(", "));
+        }
         out
     }
 

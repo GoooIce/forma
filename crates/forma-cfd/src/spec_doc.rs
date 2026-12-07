@@ -35,5 +35,5 @@ q = 25000.0
 
 ## CLI & MCP (`forma-cfd --mcp`)
 - CLI: `forma-cfd spec|run <case|-> [-o D] [--gci] [--json]|sweep <case>|inspect <case> [--mesh]|export <case> -o D|compare <a> [b]|lint-udf <f.c>|verify <dir>`
-- MCP: `cfd_run`, `cfd_inspect`, `cfd_lint_udf`, `cfd_compare` (compact default; `verbose=true` for JSON).
+- MCP: `cfd_run` (`gci`,`sweep`), `cfd_inspect` (`spec=true`), `cfd_lint_udf`, `cfd_compare` (`verbose=true` JSON).
 "#;

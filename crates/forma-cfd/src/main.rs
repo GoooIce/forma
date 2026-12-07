@@ -8,6 +8,8 @@ use forma_cfd::pipeline::{
     compare_inputs, export_case, inspect_case, run_case, CompareOptions, CompareSource,
     ExportOptions, ExportTarget, InspectOptions, RunOptions,
 };
+use forma_cfd::spec_doc::SPEC_CFD;
+use forma_cfd::sweep::{run_sweep, SweepOptions};
 use forma_cfd::{lint_fluent_udf, CaseSpec, CfdError, HookVariant, UdfLintSeverity};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -55,7 +57,9 @@ fn print_help() {
         "forma-cfd {VERSION} — pure-Rust CFD Optional Addon for Forma\n\
          \n\
          USAGE:\n\
-           forma-cfd run <case.(toml|json)|-> [--out-dir DIR] [--no-solve] [--no-export] [--no-charts] [--json]\n\
+           forma-cfd spec\n\
+           forma-cfd run <case.(toml|json)|-> [--out-dir DIR] [--no-solve] [--no-export] [--no-charts] [--gci] [--gci-ratio R] [--gci-target PCT] [--json]\n\
+           forma-cfd sweep <case.(toml|json)|-> [--out-dir DIR] [--max-points N] [--no-chart] [--json]\n\
            forma-cfd inspect <case.(toml|json)|-> [--mesh] [--stl FILE] [--json]\n\
            forma-cfd lint-udf <file.c|-> [--json]\n\
            forma-cfd compare <a.(json|out|xy|csv)> [b.(json|out|xy|csv)] [--column NAME] [--chart-svg FILE] [--chart-png FILE] [--json]\n\
@@ -129,6 +133,9 @@ fn run_cmd_run(args: &[String]) -> Result<ExitCode, CliErr> {
     let mut solve = true;
     let mut export = true;
     let mut charts = true;
+    let mut gci = false;
+    let mut gci_ratio: Option<f64> = None;
+    let mut gci_target: Option<f64> = None;
     let mut as_json = false;
 
     let mut i = 0;
@@ -153,6 +160,27 @@ fn run_cmd_run(args: &[String]) -> Result<ExitCode, CliErr> {
                 reject_inline(inline, flag)?;
                 charts = false;
                 i += 1;
+            }
+            "--gci" => {
+                reject_inline(inline, flag)?;
+                gci = true;
+                i += 1;
+            }
+            "--gci-ratio" => {
+                let v = next_value(args, &mut i, inline, flag)?;
+                let parsed = v.parse::<f64>().map_err(|_| {
+                    CliErr::usage(format!("--gci-ratio requires a finite number, got '{v}'"))
+                })?;
+                gci_ratio = Some(parsed);
+                gci = true;
+            }
+            "--gci-target" => {
+                let v = next_value(args, &mut i, inline, flag)?;
+                let parsed = v.parse::<f64>().map_err(|_| {
+                    CliErr::usage(format!("--gci-target requires a finite percentage, got '{v}'"))
+                })?;
+                gci_target = Some(parsed);
+                gci = true;
             }
             "--json" => {
                 reject_inline(inline, flag)?;
@@ -186,10 +214,88 @@ fn run_cmd_run(args: &[String]) -> Result<ExitCode, CliErr> {
         solve,
         export,
         charts,
+        gci,
+        gci_ratio,
+        gci_target,
         ..RunOptions::default()
     };
     let report = run_case(&spec, out_dir.as_deref(), &opts)
         .map_err(|e| CliErr::from_cfd(e, as_json))?;
+
+    if as_json {
+        let text = report
+            .to_json_pretty()
+            .map_err(|e| CliErr::from_cfd(e, as_json))?;
+        println!("{text}");
+    } else {
+        println!("{}", report.format_compact());
+    }
+    Ok(ExitCode::Ok)
+}
+
+fn run_cmd_sweep(args: &[String]) -> Result<ExitCode, CliErr> {
+    let mut case_arg: Option<String> = None;
+    let mut out_dir: Option<PathBuf> = None;
+    let mut max_points_override: Option<usize> = None;
+    let mut render_charts: Option<bool> = None;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let raw = args[i].as_str();
+        let (flag, inline) = split_flag(raw);
+        match flag {
+            "--out-dir" | "-o" => {
+                out_dir = Some(PathBuf::from(next_value(args, &mut i, inline, flag)?));
+            }
+            "--max-points" => {
+                let v = next_value(args, &mut i, inline, flag)?;
+                let parsed = v.parse::<usize>().map_err(|_| {
+                    CliErr::usage(format!("--max-points requires a positive integer, got '{v}'"))
+                })?;
+                max_points_override = Some(parsed);
+            }
+            "--no-chart" | "--no-charts" => {
+                reject_inline(inline, flag)?;
+                render_charts = Some(false);
+                i += 1;
+            }
+            "--json" => {
+                reject_inline(inline, flag)?;
+                as_json = true;
+                i += 1;
+            }
+            _ if raw != "-" && raw.starts_with('-') => {
+                return Err(CliErr::usage(format!(
+                    "unknown flag '{raw}' for `forma-cfd sweep`"
+                )));
+            }
+            _ => {
+                if case_arg.is_some() {
+                    return Err(CliErr::usage(format!(
+                        "unexpected extra argument '{raw}' for `forma-cfd sweep`"
+                    )));
+                }
+                case_arg = Some(raw.to_string());
+                i += 1;
+            }
+        }
+    }
+
+    let case_str = case_arg
+        .as_deref()
+        .ok_or_else(|| CliErr::usage("`forma-cfd sweep` requires <case.(toml|json)|->"))?;
+    let (spec, base_dir) = load_case_arg(case_str, as_json)?;
+
+    let opts = SweepOptions {
+        base_dir,
+        out_dir,
+        sweep: None,
+        max_points_override,
+        render_charts,
+        chart_size: None,
+    };
+    let report = run_sweep(&spec, &opts).map_err(|e| CliErr::from_cfd(e, as_json))?;
 
     if as_json {
         let text = report
@@ -661,7 +767,15 @@ fn dispatch() -> Result<ExitCode, CliErr> {
             mcp::run_mcp_stdio().map_err(|e| CliErr::from_cfd(e, false))?;
             Ok(ExitCode::Ok)
         }
+        "spec" => {
+            if !args[1..].is_empty() {
+                return Err(CliErr::usage("`forma-cfd spec` does not take extra arguments"));
+            }
+            print!("{SPEC_CFD}");
+            Ok(ExitCode::Ok)
+        }
         "run" => run_cmd_run(&args[1..]),
+        "sweep" => run_cmd_sweep(&args[1..]),
         "inspect" => run_cmd_inspect(&args[1..]),
         "lint-udf" => run_cmd_lint_udf(&args[1..]),
         "compare" => run_cmd_compare(&args[1..]),
