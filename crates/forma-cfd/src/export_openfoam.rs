@@ -1,11 +1,12 @@
 //! Complete OpenFOAM case directory serializer and structural dictionary/polyMesh validator.
 
-use crate::case_spec::{BoundaryPatchSpec, CaseSpec, HookField, PatchKind};
+use crate::case_spec::{BoundaryPatchSpec, CaseSpec, HookField, MeshConfig, PatchKind};
 use crate::error::{CfdError, Result};
 use crate::patches::BoundGeometry;
 use crate::physics_hook::{CompiledHookSet, HookVariant};
 use crate::udf_codegen::{
-    emit_openfoam_coded_hooks, GeneratedOpenFoamHook, GeneratedOpenFoamHooks, OpenFoamHookKind,
+    emit_openfoam_coded_hooks_with_fluid, GeneratedOpenFoamHook, GeneratedOpenFoamHooks,
+    OpenFoamFluidProps, OpenFoamHookKind,
 };
 use crate::volume_mesh::VolumeMesh;
 use serde::{Deserialize, Serialize};
@@ -33,6 +34,8 @@ pub struct OpenFoamCaseSummary {
     pub patches: Vec<OpenFoamPatchSummary>,
     pub has_temperature: bool,
     pub coded_fixed_value_count: usize,
+    #[serde(default)]
+    pub coded_mixed_count: usize,
     pub coded_source_count: usize,
     pub coded_function_object_count: usize,
     pub file_count: usize,
@@ -78,22 +81,6 @@ impl OpenFoamCase {
         written.push(stl_full);
 
         Ok(written)
-    }
-}
-
-fn sanitize_slug(name: &str) -> String {
-    let mut slug = String::with_capacity(name.len());
-    for ch in name.chars() {
-        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
-            slug.push(ch);
-        } else {
-            slug.push('_');
-        }
-    }
-    if slug.is_empty() {
-        "cfd_case".to_string()
-    } else {
-        slug
     }
 }
 
@@ -150,7 +137,7 @@ fn write_foam_header(
     let _ = writeln!(out);
 }
 
-fn openfoam_patch_type(kind: PatchKind) -> &'static str {
+pub(crate) fn openfoam_patch_type(kind: PatchKind) -> &'static str {
     match kind {
         PatchKind::Inlet | PatchKind::Outlet => "patch",
         PatchKind::Wall => "wall",
@@ -322,8 +309,10 @@ fn find_coded_patch_hook<'a>(
     fields: &[HookField],
 ) -> Option<&'a GeneratedOpenFoamHook> {
     of_hooks.hooks.iter().find(|h| {
-        h.dict_kind == OpenFoamHookKind::CodedFixedValue
-            && h.patch.as_deref() == Some(patch_name)
+        matches!(
+            h.dict_kind,
+            OpenFoamHookKind::CodedFixedValue | OpenFoamHookKind::CodedMixed
+        ) && h.patch.as_deref() == Some(patch_name)
             && fields.contains(&h.field)
     })
 }
@@ -683,6 +672,19 @@ fn render_control_dict(
     let _ = writeln!(out, "functions");
     let _ = writeln!(out, "{{");
 
+    // Embedded variable material property functionObjects execute before thermal/flow updates
+    for hook in &of_hooks.hooks {
+        if hook.dict_kind == OpenFoamHookKind::CodedFunctionObject
+            && matches!(
+                hook.field,
+                HookField::Viscosity | HookField::ThermalConductivity | HookField::Density
+            )
+        {
+            indent_block(&mut out, &hook.dict_block, "    ");
+            out.push('\n');
+        }
+    }
+
     // Passive thermal energy transport for simpleFoam when thermal is active
     if thermal {
         let _ = writeln!(out, "    scalarTransport");
@@ -734,9 +736,14 @@ fn render_control_dict(
         }
     }
 
-    // Embedded parallel coded function objects from Physics Hooks
+    // Embedded parallel coded adjust/diagnostic function objects from Physics Hooks
     for hook in &of_hooks.hooks {
-        if hook.dict_kind == OpenFoamHookKind::CodedFunctionObject {
+        if hook.dict_kind == OpenFoamHookKind::CodedFunctionObject
+            && !matches!(
+                hook.field,
+                HookField::Viscosity | HookField::ThermalConductivity | HookField::Density
+            )
+        {
             indent_block(&mut out, &hook.dict_block, "    ");
             out.push('\n');
         }
@@ -870,10 +877,19 @@ fn render_decompose_par_dict(mpi_ranks: usize) -> String {
     out
 }
 
-fn render_snappy_hex_mesh_dict(spec: &CaseSpec, mesh: &VolumeMesh, stl_filename: &str) -> String {
-    let loc = interior_cell_point(mesh);
+pub(crate) fn render_snappy_hex_mesh_dict_shared(
+    stl_filename: &str,
+    patches: &[(&str, PatchKind)],
+    cfg: &MeshConfig,
+    loc: [f64; 3],
+    fallback_reason: Option<&str>,
+) -> String {
     let mut out = String::with_capacity(2048);
     write_foam_header(&mut out, "dictionary", "system", "snappyHexMeshDict", None);
+    if let Some(reason) = fallback_reason {
+        let _ = writeln!(out, "// Fallback reason: {reason}");
+        let _ = writeln!(out);
+    }
 
     let _ = writeln!(out, "castellatedMesh true;");
     let _ = writeln!(out, "snap            true;");
@@ -888,8 +904,8 @@ fn render_snappy_hex_mesh_dict(spec: &CaseSpec, mesh: &VolumeMesh, stl_filename:
     let _ = writeln!(out, "        name domain;");
     let _ = writeln!(out, "        regions");
     let _ = writeln!(out, "        {{");
-    for patch in &mesh.patches {
-        let _ = writeln!(out, "            {} {{ name {}; }}", patch.name, patch.name);
+    for &(name, _) in patches {
+        let _ = writeln!(out, "            {name} {{ name {name}; }}");
     }
     let _ = writeln!(out, "        }}");
     let _ = writeln!(out, "    }}");
@@ -899,11 +915,7 @@ fn render_snappy_hex_mesh_dict(spec: &CaseSpec, mesh: &VolumeMesh, stl_filename:
     let _ = writeln!(out, "castellatedMeshControls");
     let _ = writeln!(out, "{{");
     let _ = writeln!(out, "    maxLocalCells 100000;");
-    let _ = writeln!(
-        out,
-        "    maxGlobalCells {};",
-        spec.mesh.max_cells.max(200_000)
-    );
+    let _ = writeln!(out, "    maxGlobalCells {};", cfg.max_cells.max(200_000));
     let _ = writeln!(out, "    minRefinementCells 10;");
     let _ = writeln!(out, "    maxLoadUnbalance 0.10;");
     let _ = writeln!(out, "    nCellsBetweenLevels 3;");
@@ -915,12 +927,11 @@ fn render_snappy_hex_mesh_dict(spec: &CaseSpec, mesh: &VolumeMesh, stl_filename:
     let _ = writeln!(out, "            level (1 2);");
     let _ = writeln!(out, "            regions");
     let _ = writeln!(out, "            {{");
-    for patch in &mesh.patches {
-        let ptype = openfoam_patch_type(patch.kind);
+    for &(name, kind) in patches {
+        let ptype = openfoam_patch_type(kind);
         let _ = writeln!(
             out,
-            "                {} {{ level (2 2); patchInfo {{ type {ptype}; }} }}",
-            patch.name
+            "                {name} {{ level (2 2); patchInfo {{ type {ptype}; }} }}"
         );
     }
     let _ = writeln!(out, "            }}");
@@ -951,9 +962,9 @@ fn render_snappy_hex_mesh_dict(spec: &CaseSpec, mesh: &VolumeMesh, stl_filename:
     let _ = writeln!(out, "    relativeSizes true;");
     let _ = writeln!(out, "    layers");
     let _ = writeln!(out, "    {{");
-    for patch in &mesh.patches {
-        if patch.kind == PatchKind::Wall {
-            let _ = writeln!(out, "        \"{}\" {{ nSurfaceLayers 3; }}", patch.name);
+    for &(name, kind) in patches {
+        if kind == PatchKind::Wall {
+            let _ = writeln!(out, "        \"{name}\" {{ nSurfaceLayers 3; }}");
         }
     }
     let _ = writeln!(out, "    }}");
@@ -979,10 +990,10 @@ fn render_snappy_hex_mesh_dict(spec: &CaseSpec, mesh: &VolumeMesh, stl_filename:
     let _ = writeln!(
         out,
         "    maxNonOrtho {:.1};",
-        spec.mesh.max_non_orthogonality_deg
+        cfg.max_non_orthogonality_deg
     );
-    let _ = writeln!(out, "    maxBoundarySkewness {:.2};", spec.mesh.max_skewness);
-    let _ = writeln!(out, "    maxInternalSkewness {:.2};", spec.mesh.max_skewness);
+    let _ = writeln!(out, "    maxBoundarySkewness {:.2};", cfg.max_skewness);
+    let _ = writeln!(out, "    maxInternalSkewness {:.2};", cfg.max_skewness);
     let _ = writeln!(out, "    maxConcave 80;");
     let _ = writeln!(out, "    minVol 1e-13;");
     let _ = writeln!(out, "    minTetQuality 1e-15;");
@@ -1000,6 +1011,16 @@ fn render_snappy_hex_mesh_dict(spec: &CaseSpec, mesh: &VolumeMesh, stl_filename:
     out
 }
 
+fn render_snappy_hex_mesh_dict(spec: &CaseSpec, mesh: &VolumeMesh, stl_filename: &str) -> String {
+    let loc = interior_cell_point(mesh);
+    let patches: Vec<(&str, PatchKind)> = mesh
+        .patches
+        .iter()
+        .map(|p| (p.name.as_str(), p.kind))
+        .collect();
+    render_snappy_hex_mesh_dict_shared(stl_filename, &patches, &spec.mesh, loc, None)
+}
+
 /// Serialize a canonical `VolumeMesh`, `CaseSpec`, and compiled `Physics Hook`s into a
 /// complete, validated OpenFOAM case.
 pub fn export_openfoam_case(
@@ -1012,12 +1033,13 @@ pub fn export_openfoam_case(
     spec.validate()?;
     mesh.validate()?;
 
-    let slug = sanitize_slug(&spec.name);
+    let slug = crate::sanitize_slug(&spec.name);
     let stl_filename = format!("{slug}.stl");
     let stl_relative_path = format!("constant/triSurface/{stl_filename}");
     let stl_bytes = bound.export_tagged_stl_bytes()?;
 
-    let generated_hooks = emit_openfoam_coded_hooks(hooks, variant)?;
+    let fluid_props = OpenFoamFluidProps::from_fluid(&spec.fluid);
+    let generated_hooks = emit_openfoam_coded_hooks_with_fluid(hooks, variant, &fluid_props)?;
     let thermal = spec.thermal_active();
 
     let mut text_files = BTreeMap::new();
@@ -1080,6 +1102,7 @@ pub fn export_openfoam_case(
         patches: Vec::new(),
         has_temperature: thermal,
         coded_fixed_value_count: 0,
+        coded_mixed_count: 0,
         coded_source_count: 0,
         coded_function_object_count: 0,
         file_count: 0,
@@ -2013,6 +2036,7 @@ pub fn validate_openfoam_case(case: &OpenFoamCase) -> Result<OpenFoamCaseSummary
         field_paths.push("0/T");
     }
     let mut coded_fixed_value_count = 0usize;
+    let mut coded_mixed_count = 0usize;
     for fp in field_paths {
         let body = &cleaned_bodies[fp].0;
         let declared_patches = extract_boundary_field_patch_names(body).map_err(|e| {
@@ -2027,6 +2051,7 @@ pub fn validate_openfoam_case(case: &OpenFoamCase) -> Result<OpenFoamCaseSummary
             }
         }
         coded_fixed_value_count += count_type_entries(body, "codedFixedValue");
+        coded_mixed_count += count_type_entries(body, "codedMixed");
     }
 
     let fv_opts_body = &cleaned_bodies["constant/fvOptions"].0;
@@ -2045,6 +2070,7 @@ pub fn validate_openfoam_case(case: &OpenFoamCase) -> Result<OpenFoamCaseSummary
         patches,
         has_temperature,
         coded_fixed_value_count,
+        coded_mixed_count,
         coded_source_count,
         coded_function_object_count,
         file_count: case.text_files.len() + 1,

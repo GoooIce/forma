@@ -291,7 +291,7 @@ fn format_run_line(prefix: &str, r: &RunSummary) -> String {
     s
 }
 
-fn format_core_delta_line(cmp: &VariantComparison) -> String {
+pub(crate) fn format_core_delta_line(cmp: &VariantComparison) -> String {
     const CORE: [(&str, &str); 4] = [
         ("pressure_drop_pa", "dP"),
         ("max_velocity_m_s", "Umax"),
@@ -347,22 +347,6 @@ fn artifact_group(kind: &str) -> &'static str {
         "summary"
     } else {
         "other"
-    }
-}
-
-pub(crate) fn sanitize_slug(name: &str) -> String {
-    let mut slug = String::with_capacity(name.len());
-    for ch in name.chars() {
-        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
-            slug.push(ch);
-        } else {
-            slug.push('_');
-        }
-    }
-    if slug.is_empty() {
-        "cfd_case".to_string()
-    } else {
-        slug
     }
 }
 
@@ -492,7 +476,7 @@ pub fn run_case(
 
     // 2. Reference Solver & STL exports
     let mut udf_lint: Option<UdfLintStatus> = None;
-    let slug = sanitize_slug(&spec.name);
+    let slug = crate::sanitize_slug(&spec.name);
 
     if let Some(dir) = out_dir {
         std::fs::create_dir_all(dir)?;
@@ -644,7 +628,7 @@ fn render_case_charts(
     warnings: &mut Vec<String>,
 ) -> Result<()> {
     for chart in &spec.charts {
-        let stem = sanitize_slug(&chart.name);
+        let stem = crate::sanitize_slug(&chart.name);
         match chart.kind {
             ChartKind::Residuals => {
                 let mut copts = ChartOptions::from_chart_spec(chart);
@@ -1031,7 +1015,7 @@ pub fn export_case(
     let hooks = CompiledHookSet::compile(&spec.hooks)?;
     std::fs::create_dir_all(out_dir)?;
 
-    let slug = sanitize_slug(&spec.name);
+    let slug = crate::sanitize_slug(&spec.name);
     let mut artifacts = Vec::new();
     let mut udf_lint = None;
 

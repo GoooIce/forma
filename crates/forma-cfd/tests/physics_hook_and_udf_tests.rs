@@ -781,6 +781,12 @@ fn emits_dual_variant_openfoam_parallel_coded_hooks_with_balanced_syntax() {
             .hooks
             .iter()
             .any(|h| h.dict_kind == OpenFoamHookKind::CodedFixedValue && h.patch.as_deref() == Some("inlet")));
+        assert!(generated.hooks.iter().any(|h| {
+            h.dict_kind == OpenFoamHookKind::CodedMixed
+                && h.patch.as_deref() == Some("heater")
+                && h.dict_block.contains("codedMixed")
+                && h.dict_block.contains("this->refGrad()")
+        }));
         assert!(generated
             .hooks
             .iter()
@@ -925,4 +931,36 @@ variant_params = { q0 = 2.0e5 }
     let of_json = serde_json::to_string(&of_pair).expect("serialize OpenFOAM pair");
     assert!(of_json.contains("coded_fixed_value"));
     assert!(of_json.contains("coded_source"));
+}
+
+#[test]
+fn fluent_monitor_udf_guards_temperature_storage_for_isothermal_cases_and_lints_cleanly() {
+    let hooks = CompiledHookSet::compile(&[]).expect("empty isothermal hook set");
+    let udf = emit_fluent_udf(&hooks, HookVariant::Baseline).expect("emit monitor UDF");
+    let src = &udf.source;
+
+    assert!(
+        src.contains("FLUID_THREAD_P("),
+        "monitor UDF must guard fluid cell threads with FLUID_THREAD_P:\n{src}"
+    );
+    let sv_t_pos = src
+        .find("NNULLP(THREAD_STORAGE(")
+        .expect("monitor UDF must guard temperature access with NNULLP(THREAD_STORAGE(..., SV_T))");
+    assert!(
+        src[sv_t_pos..].contains("SV_T"),
+        "THREAD_STORAGE check must test SV_T:\n{src}"
+    );
+    let ct_pos = src.find("C_T(").expect("monitor UDF reads C_T when SV_T exists");
+    assert!(
+        sv_t_pos < ct_pos,
+        "NNULLP(THREAD_STORAGE(..., SV_T)) guard must precede C_T(...) access"
+    );
+
+    assert_balanced_delimiters(src, &udf.filename);
+    let lint = lint_fluent_udf(src);
+    assert!(
+        lint.is_clean(),
+        "isothermal-safe monitor UDF must lint cleanly with 0 errors and 0 warnings, got: {:?}",
+        lint.issues
+    );
 }

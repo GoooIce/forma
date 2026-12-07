@@ -688,3 +688,85 @@ pressure = 0.0
         } => panic!("expected Ready elbow, got Fallback: {reason} ({quality:?})"),
     }
 }
+
+#[test]
+fn fallback_fluent_journal_executes_every_patch_boundary_and_distinguishes_pressure_inlet() {
+    let pressure_inlet_toml = r#"
+name = "fallback_pressure_inlet"
+
+[geometry]
+script = '''
+duct = box(0.2, 0.05, 0.05)
+  | tag("inlet", faces="min_x")
+  | tag("outlet", faces="max_x")
+'''
+
+[fluid]
+density = 1.225
+viscosity = 1.81e-5
+
+[[patches]]
+name = "inlet"
+kind = "inlet"
+pressure = 15.0
+
+[[patches]]
+name = "outlet"
+kind = "outlet"
+pressure = 0.0
+"#;
+    let bound = bind_toml(pressure_inlet_toml);
+    let cfg = MeshConfig::default();
+    let bundle = build_fallback_bundle(&bound, &cfg, "unit test fallback")
+        .expect("build fallback bundle");
+
+    let jou = &bundle.fluent_meshing_journal;
+
+    // Track Update Boundaries state transitions: a set_state overwritten before Execute() is lost!
+    let mut pending_state: Option<&str> = None;
+    let mut executed_states: Vec<&str> = Vec::new();
+    for line in jou.lines() {
+        if line.contains("TaskObject['Update Boundaries'].Arguments.set_state(") {
+            assert!(
+                pending_state.is_none(),
+                "Update Boundaries set_state was overwritten before Execute(): prev={pending_state:?}, next={line}"
+            );
+            pending_state = Some(line);
+        } else if line.contains("TaskObject['Update Boundaries'].Execute()") {
+            if let Some(st) = pending_state.take() {
+                executed_states.push(st);
+            }
+        }
+    }
+    assert!(
+        pending_state.is_none(),
+        "dangling Update Boundaries set_state without Execute()"
+    );
+    assert!(
+        !executed_states.is_empty(),
+        "expected at least one executed Update Boundaries state"
+    );
+
+    let applied = executed_states.join("\n");
+    for patch_name in ["inlet", "outlet", "wall"] {
+        assert!(
+            applied.contains(&format!("'{patch_name}'")),
+            "executed Update Boundaries missing patch '{patch_name}':\n{applied}"
+        );
+    }
+    assert!(
+        applied.contains("'pressure-inlet'"),
+        "pressure-specified inlet must map to 'pressure-inlet' in fallback journal:\n{applied}"
+    );
+    assert!(
+        applied.contains("'pressure-outlet'"),
+        "outlet must map to 'pressure-outlet':\n{applied}"
+    );
+    assert!(
+        applied.contains("'wall'"),
+        "wall must map to 'wall':\n{applied}"
+    );
+
+    // Unified snappyHexMeshDict header should include standard location "system";
+    assert!(bundle.snappy_hex_mesh_dict.contains("location    \"system\";"));
+}

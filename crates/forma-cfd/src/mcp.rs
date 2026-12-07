@@ -2,11 +2,12 @@
 
 use crate::case_spec::CaseSpec;
 use crate::pipeline::{
-    compare_inputs, inspect_case, run_case, CompareOptions, CompareSource, InspectOptions,
-    RunOptions,
+    compare_inputs, inspect_case, run_case, CompareOptions, CompareReport, CompareSource,
+    InspectOptions, PipelineStatus, RunOptions,
 };
-use crate::udf_lint::lint_fluent_udf;
+use crate::udf_lint::{lint_fluent_udf, UdfLintReport, UdfLintSeverity};
 use serde_json::{json, Value};
+use std::fmt::Write as _;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 
@@ -15,7 +16,7 @@ pub fn tools_list_json() -> Value {
     json!([
         {
             "name": "cfd_run",
-            "description": "Run a Case Spec (TOML/JSON string or file) end-to-end: geometry, Volume Mesh, Screening Solver, Fluent/OpenFOAM + MPI UDF exports, and SVG/PNG charts.",
+            "description": "Run a Case Spec (TOML/JSON or file): geometry, Volume Mesh, Screening Solver, Fluent/OpenFOAM + MPI UDF exports, SVG/PNG charts.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -23,38 +24,41 @@ pub fn tools_list_json() -> Value {
                     "out_dir": { "type": "string" },
                     "solve": { "type": "boolean" },
                     "export": { "type": "boolean" },
-                    "charts": { "type": "boolean" }
+                    "charts": { "type": "boolean" },
+                    "verbose": { "type": "boolean" }
                 },
                 "required": ["case"]
             }
         },
         {
             "name": "cfd_inspect",
-            "description": "Inspect Case Spec validation, Boundary Patch areas, optional tagged STL export, and optional Volume Mesh quality without solving.",
+            "description": "Validate Case Spec, Boundary Patch areas, optional STL export, and optional Volume Mesh quality without solving.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "case": { "type": "string" },
                     "mesh": { "type": "boolean" },
-                    "stl_out": { "type": "string" }
+                    "stl_out": { "type": "string" },
+                    "verbose": { "type": "boolean" }
                 },
                 "required": ["case"]
             }
         },
         {
             "name": "cfd_lint_udf",
-            "description": "Audit raw ANSYS Fluent C UDF source (inline code or file path) offline for MPI parallel and macro hazards.",
+            "description": "Audit Fluent C UDF source (inline or file) offline for MPI parallel and macro hazards.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "source": { "type": "string" }
+                    "source": { "type": "string" },
+                    "verbose": { "type": "boolean" }
                 },
                 "required": ["source"]
             }
         },
         {
             "name": "cfd_compare",
-            "description": "Compare baseline vs variant runs or external Fluent (.out/.xy/.csv) / OpenFOAM postProcessing tables; optional SVG/PNG chart.",
+            "description": "Compare baseline vs variant runs or external Fluent/OpenFOAM tables; optional SVG/PNG chart.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -62,7 +66,8 @@ pub fn tools_list_json() -> Value {
                     "variant": { "type": "string" },
                     "column": { "type": "string" },
                     "chart_svg": { "type": "string" },
-                    "chart_png": { "type": "string" }
+                    "chart_png": { "type": "string" },
+                    "verbose": { "type": "boolean" }
                 },
                 "required": ["baseline"]
             }
@@ -170,6 +175,52 @@ fn load_compare_source_or_inline(raw: &str, default_name: &str) -> CompareSource
     }
 }
 
+fn format_compare_compact(report: &CompareReport) -> String {
+    let Some(ref cmp) = report.run_comparison else {
+        return report.format_compact();
+    };
+    let first_line = report.summary.lines().next().unwrap_or(&report.summary);
+    let mut out = String::with_capacity(256);
+    out.push_str(first_line);
+    if !cmp.metrics.is_empty() {
+        let _ = write!(out, "\n  {}", crate::pipeline::format_core_delta_line(cmp));
+    }
+    if let Some(ref p) = report.chart_svg {
+        let _ = write!(out, "\n  chart_svg: {p}");
+    }
+    if let Some(ref p) = report.chart_png {
+        let _ = write!(out, "\n  chart_png: {p}");
+    }
+    out
+}
+
+fn format_udf_lint_compact(report: &UdfLintReport, file_path: Option<&str>) -> String {
+    const MAX_ISSUES: usize = 8;
+    let mut out = report.summary_line();
+    if let Some(path) = file_path {
+        let _ = write!(out, " ({path})");
+    }
+    for issue in report.issues.iter().take(MAX_ISSUES) {
+        let sev = match issue.severity {
+            UdfLintSeverity::Error => "error",
+            UdfLintSeverity::Warning => "warn",
+        };
+        let _ = write!(
+            out,
+            "\n  L{} [{}] {}: {}",
+            issue.line, sev, issue.rule_id, issue.message
+        );
+    }
+    if report.issues.len() > MAX_ISSUES {
+        let _ = write!(
+            out,
+            "\n  ... (+{} more; pass verbose=true for full report)",
+            report.issues.len() - MAX_ISSUES
+        );
+    }
+    out
+}
+
 fn handle_cfd_run(args: &Value) -> (bool, String) {
     let case_raw = match opt_nonempty_str_arg(args, &["case", "spec", "input", "path", "file"], "case")
     {
@@ -193,6 +244,10 @@ fn handle_cfd_run(args: &Value) -> (bool, String) {
         Ok(b) => b,
         Err(e) => return (true, format!("ERR: {e}")),
     };
+    let verbose = match opt_bool_arg(args, "verbose", false) {
+        Ok(b) => b,
+        Err(e) => return (true, format!("ERR: {e}")),
+    };
 
     let (spec, base_dir) = match load_case_spec_or_inline(case_raw) {
         Ok(v) => v,
@@ -211,6 +266,16 @@ fn handle_cfd_run(args: &Value) -> (bool, String) {
         Ok(r) => r,
         Err(e) => return (true, format!("ERR: {e}")),
     };
+
+    if !verbose {
+        let mut text = report.format_compact();
+        if report.status != PipelineStatus::Fallback {
+            if let Some(ref dir) = report.out_dir {
+                let _ = write!(text, "\n  dir: {dir}");
+            }
+        }
+        return (false, text);
+    }
 
     let payload = json!({
         "summary": report.format_compact(),
@@ -237,6 +302,10 @@ fn handle_cfd_inspect(args: &Value) -> (bool, String) {
         Ok(v) => v.map(PathBuf::from),
         Err(e) => return (true, format!("ERR: {e}")),
     };
+    let verbose = match opt_bool_arg(args, "verbose", false) {
+        Ok(b) => b,
+        Err(e) => return (true, format!("ERR: {e}")),
+    };
 
     let (spec, base_dir) = match load_case_spec_or_inline(case_raw) {
         Ok(v) => v,
@@ -255,6 +324,10 @@ fn handle_cfd_inspect(args: &Value) -> (bool, String) {
         Err(e) => return (true, format!("ERR: {e}")),
     };
 
+    if !verbose {
+        return (false, report.format_compact());
+    }
+
     let payload = json!({
         "summary": report.format_compact(),
         "report": report,
@@ -272,6 +345,10 @@ fn handle_cfd_lint_udf(args: &Value) -> (bool, String) {
         Ok(None) => return (true, "ERR: missing 'source' string (C UDF code or file path)".into()),
         Err(e) => return (true, format!("ERR: {e}")),
     };
+    let verbose = match opt_bool_arg(args, "verbose", false) {
+        Ok(b) => b,
+        Err(e) => return (true, format!("ERR: {e}")),
+    };
 
     let (source, file_path) = match load_udf_source_or_inline(raw) {
         Ok(v) => v,
@@ -279,6 +356,10 @@ fn handle_cfd_lint_udf(args: &Value) -> (bool, String) {
     };
 
     let report = lint_fluent_udf(&source);
+    if !verbose {
+        return (false, format_udf_lint_compact(&report, file_path.as_deref()));
+    }
+
     let payload = json!({
         "summary": report.summary_line(),
         "file": file_path,
@@ -320,6 +401,10 @@ fn handle_cfd_compare(args: &Value) -> (bool, String) {
         Ok(v) => v.map(PathBuf::from),
         Err(e) => return (true, format!("ERR: {e}")),
     };
+    let verbose = match opt_bool_arg(args, "verbose", false) {
+        Ok(b) => b,
+        Err(e) => return (true, format!("ERR: {e}")),
+    };
 
     let base_src = load_compare_source_or_inline(base_raw, "baseline");
     let var_src = var_raw.map(|v| load_compare_source_or_inline(v, "variant"));
@@ -336,6 +421,10 @@ fn handle_cfd_compare(args: &Value) -> (bool, String) {
         Ok(r) => r,
         Err(e) => return (true, format!("ERR: {e}")),
     };
+
+    if !verbose {
+        return (false, format_compare_compact(&report));
+    }
 
     let payload = json!({
         "summary": report.format_compact(),

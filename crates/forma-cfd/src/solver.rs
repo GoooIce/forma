@@ -3,7 +3,7 @@
 //!
 //! Discretization highlights:
 //! - Collocated cell-centered FVM on the canonical face-based [`VolumeMesh`] IR
-//!   (supports structured hex ducts, 5-block O-grid hex pipes, and unstructured tet meshes).
+//!   (supports structured hex ducts, 5-block O-grid hex pipes, and unstructured tetrahedral Volume Meshes).
 //! - Steady SIMPLE pressure-velocity coupling with Majumdar/Rhie-Chow face flux interpolation
 //!   (under-relaxation-independent converged fluxes).
 //! - Over-relaxed non-orthogonal diffusive flux decomposition (`Sf = E + T`) with
