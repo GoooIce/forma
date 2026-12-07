@@ -11,6 +11,7 @@ use crate::charts::{
 use crate::error::{CfdError, Result};
 use crate::export_fluent::export_fluent_bundle;
 use crate::export_openfoam::export_openfoam_case;
+use crate::gci::{run_gci, GciOptions, GciReport};
 use crate::mesher::{generate_volume_mesh, MeshOutcome, MeshQualityReport, MesherKind};
 use crate::patches::{bind_case_geometry, PatchBindingSummary};
 use crate::physics_hook::{CompiledHookSet, HookVariant};
@@ -32,7 +33,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 /// Options controlling the single-turn [`run_case`] pipeline.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RunOptions {
     /// Optional base directory for resolving relative geometry file paths (`script_file`, `stl_file`).
     #[serde(default)]
@@ -56,6 +57,15 @@ pub struct RunOptions {
     pub export_fluent: Option<bool>,
     #[serde(default)]
     pub export_openfoam: Option<bool>,
+    /// Execute a 3-level Roache `Grid Convergence Index (GCI)` check alongside the run (`false` by default).
+    #[serde(default)]
+    pub gci: bool,
+    /// Optional linear refinement ratio override for `GCI` (`None` honors `spec.gci.refinement_ratio` or `1.5`).
+    #[serde(default)]
+    pub gci_ratio: Option<f64>,
+    /// Optional target fine-grid `GCI` threshold override in percent (`None` honors `spec.gci.target_gci_pct` or `5.0`).
+    #[serde(default)]
+    pub gci_target: Option<f64>,
 }
 
 fn default_true() -> bool {
@@ -73,6 +83,9 @@ impl Default for RunOptions {
             export_stl: None,
             export_fluent: None,
             export_openfoam: None,
+            gci: false,
+            gci_ratio: None,
+            gci_target: None,
         }
     }
 }
@@ -229,6 +242,8 @@ pub struct PipelineReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub udf_lint: Option<UdfLintStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gci: Option<GciReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub out_dir: Option<String>,
     pub artifacts: Vec<ArtifactRecord>,
     pub warnings: Vec<String>,
@@ -339,6 +354,9 @@ impl PipelineReport {
 
         if !self.warnings.is_empty() {
             let _ = write!(out, "\n  warn: {}", self.warnings.join("; "));
+        }
+        if let Some(ref gci) = self.gci {
+            let _ = write!(out, "\n{}", gci.format_compact());
         }
         out
     }
@@ -459,6 +477,7 @@ pub fn run_case(
     let t0 = Instant::now();
     spec.validate()?;
 
+    let raw_spec = spec;
     let bound = bind_case_geometry(spec, opts.base_dir.as_deref())?;
     let resolved_spec = spec.resolve_for_geometry(&bound);
     let spec = &resolved_spec;
@@ -500,6 +519,7 @@ pub fn run_case(
                 variant: None,
                 comparison: None,
                 udf_lint: None,
+                gci: None,
                 out_dir: out_dir_str,
                 artifacts,
                 warnings,
@@ -662,6 +682,26 @@ pub fn run_case(
         });
     }
 
+    // 4. Optional 3-level Roache Grid Convergence Index (GCI) mesh-independence check
+    let gci_report: Option<GciReport> = if opts.gci {
+        let gci_opts = GciOptions {
+            base_dir: opts.base_dir.clone(),
+            refinement_ratio: opts.gci_ratio,
+            target_gci_pct: opts.gci_target,
+            variant: HookVariant::Baseline,
+        };
+        let rep = run_gci(raw_spec, &gci_opts)?;
+        if let Some(dir) = out_dir {
+            std::fs::create_dir_all(dir)?;
+            let gci_json = dir.join("gci_report.json");
+            std::fs::write(&gci_json, rep.to_json_pretty()?)?;
+            record_written_path(&mut artifacts, ArtifactKind::RunSummary, &gci_json)?;
+        }
+        Some(rep)
+    } else {
+        None
+    };
+
     let status = if warnings.is_empty() {
         PipelineStatus::Ok
     } else {
@@ -688,6 +728,7 @@ pub fn run_case(
         variant: variant_summary,
         comparison,
         udf_lint,
+        gci: gci_report,
         out_dir: out_dir_str,
         artifacts,
         warnings,

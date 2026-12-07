@@ -6,6 +6,7 @@ use forma_cfd::pipeline::{
     compare_inputs, inspect_case, run_case, CompareMode, CompareOptions, CompareSource,
     InspectOptions, MeshReportStatus, PipelineStatus, RunOptions,
 };
+use forma_cfd::spec_doc::SPEC_CFD;
 use forma_cfd::toml_lite::parse_toml;
 use forma_cfd::{lint_fluent_udf, validate_fluent_msh, CaseSpec};
 use serde_json::{json, Value};
@@ -1037,6 +1038,26 @@ fn mcp_live_stdio_subprocess_runs_initialize_list_and_all_four_tools() {
         .len();
     assert!(schema_bytes < 1600, "schema bytes too large: {schema_bytes}");
 
+    // tools/call: cfd_inspect(spec=true) over live stdio
+    let spec_call = send_and_recv(
+        &mut stdin,
+        &mut reader,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 25,
+            "method": "tools/call",
+            "params": {
+                "name": "cfd_inspect",
+                "arguments": { "spec": true }
+            }
+        }),
+    );
+    assert_eq!(spec_call["result"]["isError"], false);
+    assert_eq!(
+        spec_call["result"]["content"][0]["text"].as_str().expect("spec text"),
+        SPEC_CFD
+    );
+
     // tools/call: cfd_inspect (compact default)
     let insp = send_and_recv(
         &mut stdin,
@@ -1203,6 +1224,37 @@ fn forma_cli_dispatches_forma_cfd_help_and_lint_udf() {
     let help_text = String::from_utf8_lossy(&help_out.stdout);
     assert!(help_text.contains("forma-cfd") && help_text.contains("lint-udf"));
 
+    // Dispatch `forma cfd spec` and verify it emits the compact zero-shot Case Spec guide.
+    let spec_out = Command::new(&forma_exe)
+        .args(["cfd", "spec"])
+        .env("PATH", bin_dir)
+        .output()
+        .expect("run forma cfd spec");
+    assert!(
+        spec_out.status.success(),
+        "forma cfd spec failed: stderr={}",
+        String::from_utf8_lossy(&spec_out.stderr)
+    );
+    let spec_text = String::from_utf8_lossy(&spec_out.stdout);
+    assert_eq!(spec_text, SPEC_CFD);
+    assert!(spec_text.contains("fluid =") && spec_text.contains("[bc.") && spec_text.contains("parabolic("));
+
+    // Dispatch `forma cfd sweep` on a minimal sweep Case Spec.
+    let sweep_path = tmp.join("dispatch_sweep.toml");
+    std::fs::write(&sweep_path, minimal_sweep_duct_toml()).expect("write dispatch_sweep.toml");
+    let sweep_out = Command::new(&forma_exe)
+        .args(["cfd", "sweep", sweep_path.to_str().expect("utf8"), "--no-chart"])
+        .env("PATH", bin_dir)
+        .output()
+        .expect("run forma cfd sweep");
+    assert!(
+        sweep_out.status.success(),
+        "forma cfd sweep failed: stderr={}",
+        String::from_utf8_lossy(&sweep_out.stderr)
+    );
+    let sweep_text = String::from_utf8_lossy(&sweep_out.stdout);
+    assert!(sweep_text.contains("SWEEP OK [min_sweep_duct]"));
+
     // Dispatch `forma cfd lint-udf` on a buggy UDF and verify non-zero exit propagation.
     let bad_path = tmp.join("dispatch_bad.c");
     std::fs::write(
@@ -1344,4 +1396,433 @@ fn cli_version_openfoam_table_compare_and_mcp_subcommand_alias() {
     assert_eq!(err_resp["error"]["code"], -32700);
     let ping_resp: Value = serde_json::from_str(lines[1]).expect("ping resp");
     assert_eq!(ping_resp["result"], json!({}));
+}
+
+#[test]
+fn cli_spec_prints_zero_shot_reference_and_rejects_extra_args() {
+    let out = run_cfd_cli(&["spec"], None);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "forma-cfd spec failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(stdout, SPEC_CFD);
+    assert!(stdout.contains("fluid ="));
+    assert!(stdout.contains("[bc."));
+    assert!(stdout.contains("parabolic("));
+    assert!(stdout.len() <= 2000);
+
+    let bad = run_cfd_cli(&["spec", "--unexpected"], None);
+    assert_eq!(bad.status.code(), Some(2));
+}
+
+fn minimal_heated_duct_toml() -> &'static str {
+    r#"name = "min_heated_duct"
+geometry = '''
+duct = box(0.24, 0.04, 0.04)
+  | tag("inlet", faces="min_x")
+  | tag("outlet", faces="max_x")
+  | tag("heater", faces="min_z")
+'''
+fluid = "water"
+charts = "auto"
+[bc.inlet]
+u = "parabolic(0.002)"
+T = 300.0
+[bc.outlet]
+p = 0.0
+[bc.heater]
+q = 2500.0
+"#
+}
+
+#[test]
+fn cli_run_with_gci_emits_compact_summary_json_field_and_persisted_report() {
+    let tmp = TempDirGuard::new("cli_run_gci");
+    let case_path = tmp.join("min_duct.toml");
+    let out_dir = tmp.join("gci_out");
+    std::fs::write(&case_path, minimal_heated_duct_toml()).expect("write min_duct.toml");
+
+    // 1. Compact text mode with --gci and --out-dir persists gci_report.json
+    let out = run_cfd_cli(
+        &[
+            "run",
+            case_path.to_str().expect("utf8"),
+            "--out-dir",
+            out_dir.to_str().expect("utf8"),
+            "--no-export",
+            "--no-charts",
+            "--gci",
+        ],
+        None,
+    );
+    assert!(
+        out.status.success(),
+        "forma-cfd run --gci failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("CFD OK [min_heated_duct]") || stdout.contains("CFD WARN [min_heated_duct]"),
+        "missing run summary header:\n{stdout}"
+    );
+    assert!(stdout.contains("GCI "), "missing GCI summary:\n{stdout}");
+    assert!(stdout.contains("dP:"), "missing GCI dP metric:\n{stdout}");
+    assert!(stdout.contains("T_out:"), "missing GCI T_out metric:\n{stdout}");
+
+    let gci_file = out_dir.join("gci_report.json");
+    assert!(gci_file.is_file(), "expected gci_report.json in out_dir");
+    let gci_persisted: Value =
+        serde_json::from_str(&std::fs::read_to_string(&gci_file).expect("read gci_report.json"))
+            .expect("valid gci_report.json");
+    assert_eq!(gci_persisted["case_name"], "min_heated_duct");
+    assert_eq!(gci_persisted["levels"].as_array().expect("levels").len(), 3);
+
+    // 2. JSON mode with explicit --gci-ratio and --gci-target overrides
+    let out_j = run_cfd_cli(
+        &[
+            "run",
+            "-",
+            "--no-export",
+            "--no-charts",
+            "--gci",
+            "--gci-ratio",
+            "1.35",
+            "--gci-target",
+            "4.0",
+            "--json",
+        ],
+        Some(minimal_heated_duct_toml().as_bytes()),
+    );
+    assert!(
+        out_j.status.success(),
+        "forma-cfd run --gci --json failed: stderr={}",
+        String::from_utf8_lossy(&out_j.stderr)
+    );
+    let rep_j: Value = serde_json::from_slice(&out_j.stdout).expect("parse run --gci json");
+    let gci_obj = rep_j.get("gci").expect("json must include gci field");
+    assert!((gci_obj["requested_refinement_ratio"].as_f64().expect("ratio") - 1.35).abs() < 1e-9);
+    assert!((gci_obj["target_gci_pct"].as_f64().expect("target") - 4.0).abs() < 1e-9);
+    assert_eq!(gci_obj["levels"].as_array().expect("levels").len(), 3);
+    assert!(gci_obj["metrics"].as_array().expect("metrics").len() >= 3);
+
+    // 3. Honors [gci] defaults in CaseSpec when --gci is passed without overrides
+    let with_gci_cfg = format!(
+        "{}\n[gci]\nrefinement_ratio = 1.4\ntarget_gci_pct = 3.5\n",
+        minimal_heated_duct_toml()
+    );
+    let out_cfg = run_cfd_cli(
+        &["run", "-", "--no-export", "--no-charts", "--gci", "--json"],
+        Some(with_gci_cfg.as_bytes()),
+    );
+    assert!(out_cfg.status.success());
+    let rep_cfg: Value = serde_json::from_slice(&out_cfg.stdout).expect("parse gci cfg json");
+    assert!(
+        (rep_cfg["gci"]["requested_refinement_ratio"]
+            .as_f64()
+            .expect("ratio")
+            - 1.4)
+            .abs()
+            < 1e-9
+    );
+    assert!(
+        (rep_cfg["gci"]["target_gci_pct"].as_f64().expect("target") - 3.5).abs() < 1e-9
+    );
+
+    // 4. Omitting --gci leaves `gci` absent from JSON (100% backward compatible)
+    let out_no_gci = run_cfd_cli(
+        &["run", "-", "--no-export", "--no-charts", "--json"],
+        Some(with_gci_cfg.as_bytes()),
+    );
+    assert!(out_no_gci.status.success());
+    let rep_no_gci: Value = serde_json::from_slice(&out_no_gci.stdout).expect("parse no-gci json");
+    assert!(
+        rep_no_gci.get("gci").is_none(),
+        "gci field must be omitted when --gci is not passed"
+    );
+}
+
+fn minimal_sweep_duct_toml() -> &'static str {
+    r#"name = "min_sweep_duct"
+geometry = '''
+duct = box(0.20, 0.04, 0.04)
+  | tag("inlet", faces="min_x")
+  | tag("outlet", faces="max_x")
+  | tag("heater", faces="min_z")
+'''
+fluid = "water"
+[bc.inlet]
+u = "parabolic(0.005)"
+T = 300.0
+[bc.outlet]
+p = 0.0
+[bc.heater]
+q = 10000.0
+[mesh]
+divisions = [8, 5, 5]
+[sweep]
+max_points = 8
+[sweep.params]
+"bc.heater.q" = [10000.0, 20000.0, 30000.0]
+"#
+}
+
+#[test]
+fn cli_sweep_runs_parametric_table_charts_json_and_max_points_cap() {
+    let tmp = TempDirGuard::new("cli_sweep");
+    let case_path = tmp.join("sweep_duct.toml");
+    let out_dir = tmp.join("sweep_out");
+    let out_no_chart = tmp.join("sweep_no_chart");
+    std::fs::write(&case_path, minimal_sweep_duct_toml()).expect("write sweep_duct.toml");
+
+    // 1. Default compact Markdown output + persisted JSON + SVG/PNG trend charts
+    let out = run_cfd_cli(
+        &[
+            "sweep",
+            case_path.to_str().expect("utf8"),
+            "--out-dir",
+            out_dir.to_str().expect("utf8"),
+        ],
+        None,
+    );
+    assert!(
+        out.status.success(),
+        "forma-cfd sweep failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("SWEEP OK [min_sweep_duct]"), "stdout:\n{stdout}");
+    assert!(stdout.contains("| # |"), "missing Markdown table:\n{stdout}");
+    assert!(stdout.contains("best:"), "missing rankings line:\n{stdout}");
+    assert!(stdout.contains("sweep_report.json"), "missing artifact path:\n{stdout}");
+
+    assert!(out_dir.join("sweep_report.json").is_file());
+    let svg = std::fs::read_to_string(out_dir.join("charts/sweep_trend.svg")).expect("read svg");
+    assert!(svg.starts_with("<svg"));
+    assert_valid_png(&std::fs::read(out_dir.join("charts/sweep_trend.png")).expect("read png"));
+
+    // 2. Stdin (`-`) + `--no-chart` + `--max-points 4` + `--json`
+    let out_j = run_cfd_cli(
+        &[
+            "sweep",
+            "-",
+            "--out-dir",
+            out_no_chart.to_str().expect("utf8"),
+            "--max-points",
+            "4",
+            "--no-chart",
+            "--json",
+        ],
+        Some(minimal_sweep_duct_toml().as_bytes()),
+    );
+    assert!(
+        out_j.status.success(),
+        "forma-cfd sweep --json failed: stderr={}",
+        String::from_utf8_lossy(&out_j.stderr)
+    );
+    let rep: Value = serde_json::from_slice(&out_j.stdout).expect("valid SweepReport JSON");
+    assert_eq!(rep["case_name"], "min_sweep_duct");
+    assert_eq!(rep["total_points"], 3);
+    assert_eq!(rep["converged_points"], 3);
+    assert_eq!(rep["points"].as_array().expect("points").len(), 3);
+    assert!(rep["rankings"]["best_max_temp_out"].is_u64());
+    assert!(out_no_chart.join("sweep_report.json").is_file());
+    assert!(!out_no_chart.join("charts").exists());
+
+    // 3. Exceeding --max-points fails cleanly
+    let capped = run_cfd_cli(
+        &["sweep", "-", "--max-points", "2"],
+        Some(minimal_sweep_duct_toml().as_bytes()),
+    );
+    assert!(!capped.status.success());
+    let err_msg = String::from_utf8_lossy(&capped.stderr);
+    assert!(err_msg.contains("max_points"), "stderr={err_msg}");
+}
+
+#[test]
+fn mcp_v2_supports_spec_lookup_gci_and_sweep_within_4_compact_tools() {
+    let tmp = TempDirGuard::new("mcp_v2");
+    let gci_dir = tmp.join("mcp_gci");
+    let sweep_dir = tmp.join("mcp_sweep");
+
+    // 1. tools/list stays at exact 4 compact tools with new optional properties
+    let tools = tools_list_json();
+    let arr = tools.as_array().expect("tools array");
+    let names: Vec<&str> = arr
+        .iter()
+        .map(|t| t["name"].as_str().expect("name"))
+        .collect();
+    assert_eq!(
+        names,
+        vec!["cfd_run", "cfd_inspect", "cfd_lint_udf", "cfd_compare"]
+    );
+    let schema_bytes = serde_json::to_string(&tools).expect("serialize").len();
+    assert!(
+        schema_bytes < 1600,
+        "MCP v2 tool schema too large: {schema_bytes} bytes (~{} tokens)",
+        schema_bytes / 4
+    );
+    assert_eq!(arr[0]["inputSchema"]["properties"]["gci"]["type"], "boolean");
+    assert_eq!(arr[0]["inputSchema"]["properties"]["sweep"]["type"], "boolean");
+    assert_eq!(
+        arr[0]["inputSchema"]["properties"]["sweep_params"]["type"],
+        "object"
+    );
+    assert_eq!(arr[1]["inputSchema"]["properties"]["spec"]["type"], "boolean");
+
+    // 2. cfd_inspect(spec=true) returns SPEC_CFD without requiring `case`
+    let spec_resp = handle_rpc_request(&json!({
+        "jsonrpc": "2.0",
+        "id": 201,
+        "method": "tools/call",
+        "params": {
+            "name": "cfd_inspect",
+            "arguments": { "spec": true }
+        }
+    }))
+    .expect("cfd_inspect spec response");
+    assert_eq!(spec_resp["result"]["isError"], false);
+    let spec_text = spec_resp["result"]["content"][0]["text"]
+        .as_str()
+        .expect("spec text");
+    assert_eq!(spec_text, SPEC_CFD);
+
+    // 3. cfd_run with minimal case + gci=true (compact + persisted gci_report.json + verbose JSON)
+    let fast_gci_case = format!("{}\n[mesh]\ndivisions = [8, 5, 5]\n", minimal_heated_duct_toml());
+    let gci_compact = handle_rpc_request(&json!({
+        "jsonrpc": "2.0",
+        "id": 202,
+        "method": "tools/call",
+        "params": {
+            "name": "cfd_run",
+            "arguments": {
+                "case": fast_gci_case,
+                "out_dir": gci_dir.to_str().expect("utf8"),
+                "export": false,
+                "charts": false,
+                "gci": true,
+                "gci_ratio": 1.4,
+                "gci_target": 5.0
+            }
+        }
+    }))
+    .expect("cfd_run gci compact response");
+    assert_eq!(gci_compact["result"]["isError"], false);
+    let gci_text = gci_compact["result"]["content"][0]["text"]
+        .as_str()
+        .expect("gci compact text");
+    assert!(!gci_text.trim_start().starts_with('{'));
+    assert!(gci_text.contains("CFD "), "missing run summary:\n{gci_text}");
+    assert!(gci_text.contains("GCI "), "missing GCI summary:\n{gci_text}");
+    assert!(gci_dir.join("gci_report.json").is_file());
+
+    let gci_verbose = handle_rpc_request(&json!({
+        "jsonrpc": "2.0",
+        "id": 203,
+        "method": "tools/call",
+        "params": {
+            "name": "cfd_run",
+            "arguments": {
+                "case": fast_gci_case,
+                "export": false,
+                "charts": false,
+                "gci": true,
+                "gci_ratio": 1.4,
+                "verbose": true
+            }
+        }
+    }))
+    .expect("cfd_run gci verbose response");
+    assert_eq!(gci_verbose["result"]["isError"], false);
+    let gci_payload: Value = serde_json::from_str(
+        gci_verbose["result"]["content"][0]["text"]
+            .as_str()
+            .expect("gci verbose text"),
+    )
+    .expect("gci verbose json");
+    assert_eq!(
+        gci_payload["report"]["gci"]["levels"]
+            .as_array()
+            .expect("levels")
+            .len(),
+        3
+    );
+
+    // 4. cfd_run with sweep=true (using [sweep.params] in Case Spec)
+    let sweep_compact = handle_rpc_request(&json!({
+        "jsonrpc": "2.0",
+        "id": 204,
+        "method": "tools/call",
+        "params": {
+            "name": "cfd_run",
+            "arguments": {
+                "case": minimal_sweep_duct_toml(),
+                "out_dir": sweep_dir.to_str().expect("utf8"),
+                "sweep": true
+            }
+        }
+    }))
+    .expect("cfd_run sweep compact response");
+    assert_eq!(sweep_compact["result"]["isError"], false);
+    let sweep_text = sweep_compact["result"]["content"][0]["text"]
+        .as_str()
+        .expect("sweep compact text");
+    assert!(!sweep_text.trim_start().starts_with('{'));
+    assert!(sweep_text.contains("SWEEP OK [min_sweep_duct]"), "text:\n{sweep_text}");
+    assert!(sweep_text.contains("| # |"), "missing Markdown table:\n{sweep_text}");
+    assert!(sweep_dir.join("sweep_report.json").is_file());
+    assert!(sweep_dir.join("charts/sweep_trend.svg").is_file());
+
+    // 5. cfd_run with ad-hoc sweep_params + verbose=true
+    let adhoc_sweep = handle_rpc_request(&json!({
+        "jsonrpc": "2.0",
+        "id": 205,
+        "method": "tools/call",
+        "params": {
+            "name": "cfd_run",
+            "arguments": {
+                "case": fast_gci_case,
+                "sweep_params": { "bc.heater.q": [5000.0, 15000.0] },
+                "max_points": 4,
+                "charts": false,
+                "verbose": true
+            }
+        }
+    }))
+    .expect("cfd_run adhoc sweep verbose response");
+    assert_eq!(adhoc_sweep["result"]["isError"], false);
+    let adhoc_payload: Value = serde_json::from_str(
+        adhoc_sweep["result"]["content"][0]["text"]
+            .as_str()
+            .expect("adhoc sweep text"),
+    )
+    .expect("adhoc sweep json");
+    assert_eq!(adhoc_payload["report"]["total_points"], 2);
+    assert_eq!(adhoc_payload["report"]["converged_points"], 2);
+    assert_eq!(
+        adhoc_payload["report"]["points"]
+            .as_array()
+            .expect("points")
+            .len(),
+        2
+    );
+
+    // 6. Combining gci=true and sweep=true returns clean error
+    let conflict = handle_rpc_request(&json!({
+        "jsonrpc": "2.0",
+        "id": 206,
+        "method": "tools/call",
+        "params": {
+            "name": "cfd_run",
+            "arguments": {
+                "case": minimal_sweep_duct_toml(),
+                "gci": true,
+                "sweep": true
+            }
+        }
+    }))
+    .expect("conflict response");
+    assert_eq!(conflict["result"]["isError"], true);
 }

@@ -1,12 +1,15 @@
 //! Opt-in JSON-RPC 2.0 stdio MCP server for `forma-cfd` (4 compact tools, ~360 tokens).
 
-use crate::case_spec::CaseSpec;
+use crate::case_spec::{CaseSpec, SweepConfig};
 use crate::pipeline::{
     compare_inputs, inspect_case, run_case, CompareOptions, CompareReport, CompareSource,
     InspectOptions, PipelineStatus, RunOptions,
 };
+use crate::spec_doc::SPEC_CFD;
+use crate::sweep::{run_sweep, SweepOptions};
 use crate::udf_lint::{lint_fluent_udf, UdfLintReport, UdfLintSeverity};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -16,7 +19,7 @@ pub fn tools_list_json() -> Value {
     json!([
         {
             "name": "cfd_run",
-            "description": "Run a Case Spec (TOML/JSON or file): geometry, Volume Mesh, Screening Solver, Fluent/OpenFOAM + MPI UDF exports, SVG/PNG charts.",
+            "description": "Run Case Spec (TOML/JSON or path): mesh, solve, exports, charts, optional GCI or Parametric Sweep.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -25,6 +28,12 @@ pub fn tools_list_json() -> Value {
                     "solve": { "type": "boolean" },
                     "export": { "type": "boolean" },
                     "charts": { "type": "boolean" },
+                    "gci": { "type": "boolean" },
+                    "gci_ratio": { "type": "number" },
+                    "gci_target": { "type": "number" },
+                    "sweep": { "type": "boolean" },
+                    "sweep_params": { "type": "object" },
+                    "max_points": { "type": "integer" },
                     "verbose": { "type": "boolean" }
                 },
                 "required": ["case"]
@@ -32,21 +41,21 @@ pub fn tools_list_json() -> Value {
         },
         {
             "name": "cfd_inspect",
-            "description": "Validate Case Spec, Boundary Patch areas, optional STL export, and optional Volume Mesh quality without solving.",
+            "description": "Validate Case Spec/mesh without solving, or return zero-shot Case Spec guide (spec=true).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "case": { "type": "string" },
+                    "spec": { "type": "boolean" },
                     "mesh": { "type": "boolean" },
                     "stl_out": { "type": "string" },
                     "verbose": { "type": "boolean" }
-                },
-                "required": ["case"]
+                }
             }
         },
         {
             "name": "cfd_lint_udf",
-            "description": "Audit Fluent C UDF source (inline or file) offline for MPI parallel and macro hazards.",
+            "description": "Audit Fluent C UDF (inline or path) offline for MPI and macro hazards.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -108,6 +117,78 @@ fn opt_bool_arg(args: &Value, key: &str, default: bool) -> std::result::Result<b
             .as_bool()
             .ok_or_else(|| format!("'{key}' must be a boolean")),
     }
+}
+
+fn opt_bool_explicit_arg(args: &Value, key: &str) -> std::result::Result<Option<bool>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_bool()
+            .map(Some)
+            .ok_or_else(|| format!("'{key}' must be a boolean")),
+    }
+}
+
+fn opt_f64_arg(args: &Value, key: &str) -> std::result::Result<Option<f64>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let n = v
+                .as_f64()
+                .ok_or_else(|| format!("'{key}' must be a finite number"))?;
+            if !n.is_finite() {
+                return Err(format!("'{key}' must be a finite number"));
+            }
+            Ok(Some(n))
+        }
+    }
+}
+
+fn opt_usize_arg(args: &Value, key: &str) -> std::result::Result<Option<usize>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| format!("'{key}' must be a non-negative integer"))?;
+            usize::try_from(n)
+                .map(Some)
+                .map_err(|_| format!("'{key}' value {n} is out of range"))
+        }
+    }
+}
+
+fn opt_sweep_params_arg(
+    args: &Value,
+    key: &str,
+) -> std::result::Result<Option<BTreeMap<String, Vec<f64>>>, String> {
+    let Some(raw) = args.get(key) else {
+        return Ok(None);
+    };
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let obj = raw
+        .as_object()
+        .ok_or_else(|| format!("'{key}' must be an object mapping parameter names to number arrays"))?;
+    let mut params = BTreeMap::new();
+    for (param_name, val) in obj {
+        let arr = val.as_array().ok_or_else(|| {
+            format!("'{key}.{param_name}' must be an array of finite numbers")
+        })?;
+        let mut nums = Vec::with_capacity(arr.len());
+        for item in arr {
+            let n = item.as_f64().ok_or_else(|| {
+                format!("'{key}.{param_name}' entries must be finite numbers")
+            })?;
+            if !n.is_finite() {
+                return Err(format!("'{key}.{param_name}' entries must be finite numbers"));
+            }
+            nums.push(n);
+        }
+        params.insert(param_name.clone(), nums);
+    }
+    Ok(Some(params))
 }
 
 fn load_case_spec_or_inline(raw: &str) -> std::result::Result<(CaseSpec, Option<PathBuf>), String> {
@@ -222,8 +303,11 @@ fn format_udf_lint_compact(report: &UdfLintReport, file_path: Option<&str>) -> S
 }
 
 fn handle_cfd_run(args: &Value) -> (bool, String) {
-    let case_raw = match opt_nonempty_str_arg(args, &["case", "spec", "input", "path", "file"], "case")
-    {
+    let case_raw = match opt_nonempty_str_arg(
+        args,
+        &["case", "case_toml", "case_path", "spec", "input", "path", "file"],
+        "case",
+    ) {
         Ok(Some(v)) => v,
         Ok(None) => return (true, "ERR: missing 'case' string (TOML/JSON or file path)".into()),
         Err(e) => return (true, format!("ERR: {e}")),
@@ -240,8 +324,33 @@ fn handle_cfd_run(args: &Value) -> (bool, String) {
         Ok(b) => b,
         Err(e) => return (true, format!("ERR: {e}")),
     };
-    let charts = match opt_bool_arg(args, "charts", true) {
+    let charts_explicit = match opt_bool_explicit_arg(args, "charts") {
         Ok(b) => b,
+        Err(e) => return (true, format!("ERR: {e}")),
+    };
+    let charts = charts_explicit.unwrap_or(true);
+    let gci_explicit = match opt_bool_explicit_arg(args, "gci") {
+        Ok(b) => b,
+        Err(e) => return (true, format!("ERR: {e}")),
+    };
+    let gci_ratio = match opt_f64_arg(args, "gci_ratio") {
+        Ok(v) => v,
+        Err(e) => return (true, format!("ERR: {e}")),
+    };
+    let gci_target = match opt_f64_arg(args, "gci_target") {
+        Ok(v) => v,
+        Err(e) => return (true, format!("ERR: {e}")),
+    };
+    let sweep_explicit = match opt_bool_explicit_arg(args, "sweep") {
+        Ok(b) => b,
+        Err(e) => return (true, format!("ERR: {e}")),
+    };
+    let sweep_params = match opt_sweep_params_arg(args, "sweep_params") {
+        Ok(v) => v,
+        Err(e) => return (true, format!("ERR: {e}")),
+    };
+    let max_points = match opt_usize_arg(args, "max_points") {
+        Ok(v) => v,
         Err(e) => return (true, format!("ERR: {e}")),
     };
     let verbose = match opt_bool_arg(args, "verbose", false) {
@@ -249,16 +358,64 @@ fn handle_cfd_run(args: &Value) -> (bool, String) {
         Err(e) => return (true, format!("ERR: {e}")),
     };
 
+    let run_gci_flag = gci_explicit.unwrap_or(gci_ratio.is_some() || gci_target.is_some());
+    let run_sweep_flag = sweep_explicit.unwrap_or(sweep_params.is_some());
+
+    if run_gci_flag && run_sweep_flag {
+        return (
+            true,
+            "ERR: 'gci' and 'sweep' cannot be combined in a single cfd_run call; run them separately"
+                .into(),
+        );
+    }
+
     let (spec, base_dir) = match load_case_spec_or_inline(case_raw) {
         Ok(v) => v,
         Err(e) => return (true, format!("ERR: {e}")),
     };
+
+    if run_sweep_flag {
+        let sweep_override = sweep_params.map(|params| {
+            let base_cfg = spec.sweep.as_ref();
+            SweepConfig {
+                params,
+                max_points: base_cfg.map_or(16, |c| c.max_points),
+                chart: base_cfg.is_none_or(|c| c.chart),
+            }
+        });
+        let sweep_opts = SweepOptions {
+            base_dir,
+            out_dir,
+            sweep: sweep_override,
+            max_points_override: max_points,
+            render_charts: charts_explicit,
+            chart_size: None,
+        };
+        let report = match run_sweep(&spec, &sweep_opts) {
+            Ok(r) => r,
+            Err(e) => return (true, format!("ERR: {e}")),
+        };
+        if !verbose {
+            return (false, report.format_compact());
+        }
+        let payload = json!({
+            "summary": report.format_compact(),
+            "report": report,
+        });
+        return match serde_json::to_string_pretty(&payload) {
+            Ok(text) => (false, text),
+            Err(e) => (true, format!("ERR: json serialization failed: {e}")),
+        };
+    }
 
     let opts = RunOptions {
         base_dir,
         solve,
         export,
         charts,
+        gci: run_gci_flag,
+        gci_ratio,
+        gci_target,
         ..RunOptions::default()
     };
 
@@ -288,10 +445,27 @@ fn handle_cfd_run(args: &Value) -> (bool, String) {
 }
 
 fn handle_cfd_inspect(args: &Value) -> (bool, String) {
-    let case_raw = match opt_nonempty_str_arg(args, &["case", "spec", "input", "path", "file"], "case")
-    {
+    let show_spec = match opt_bool_arg(args, "spec", false) {
+        Ok(b) => b,
+        Err(e) => return (true, format!("ERR: {e}")),
+    };
+    if show_spec {
+        return (false, SPEC_CFD.to_string());
+    }
+
+    let case_raw = match opt_nonempty_str_arg(
+        args,
+        &["case", "case_toml", "case_path", "input", "path", "file"],
+        "case",
+    ) {
         Ok(Some(v)) => v,
-        Ok(None) => return (true, "ERR: missing 'case' string (TOML/JSON or file path)".into()),
+        Ok(None) => {
+            return (
+                true,
+                "ERR: missing 'case' string (TOML/JSON or file path); pass spec=true for Case Spec guide"
+                    .into(),
+            )
+        }
         Err(e) => return (true, format!("ERR: {e}")),
     };
     let include_mesh = match opt_bool_arg(args, "mesh", false) {
