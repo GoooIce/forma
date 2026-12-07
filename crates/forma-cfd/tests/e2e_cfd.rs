@@ -3,8 +3,8 @@
 
 use forma_cfd::mcp::{handle_rpc_request, tools_list_json};
 use forma_cfd::pipeline::{
-    compare_inputs, inspect_case, run_case, CompareOptions, CompareSource, InspectOptions,
-    PipelineStatus, RunOptions,
+    compare_inputs, inspect_case, run_case, CompareMode, CompareOptions, CompareSource,
+    InspectOptions, MeshReportStatus, PipelineStatus, RunOptions,
 };
 use forma_cfd::toml_lite::parse_toml;
 use forma_cfd::{lint_fluent_udf, validate_fluent_msh, CaseSpec};
@@ -157,7 +157,7 @@ fn pipeline_run_case_executes_dual_variant_heated_duct_and_emits_all_artifacts()
     let report = run_case(&spec, Some(&out_dir), &RunOptions::default()).expect("run_case ok");
     assert_eq!(report.status, PipelineStatus::Ok);
     assert_eq!(report.case_name, "e2e_heated_duct");
-    assert_eq!(report.mesh.status, "ready");
+    assert_eq!(report.mesh.status, MeshReportStatus::Ready);
     assert!(report.mesh.quality.as_ref().expect("quality").passed_gate);
 
     let base = report.baseline.as_ref().expect("baseline summary");
@@ -286,7 +286,7 @@ max_cells = 10
     let spec = CaseSpec::from_toml_str(toml).expect("valid spec");
     let report = run_case(&spec, Some(&out_dir), &RunOptions::default()).expect("fallback ok");
     assert_eq!(report.status, PipelineStatus::Fallback);
-    assert_eq!(report.mesh.status, "fallback");
+    assert_eq!(report.mesh.status, MeshReportStatus::Fallback);
     assert!(report.mesh.fallback_reason.is_some());
     assert!(report.baseline.is_none());
     assert!(out_dir.join("domain.stl").is_file());
@@ -311,7 +311,7 @@ fn pipeline_inspect_and_compare_runs_and_external_tables() {
     .expect("inspect_case ok");
     assert!(insp.ok);
     assert_eq!(insp.binding.patches.len(), 3);
-    assert_eq!(insp.mesh.as_ref().expect("mesh").status, "ready");
+    assert_eq!(insp.mesh.as_ref().expect("mesh").status, MeshReportStatus::Ready);
     assert!(stl_out.is_file());
 
     // Compare two external CSV profiles and write SVG + PNG charts
@@ -337,7 +337,7 @@ fn pipeline_inspect_and_compare_runs_and_external_tables() {
         },
     )
     .expect("compare series ok");
-    assert_eq!(cmp_rep.mode, "series");
+    assert_eq!(cmp_rep.mode, CompareMode::Series);
     let delta = cmp_rep.series_delta.as_ref().expect("series_delta");
     assert!((delta.max_abs_diff - 0.15).abs() < 1e-9);
     assert!(std::fs::read_to_string(&chart_svg)

@@ -16,11 +16,14 @@ pub mod patches;
 pub mod physics_hook;
 pub mod pipeline;
 pub mod post;
+pub mod presets;
 pub mod slice;
 pub mod solver;
+pub mod spec_doc;
 pub mod toml_lite;
 pub mod udf_codegen;
 pub mod udf_lint;
+pub mod vec3;
 pub mod volume_mesh;
 
 pub use bridge::{
@@ -30,8 +33,8 @@ pub use bridge::{
 };
 pub use case_spec::{
     BoundaryPatchSpec, CaseSpec, ChartFormat, ChartKind, ChartSpec, ExportConfig, FluidSpec,
-    GeometrySpec, HookField, HookTarget, LengthUnit, MeshConfig, MeshStrategy, PatchKind,
-    PhysicsHookSpec, ScriptDialect, SlicePlane, SolverConfig, ThermalSpec,
+    GciConfig, GeometrySpec, HookField, HookTarget, LengthUnit, MeshConfig, MeshStrategy,
+    PatchKind, PhysicsHookSpec, ScriptDialect, SlicePlane, SolverConfig, SweepConfig, ThermalSpec,
 };
 pub use charts::{
     encode_rgba_png, render_comparison_png, render_comparison_svg, render_metric_comparison_png,
@@ -60,16 +63,20 @@ pub use physics_hook::{
     CompiledExpr, CompiledHook, CompiledHookSet, HookEvalContext, HookVar, HookVariant,
 };
 pub use pipeline::{
-    compare_inputs, export_case, inspect_case, run_case, ArtifactRecord, CompareOptions,
-    CompareReport, CompareSource, ExportOptions, ExportReport, ExportTarget,
-    ExternalSeriesSummary, InspectOptions, InspectReport, MeshReportSummary, PipelineReport,
-    PipelineStatus, RunOptions, UdfLintStatus,
+    compare_inputs, export_case, inspect_case, run_case, ArtifactKind, ArtifactRecord, CompareMode,
+    CompareOptions, CompareReport, CompareSource, ExportOptions, ExportReport, ExportTarget,
+    ExternalSeriesSummary, InspectOptions, InspectReport, MeshReportStatus, MeshReportSummary,
+    PipelineReport, PipelineStatus, RunOptions, UdfLintStatus,
 };
 pub use post::{
     compare_runs, compare_series, format_comparison_compact, parse_csv_table,
     parse_external_table_file, parse_external_table_str, parse_fluent_out, parse_fluent_xy,
     parse_openfoam_table, ExternalSeries, FieldData, FieldQuantity, MetricDelta, ResidualHistory,
     RunSummary, SeriesDelta, VariantComparison,
+};
+pub use presets::{
+    expand_profile_shorthand, fluid_preset, fluid_preset_names, list_fluid_presets,
+    ExpandedProfile, FluidPreset, ParabolicHint,
 };
 pub use slice::{
     render_field_slice_png, render_field_slice_svg, render_slice_grid_png, render_slice_grid_svg,
@@ -78,6 +85,7 @@ pub use slice::{
 pub use solver::{
     solve_both_variants, solve_screening, PatchFlowStats, SolveOutput, SolvePairOutput,
 };
+pub use spec_doc::SPEC_CFD;
 pub use udf_codegen::{
     emit_fluent_udf, emit_fluent_udf_pair, emit_openfoam_coded_hooks,
     emit_openfoam_coded_hooks_pair, emit_openfoam_coded_hooks_pair_with_fluid,

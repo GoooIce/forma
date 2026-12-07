@@ -80,43 +80,7 @@ pub struct VolumeMesh {
     pub cell_faces: Vec<Vec<usize>>,
 }
 
-#[inline]
-fn add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
-}
-
-#[inline]
-fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-#[inline]
-fn scale3(a: [f64; 3], s: f64) -> [f64; 3] {
-    [a[0] * s, a[1] * s, a[2] * s]
-}
-
-#[inline]
-fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-#[inline]
-fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-
-#[inline]
-fn norm3(a: [f64; 3]) -> f64 {
-    dot3(a, a).sqrt()
-}
-
-fn is_finite3(a: [f64; 3]) -> bool {
-    a[0].is_finite() && a[1].is_finite() && a[2].is_finite()
-}
+use crate::vec3::{add3, cross3, dot3, is_finite3, norm3, scale3, sub3};
 
 fn compute_face_geometry(points: &[[f64; 3]], verts: &[usize]) -> ([f64; 3], [f64; 3], f64) {
     let k = verts.len();

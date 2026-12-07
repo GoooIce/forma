@@ -96,18 +96,106 @@ impl PipelineStatus {
     }
 }
 
+/// Classification of a file artifact emitted by [`run_case`] or [`export_case`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArtifactKind {
+    Stl,
+    Fallback,
+    FluentMsh,
+    FluentStl,
+    FluentJournal,
+    FluentUdf,
+    FluentOther,
+    OpenfoamFile,
+    OpenfoamVariantFile,
+    RunSummary,
+    ChartSvg,
+    ChartPng,
+    SliceSvg,
+    SlicePng,
+}
+
+impl ArtifactKind {
+    /// Canonical `snake_case` wire string.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stl => "stl",
+            Self::Fallback => "fallback",
+            Self::FluentMsh => "fluent_msh",
+            Self::FluentStl => "fluent_stl",
+            Self::FluentJournal => "fluent_journal",
+            Self::FluentUdf => "fluent_udf",
+            Self::FluentOther => "fluent_other",
+            Self::OpenfoamFile => "openfoam_file",
+            Self::OpenfoamVariantFile => "openfoam_variant_file",
+            Self::RunSummary => "run_summary",
+            Self::ChartSvg => "chart_svg",
+            Self::ChartPng => "chart_png",
+            Self::SliceSvg => "slice_svg",
+            Self::SlicePng => "slice_png",
+        }
+    }
+
+    /// Coarse category label for compact summary counts.
+    pub fn group(self) -> &'static str {
+        match self {
+            Self::Stl => "stl",
+            Self::Fallback => "fallback",
+            Self::FluentMsh
+            | Self::FluentStl
+            | Self::FluentJournal
+            | Self::FluentUdf
+            | Self::FluentOther => "fluent",
+            Self::OpenfoamFile | Self::OpenfoamVariantFile => "openfoam",
+            Self::ChartSvg | Self::ChartPng | Self::SliceSvg | Self::SlicePng => "charts",
+            Self::RunSummary => "summary",
+        }
+    }
+}
+
+impl std::fmt::Display for ArtifactKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Metadata for a single file artifact written by [`run_case`] or [`export_case`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArtifactRecord {
-    pub kind: String,
+    pub kind: ArtifactKind,
     pub path: String,
     pub bytes: usize,
+}
+
+/// Outcome status of `Volume Mesh` generation in pipeline & inspect reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MeshReportStatus {
+    Ready,
+    Fallback,
+}
+
+impl MeshReportStatus {
+    /// Canonical `snake_case` wire string.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ready => "ready",
+            Self::Fallback => "fallback",
+        }
+    }
+}
+
+impl std::fmt::Display for MeshReportStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 /// Serializable `Volume Mesh` outcome and quality metrics summary.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MeshReportSummary {
-    pub status: String,
+    pub status: MeshReportStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mesher_kind: Option<MesherKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -233,7 +321,7 @@ impl PipelineReport {
         if !self.artifacts.is_empty() {
             let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
             for a in &self.artifacts {
-                *counts.entry(artifact_group(&a.kind)).or_insert(0) += 1;
+                *counts.entry(a.kind.group()).or_insert(0) += 1;
             }
             let summary_parts: Vec<String> = counts
                 .into_iter()
@@ -332,41 +420,27 @@ fn mesher_short_name(kind: MesherKind) -> &'static str {
     }
 }
 
-fn artifact_group(kind: &str) -> &'static str {
-    if kind == "stl" {
-        "stl"
-    } else if kind.starts_with("fluent") {
-        "fluent"
-    } else if kind.starts_with("openfoam") {
-        "openfoam"
-    } else if kind.starts_with("chart") || kind.starts_with("slice") {
-        "charts"
-    } else if kind.starts_with("fallback") {
-        "fallback"
-    } else if kind == "run_summary" {
-        "summary"
-    } else {
-        "other"
-    }
-}
-
-fn record_written_path(artifacts: &mut Vec<ArtifactRecord>, kind: &str, path: &Path) -> Result<()> {
+fn record_written_path(
+    artifacts: &mut Vec<ArtifactRecord>,
+    kind: ArtifactKind,
+    path: &Path,
+) -> Result<()> {
     let bytes = std::fs::metadata(path)?.len() as usize;
     artifacts.push(ArtifactRecord {
-        kind: kind.to_string(),
+        kind,
         path: path.display().to_string(),
         bytes,
     });
     Ok(())
 }
 
-fn classify_fluent_artifact(path: &Path) -> &'static str {
+fn classify_fluent_artifact(path: &Path) -> ArtifactKind {
     match path.extension().and_then(|e| e.to_str()) {
-        Some("msh") => "fluent_msh",
-        Some("stl") => "fluent_stl",
-        Some("jou") => "fluent_journal",
-        Some("c") => "fluent_udf",
-        _ => "fluent_other",
+        Some("msh") => ArtifactKind::FluentMsh,
+        Some("stl") => ArtifactKind::FluentStl,
+        Some("jou") => ArtifactKind::FluentJournal,
+        Some("c") => ArtifactKind::FluentUdf,
+        _ => ArtifactKind::FluentOther,
     }
 }
 
@@ -386,6 +460,8 @@ pub fn run_case(
     spec.validate()?;
 
     let bound = bind_case_geometry(spec, opts.base_dir.as_deref())?;
+    let resolved_spec = spec.resolve_for_geometry(&bound);
+    let spec = &resolved_spec;
     let binding_summary = bound.summary();
     let hooks = CompiledHookSet::compile(&spec.hooks)?;
     let outcome = generate_volume_mesh(&bound, &spec.mesh)?;
@@ -404,7 +480,7 @@ pub fn run_case(
                 if opts.export {
                     let paths = bundle.write_to_dir(dir)?;
                     for p in paths {
-                        record_written_path(&mut artifacts, "fallback", &p)?;
+                        record_written_path(&mut artifacts, ArtifactKind::Fallback, &p)?;
                     }
                 }
             }
@@ -415,7 +491,7 @@ pub fn run_case(
                 elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
                 binding: binding_summary,
                 mesh: MeshReportSummary {
-                    status: "fallback".into(),
+                    status: MeshReportStatus::Fallback,
                     mesher_kind: None,
                     quality,
                     fallback_reason: Some(reason),
@@ -489,7 +565,7 @@ pub fn run_case(
             if do_stl {
                 let stl_path = dir.join(format!("{slug}.stl"));
                 bound.export_tagged_stl(&stl_path)?;
-                record_written_path(&mut artifacts, "stl", &stl_path)?;
+                record_written_path(&mut artifacts, ArtifactKind::Stl, &stl_path)?;
             }
 
             if do_fluent {
@@ -513,7 +589,7 @@ pub fn run_case(
                     export_openfoam_case(spec, &bound, &mesh, &hooks, HookVariant::Baseline)?;
                 let base_paths = of_base.write_to_dir(&of_base_dir)?;
                 for p in base_paths {
-                    record_written_path(&mut artifacts, "openfoam_file", &p)?;
+                    record_written_path(&mut artifacts, ArtifactKind::OpenfoamFile, &p)?;
                 }
 
                 if spec.has_variant() || hooks.has_variant() {
@@ -522,7 +598,7 @@ pub fn run_case(
                         export_openfoam_case(spec, &bound, &mesh, &hooks, HookVariant::Variant)?;
                     let var_paths = of_var.write_to_dir(&of_var_dir)?;
                     for p in var_paths {
-                        record_written_path(&mut artifacts, "openfoam_variant_file", &p)?;
+                        record_written_path(&mut artifacts, ArtifactKind::OpenfoamVariantFile, &p)?;
                     }
                 }
             }
@@ -532,12 +608,12 @@ pub fn run_case(
         if let Some(ref pair) = solve_pair {
             let base_json = dir.join("baseline_summary.json");
             std::fs::write(&base_json, pair.baseline.summary.to_json_pretty()?)?;
-            record_written_path(&mut artifacts, "run_summary", &base_json)?;
+            record_written_path(&mut artifacts, ArtifactKind::RunSummary, &base_json)?;
 
             if let Some(ref var) = pair.variant {
                 let var_json = dir.join("variant_summary.json");
                 std::fs::write(&var_json, var.summary.to_json_pretty()?)?;
-                record_written_path(&mut artifacts, "run_summary", &var_json)?;
+                record_written_path(&mut artifacts, ArtifactKind::RunSummary, &var_json)?;
             }
         }
 
@@ -603,7 +679,7 @@ pub fn run_case(
         elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
         binding: binding_summary,
         mesh: MeshReportSummary {
-            status: "ready".into(),
+            status: MeshReportStatus::Ready,
             mesher_kind: Some(mesher_kind),
             quality: Some(quality),
             fallback_reason: None,
@@ -707,13 +783,13 @@ fn write_residual_chart(
         let svg = render_residuals_svg(history, opts)?;
         let path = dir.join(format!("{stem}.svg"));
         std::fs::write(&path, svg.as_bytes())?;
-        record_written_path(artifacts, "chart_svg", &path)?;
+        record_written_path(artifacts, ArtifactKind::ChartSvg, &path)?;
     }
     if matches!(fmt, ChartFormat::Png | ChartFormat::Both) {
         let png = render_residuals_png(history, opts)?;
         let path = dir.join(format!("{stem}.png"));
         std::fs::write(&path, &png)?;
-        record_written_path(artifacts, "chart_png", &path)?;
+        record_written_path(artifacts, ArtifactKind::ChartPng, &path)?;
     }
     Ok(())
 }
@@ -730,13 +806,13 @@ fn write_metric_chart(
         let svg = render_metric_comparison_svg(cmp, opts)?;
         let path = dir.join(format!("{stem}.svg"));
         std::fs::write(&path, svg.as_bytes())?;
-        record_written_path(artifacts, "chart_svg", &path)?;
+        record_written_path(artifacts, ArtifactKind::ChartSvg, &path)?;
     }
     if matches!(fmt, ChartFormat::Png | ChartFormat::Both) {
         let png = render_metric_comparison_png(cmp, opts)?;
         let path = dir.join(format!("{stem}.png"));
         std::fs::write(&path, &png)?;
-        record_written_path(artifacts, "chart_png", &path)?;
+        record_written_path(artifacts, ArtifactKind::ChartPng, &path)?;
     }
     Ok(())
 }
@@ -760,13 +836,13 @@ fn render_slice_chart_for_run(
         let svg = render_slice_grid_svg(&grid, &sopts)?;
         let path = dir.join(format!("{stem}.svg"));
         std::fs::write(&path, svg.as_bytes())?;
-        record_written_path(artifacts, "slice_svg", &path)?;
+        record_written_path(artifacts, ArtifactKind::SliceSvg, &path)?;
     }
     if matches!(chart.format, ChartFormat::Png | ChartFormat::Both) {
         let png = render_slice_grid_png(&grid, &sopts)?;
         let path = dir.join(format!("{stem}.png"));
         std::fs::write(&path, &png)?;
-        record_written_path(artifacts, "slice_png", &path)?;
+        record_written_path(artifacts, ArtifactKind::SlicePng, &path)?;
     }
     Ok(())
 }
@@ -871,6 +947,9 @@ pub fn inspect_case(spec: &CaseSpec, opts: &InspectOptions) -> Result<InspectRep
     // Also validate hook expressions so `inspect` catches hook syntax issues early.
     let _ = CompiledHookSet::compile(&spec.hooks)?;
     let bound = bind_case_geometry(spec, opts.base_dir.as_deref())?;
+    let resolved_spec = spec.resolve_for_geometry(&bound);
+    let spec = &resolved_spec;
+    let _ = CompiledHookSet::compile(&spec.hooks)?;
 
     if let Some(ref stl_path) = opts.stl_out {
         if let Some(parent) = stl_path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -886,7 +965,7 @@ pub fn inspect_case(spec: &CaseSpec, opts: &InspectOptions) -> Result<InspectRep
                 mesher_kind,
                 ..
             } => Some(MeshReportSummary {
-                status: "ready".into(),
+                status: MeshReportStatus::Ready,
                 mesher_kind: Some(mesher_kind),
                 quality: Some(quality),
                 fallback_reason: None,
@@ -894,7 +973,7 @@ pub fn inspect_case(spec: &CaseSpec, opts: &InspectOptions) -> Result<InspectRep
             MeshOutcome::Fallback {
                 quality, reason, ..
             } => Some(MeshReportSummary {
-                status: "fallback".into(),
+                status: MeshReportStatus::Fallback,
                 mesher_kind: None,
                 quality,
                 fallback_reason: Some(reason),
@@ -1012,6 +1091,8 @@ pub fn export_case(
 ) -> Result<ExportReport> {
     spec.validate()?;
     let bound = bind_case_geometry(spec, opts.base_dir.as_deref())?;
+    let resolved_spec = spec.resolve_for_geometry(&bound);
+    let spec = &resolved_spec;
     let hooks = CompiledHookSet::compile(&spec.hooks)?;
     std::fs::create_dir_all(out_dir)?;
 
@@ -1022,7 +1103,7 @@ pub fn export_case(
     if opts.target == ExportTarget::Stl {
         let stl_path = out_dir.join(format!("{slug}.stl"));
         bound.export_tagged_stl(&stl_path)?;
-        record_written_path(&mut artifacts, "stl", &stl_path)?;
+        record_written_path(&mut artifacts, ArtifactKind::Stl, &stl_path)?;
         return Ok(ExportReport {
             ok: true,
             case_name: spec.name.clone(),
@@ -1048,7 +1129,7 @@ pub fn export_case(
         } => {
             let paths = bundle.write_to_dir(out_dir)?;
             for p in paths {
-                record_written_path(&mut artifacts, "fallback", &p)?;
+                record_written_path(&mut artifacts, ArtifactKind::Fallback, &p)?;
             }
             return Ok(ExportReport {
                 ok: false,
@@ -1057,7 +1138,7 @@ pub fn export_case(
                 variant: opts.variant,
                 out_dir: out_dir.display().to_string(),
                 mesh: Some(MeshReportSummary {
-                    status: "fallback".into(),
+                    status: MeshReportStatus::Fallback,
                     mesher_kind: None,
                     quality,
                     fallback_reason: Some(reason),
@@ -1075,7 +1156,7 @@ pub fn export_case(
     if want_stl {
         let stl_path = out_dir.join(format!("{slug}.stl"));
         bound.export_tagged_stl(&stl_path)?;
-        record_written_path(&mut artifacts, "stl", &stl_path)?;
+        record_written_path(&mut artifacts, ArtifactKind::Stl, &stl_path)?;
     }
 
     if want_fluent {
@@ -1105,7 +1186,7 @@ pub fn export_case(
         let of_case = export_openfoam_case(spec, &bound, &mesh, &hooks, opts.variant)?;
         let paths = of_case.write_to_dir(&of_dir)?;
         for p in paths {
-            record_written_path(&mut artifacts, "openfoam_file", &p)?;
+            record_written_path(&mut artifacts, ArtifactKind::OpenfoamFile, &p)?;
         }
     }
 
@@ -1116,7 +1197,7 @@ pub fn export_case(
         variant: opts.variant,
         out_dir: out_dir.display().to_string(),
         mesh: Some(MeshReportSummary {
-            status: "ready".into(),
+            status: MeshReportStatus::Ready,
             mesher_kind: Some(mesher_kind),
             quality: Some(quality),
             fallback_reason: None,
@@ -1166,11 +1247,36 @@ pub struct ExternalSeriesSummary {
     pub max_y: f64,
 }
 
+/// Comparison pairing mode reported by [`compare_inputs`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompareMode {
+    Runs,
+    Series,
+    RunVsExternal,
+}
+
+impl CompareMode {
+    /// Canonical `snake_case` wire string.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Runs => "runs",
+            Self::Series => "series",
+            Self::RunVsExternal => "run_vs_external",
+        }
+    }
+}
+
+impl std::fmt::Display for CompareMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Structured comparison report produced by [`compare_inputs`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CompareReport {
-    /// `"runs"`, `"series"`, or `"run_vs_external"`.
-    pub mode: String,
+    pub mode: CompareMode,
     pub summary: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_comparison: Option<VariantComparison>,
@@ -1558,7 +1664,7 @@ pub fn compare_inputs(
                 chart_png_written = Some(path.display().to_string());
             }
             Ok(CompareReport {
-                mode: "runs".into(),
+                mode: CompareMode::Runs,
                 summary,
                 run_comparison: Some(cmp),
                 series_delta: None,
@@ -1602,7 +1708,7 @@ pub fn compare_inputs(
                 chart_png_written = Some(path.display().to_string());
             }
             Ok(CompareReport {
-                mode: "series".into(),
+                mode: CompareMode::Series,
                 summary,
                 run_comparison: None,
                 series_delta: Some(delta),
@@ -1674,7 +1780,7 @@ fn finalize_run_vs_external(
         chart_png_written = Some(path.display().to_string());
     }
     Ok(CompareReport {
-        mode: "run_vs_external".into(),
+        mode: CompareMode::RunVsExternal,
         summary,
         run_comparison: Some(cmp),
         series_delta: None,

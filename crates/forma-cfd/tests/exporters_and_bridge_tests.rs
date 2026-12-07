@@ -676,7 +676,7 @@ fn bridge_dry_run_builds_deterministic_docker_openfoam_and_ssh_fluent_plans() {
     let step = &of_res.plan.steps[0];
     assert_eq!(step.program, "docker");
     assert!(step.shell_preview.contains("docker run --rm -v"));
-    assert!(step.shell_preview.contains("openfoam/"));
+    assert!(step.shell_preview.contains("opencfd/openfoam-default:2406"));
     assert!(step.shell_preview.contains("checkMesh"));
     assert!(step.shell_preview.contains("decomposePar"));
     assert!(step.shell_preview.contains("mpirun"));

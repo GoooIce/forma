@@ -1,11 +1,19 @@
 //! Declarative TOML/JSON `CaseSpec` schema and physical/structural validation.
 
 use crate::error::{CfdError, Result};
-use crate::toml_lite::from_toml_str;
+use crate::patches::BoundGeometry;
+use crate::physics_hook::CompiledHook;
+use crate::presets::{
+    expand_profile_shorthand, fluid_preset, fluid_preset_names, resolve_parabolic_hook_for_patch,
+    try_parse_uniform, ExpandedProfile, PARAM_U_AVG,
+};
+use crate::toml_lite::parse_toml;
 use forma_core::Unit;
 use forma_lang::Dialect;
+use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::path::Path;
 
 /// Model coordinate unit declared on a `CaseSpec`.
@@ -390,10 +398,60 @@ pub struct ChartSpec {
     pub height: usize,
 }
 
-/// Self-contained CFD `Case Spec` pairing geometry, Boundary Patches, physical
-/// properties, dual-variant Physics Hooks, meshing/solver controls, and charts.
+/// Configuration for 3-level Roache `Grid Convergence Index (GCI)` checks.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct GciConfig {
+    /// Linear mesh refinement ratio `r` between successive grids (`> 1.0`, default `1.5`).
+    #[serde(default = "default_gci_refinement_ratio")]
+    pub refinement_ratio: f64,
+    /// Number of refinement levels (`>= 3`, default `3`).
+    #[serde(default = "default_gci_levels")]
+    pub levels: usize,
+    /// Target fine-grid discretization uncertainty threshold in percent (default `5.0`).
+    #[serde(default = "default_gci_target_pct")]
+    pub target_gci_pct: f64,
+}
+
+impl Default for GciConfig {
+    fn default() -> Self {
+        Self {
+            refinement_ratio: default_gci_refinement_ratio(),
+            levels: default_gci_levels(),
+            target_gci_pct: default_gci_target_pct(),
+        }
+    }
+}
+
+/// Configuration for single-turn `Parametric Sweep` execution over `Forma-Pipe` geometry
+/// scalars, `Boundary Patch` values, or `Physics Hook` parameters.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SweepConfig {
+    /// Parameter name -> list of finite sweep values (Cartesian product across entries).
+    #[serde(default)]
+    pub params: BTreeMap<String, Vec<f64>>,
+    /// Safety cap on total sweep points executed in one turn (default `16`).
+    #[serde(default = "default_sweep_max_points")]
+    pub max_points: usize,
+    /// Render SVG/PNG parametric trend charts when `out_dir` is provided (default `true`).
+    #[serde(default = "default_true")]
+    pub chart: bool,
+}
+
+impl Default for SweepConfig {
+    fn default() -> Self {
+        Self {
+            params: BTreeMap::new(),
+            max_points: default_sweep_max_points(),
+            chart: true,
+        }
+    }
+}
+
+/// Self-contained CFD `Case Spec` pairing geometry, Boundary Patches, physical
+/// properties, dual-variant Physics Hooks, meshing/solver controls, and charts.
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct CaseSpec {
     #[serde(default = "default_case_name")]
     pub name: String,
@@ -416,6 +474,672 @@ pub struct CaseSpec {
     pub export: ExportConfig,
     #[serde(default)]
     pub charts: Vec<ChartSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gci: Option<GciConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sweep: Option<SweepConfig>,
+}
+
+// ============================================================================
+// Backward-compatible v1 + minimalist v2 raw deserialization layer
+// ============================================================================
+
+#[derive(Debug)]
+enum RawGeometryInput {
+    InlineScript(String),
+    Table(GeometrySpec),
+}
+
+impl<'de> Deserialize<'de> for RawGeometryInput {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct GeometryVisitor;
+
+        impl<'de> Visitor<'de> for GeometryVisitor {
+            type Value = RawGeometryInput;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a Forma-Pipe geometry script string or a [geometry] table")
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
+                Ok(RawGeometryInput::InlineScript(v.to_string()))
+            }
+
+            fn visit_string<E: de::Error>(self, v: String) -> std::result::Result<Self::Value, E> {
+                Ok(RawGeometryInput::InlineScript(v))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                GeometrySpec::deserialize(de::value::MapAccessDeserializer::new(map))
+                    .map(RawGeometryInput::Table)
+            }
+        }
+
+        deserializer.deserialize_any(GeometryVisitor)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawFluidTable {
+    #[serde(default)]
+    preset: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default, alias = "rho")]
+    density: Option<f64>,
+    #[serde(default, alias = "mu", alias = "dynamic_viscosity")]
+    viscosity: Option<f64>,
+    #[serde(default, alias = "cp")]
+    specific_heat: Option<f64>,
+    #[serde(default, alias = "k")]
+    thermal_conductivity: Option<f64>,
+    #[serde(default, alias = "t_ref")]
+    reference_temperature: Option<f64>,
+    #[serde(default, alias = "p_ref")]
+    reference_pressure: Option<f64>,
+}
+
+#[derive(Debug)]
+enum RawFluidInput {
+    PresetName(String),
+    Table(RawFluidTable),
+}
+
+impl<'de> Deserialize<'de> for RawFluidInput {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct FluidVisitor;
+
+        impl<'de> Visitor<'de> for FluidVisitor {
+            type Value = RawFluidInput;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(
+                    "a Fluid Preset name (\"water\", \"air\", \"glycol50\", \"oil\") or a [fluid] table",
+                )
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
+                Ok(RawFluidInput::PresetName(v.to_string()))
+            }
+
+            fn visit_string<E: de::Error>(self, v: String) -> std::result::Result<Self::Value, E> {
+                Ok(RawFluidInput::PresetName(v))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                RawFluidTable::deserialize(de::value::MapAccessDeserializer::new(map))
+                    .map(RawFluidInput::Table)
+            }
+        }
+
+        deserializer.deserialize_any(FluidVisitor)
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawThermalSpec {
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    initial_temperature: Option<f64>,
+    #[serde(default, alias = "q_dot")]
+    volumetric_heat_source: Option<f64>,
+}
+
+#[derive(Debug, Clone)]
+enum RawBcVelocity {
+    Scalar(f64),
+    Vector([f64; 3]),
+    Expr(String),
+}
+
+impl<'de> Deserialize<'de> for RawBcVelocity {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct VelVisitor;
+
+        impl<'de> Visitor<'de> for VelVisitor {
+            type Value = RawBcVelocity;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(
+                    "a scalar speed, a 3D velocity vector [ux, uy, uz], or a profile string (e.g. \"parabolic(0.015)\")",
+                )
+            }
+
+            fn visit_f64<E: de::Error>(self, v: f64) -> std::result::Result<Self::Value, E> {
+                Ok(RawBcVelocity::Scalar(v))
+            }
+
+            fn visit_i64<E: de::Error>(self, v: i64) -> std::result::Result<Self::Value, E> {
+                Ok(RawBcVelocity::Scalar(v as f64))
+            }
+
+            fn visit_u64<E: de::Error>(self, v: u64) -> std::result::Result<Self::Value, E> {
+                Ok(RawBcVelocity::Scalar(v as f64))
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
+                Ok(RawBcVelocity::Expr(v.to_string()))
+            }
+
+            fn visit_string<E: de::Error>(self, v: String) -> std::result::Result<Self::Value, E> {
+                Ok(RawBcVelocity::Expr(v))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(
+                self,
+                seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                <[f64; 3]>::deserialize(de::value::SeqAccessDeserializer::new(seq))
+                    .map(RawBcVelocity::Vector)
+            }
+        }
+
+        deserializer.deserialize_any(VelVisitor)
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawBcEntry {
+    #[serde(default)]
+    kind: Option<PatchKind>,
+    #[serde(default)]
+    tag: Option<String>,
+    #[serde(default)]
+    selector: Option<String>,
+    #[serde(default)]
+    u: Option<RawBcVelocity>,
+    #[serde(default)]
+    u_variant: Option<RawBcVelocity>,
+    #[serde(default)]
+    velocity: Option<[f64; 3]>,
+    #[serde(default)]
+    velocity_magnitude: Option<f64>,
+    #[serde(default, alias = "p")]
+    pressure: Option<f64>,
+    #[serde(default, alias = "T", alias = "temp")]
+    temperature: Option<f64>,
+    #[serde(default, alias = "q")]
+    heat_flux: Option<f64>,
+    #[serde(default)]
+    slip: bool,
+    #[serde(default)]
+    hook: Option<String>,
+}
+
+#[derive(Debug, Default)]
+enum RawChartsInput {
+    #[default]
+    Empty,
+    Auto,
+    Explicit(Vec<ChartSpec>),
+}
+
+impl<'de> Deserialize<'de> for RawChartsInput {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct ChartsVisitor;
+
+        impl<'de> Visitor<'de> for ChartsVisitor {
+            type Value = RawChartsInput;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("\"auto\" or an array of [[charts]] entries")
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
+                if v.trim().eq_ignore_ascii_case("auto") {
+                    Ok(RawChartsInput::Auto)
+                } else {
+                    Err(E::custom(format!(
+                        "invalid charts value '{v}' (hint: use charts = \"auto\" or [[charts]] entries)"
+                    )))
+                }
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(
+                self,
+                seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                Vec::<ChartSpec>::deserialize(de::value::SeqAccessDeserializer::new(seq))
+                    .map(RawChartsInput::Explicit)
+            }
+        }
+
+        deserializer.deserialize_any(ChartsVisitor)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCaseSpec {
+    #[serde(default = "default_case_name")]
+    name: String,
+    #[serde(default)]
+    unit: LengthUnit,
+    #[serde(default = "default_wall_patch")]
+    default_wall_patch: String,
+    geometry: RawGeometryInput,
+    fluid: RawFluidInput,
+    #[serde(default)]
+    thermal: Option<RawThermalSpec>,
+    #[serde(default)]
+    patches: Vec<BoundaryPatchSpec>,
+    #[serde(default)]
+    bc: BTreeMap<String, RawBcEntry>,
+    #[serde(default)]
+    hooks: Vec<PhysicsHookSpec>,
+    #[serde(default)]
+    mesh: MeshConfig,
+    #[serde(default)]
+    solver: SolverConfig,
+    #[serde(default)]
+    export: ExportConfig,
+    #[serde(default)]
+    charts: RawChartsInput,
+    #[serde(default)]
+    gci: Option<GciConfig>,
+    #[serde(default)]
+    sweep: Option<SweepConfig>,
+}
+
+impl<'de> Deserialize<'de> for CaseSpec {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let raw = RawCaseSpec::deserialize(deserializer)?;
+        normalize_raw_case_spec(raw).map_err(de::Error::custom)
+    }
+}
+
+fn infer_patch_kind_from_name(name: &str) -> PatchKind {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.starts_with("inlet") {
+        PatchKind::Inlet
+    } else if lower.starts_with("outlet") {
+        PatchKind::Outlet
+    } else if lower.starts_with("sym") {
+        PatchKind::Symmetry
+    } else {
+        PatchKind::Wall
+    }
+}
+
+fn unknown_fluid_preset_error(name: &str) -> CfdError {
+    CfdError::InvalidCaseSpec(format!(
+        "unknown fluid preset '{name}' (hint: valid presets are {}; or declare [fluid] with density and viscosity)",
+        fluid_preset_names().join(", ")
+    ))
+}
+
+fn resolve_raw_fluid(raw: RawFluidInput) -> Result<FluidSpec> {
+    match raw {
+        RawFluidInput::PresetName(preset_name) => fluid_preset(&preset_name)
+            .map(|p| p.to_fluid_spec())
+            .ok_or_else(|| unknown_fluid_preset_error(&preset_name)),
+        RawFluidInput::Table(tbl) => {
+            if let Some(ref preset_name) = tbl.preset {
+                let mut spec = fluid_preset(preset_name)
+                    .map(|p| p.to_fluid_spec())
+                    .ok_or_else(|| unknown_fluid_preset_error(preset_name))?;
+                if let Some(name) = tbl.name {
+                    spec.name = name;
+                }
+                if let Some(rho) = tbl.density {
+                    spec.density = rho;
+                }
+                if let Some(mu) = tbl.viscosity {
+                    spec.viscosity = mu;
+                }
+                if let Some(cp) = tbl.specific_heat {
+                    spec.specific_heat = cp;
+                }
+                if let Some(k) = tbl.thermal_conductivity {
+                    spec.thermal_conductivity = k;
+                }
+                if let Some(t_ref) = tbl.reference_temperature {
+                    spec.reference_temperature = t_ref;
+                }
+                if let Some(p_ref) = tbl.reference_pressure {
+                    spec.reference_pressure = p_ref;
+                }
+                Ok(spec)
+            } else {
+                let density = tbl.density.ok_or_else(|| {
+                    CfdError::InvalidCaseSpec(format!(
+                        "[fluid] requires 'density' and 'viscosity' (hint: or use a built-in Fluid Preset like fluid = \"water\"; valid presets: {})",
+                        fluid_preset_names().join(", ")
+                    ))
+                })?;
+                let viscosity = tbl.viscosity.ok_or_else(|| {
+                    CfdError::InvalidCaseSpec(format!(
+                        "[fluid] requires 'density' and 'viscosity' (hint: or use a built-in Fluid Preset like fluid = \"water\"; valid presets: {})",
+                        fluid_preset_names().join(", ")
+                    ))
+                })?;
+                Ok(FluidSpec {
+                    name: tbl.name.unwrap_or_else(default_fluid_name),
+                    density,
+                    viscosity,
+                    specific_heat: tbl.specific_heat.unwrap_or_else(default_cp),
+                    thermal_conductivity: tbl.thermal_conductivity.unwrap_or_else(default_k),
+                    reference_temperature: tbl.reference_temperature.unwrap_or_else(default_t_ref),
+                    reference_pressure: tbl.reference_pressure.unwrap_or(0.0),
+                })
+            }
+        }
+    }
+}
+
+fn expand_bc_velocity_for_hook(
+    patch_name: &str,
+    field_label: &str,
+    val: RawBcVelocity,
+) -> Result<ExpandedProfile> {
+    match val {
+        RawBcVelocity::Scalar(v) => {
+            if !v.is_finite() || v < 0.0 {
+                return Err(CfdError::InvalidCaseSpec(format!(
+                    "bc.{patch_name}.{field_label} must be finite and >= 0, got {v}"
+                )));
+            }
+            let mut params = BTreeMap::new();
+            params.insert(PARAM_U_AVG.to_string(), v);
+            Ok(ExpandedProfile {
+                expression: PARAM_U_AVG.to_string(),
+                params,
+                geometry_hint: None,
+            })
+        }
+        RawBcVelocity::Expr(expr) => expand_profile_shorthand(&expr),
+        RawBcVelocity::Vector(_) => Err(CfdError::InvalidCaseSpec(format!(
+            "bc.{patch_name}.{field_label} cannot use a 3D vector in a dual-variant velocity shorthand (hint: use scalar speed, \"parabolic(...)\", \"uniform(...)\", or declare [[hooks]] with field = \"velocity_x\")"
+        ))),
+    }
+}
+
+fn allocate_unique_hook_name(base: &str, existing: &[PhysicsHookSpec]) -> String {
+    let candidate = format!("bc_{}_vel", crate::sanitize_slug(base));
+    if !existing.iter().any(|h| h.name == candidate) {
+        return candidate;
+    }
+    let mut suffix = 1usize;
+    loop {
+        let numbered = format!("{candidate}_{suffix}");
+        if !existing.iter().any(|h| h.name == numbered) {
+            return numbered;
+        }
+        suffix += 1;
+    }
+}
+
+fn synthesize_bc_velocity_hook(
+    patch_name: &str,
+    base: ExpandedProfile,
+    var: Option<ExpandedProfile>,
+    hooks: &mut Vec<PhysicsHookSpec>,
+) -> String {
+    let hook_name = allocate_unique_hook_name(patch_name, hooks);
+    let mut params = base.params;
+    let mut variant_params = BTreeMap::new();
+    let variant = if let Some(v) = var {
+        for (k, val) in v.params {
+            if let Some(&existing) = params.get(&k) {
+                if (existing - val).abs() > 0.0 {
+                    variant_params.insert(k, val);
+                }
+            } else {
+                params.insert(k, val);
+            }
+        }
+        if v.expression != base.expression || variant_params.is_empty() {
+            Some(v.expression)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    hooks.push(PhysicsHookSpec {
+        name: hook_name.clone(),
+        target: HookTarget::BoundaryProfile,
+        field: HookField::Velocity,
+        patch: Some(patch_name.to_string()),
+        baseline: base.expression,
+        variant,
+        params,
+        variant_params,
+        fluent_udf_name: None,
+    });
+    hook_name
+}
+
+fn normalize_bc_entries(
+    bc: BTreeMap<String, RawBcEntry>,
+    patches: &mut Vec<BoundaryPatchSpec>,
+    hooks: &mut Vec<PhysicsHookSpec>,
+) -> Result<()> {
+    for (name, entry) in bc {
+        let kind = entry
+            .kind
+            .unwrap_or_else(|| infer_patch_kind_from_name(&name));
+
+        if entry.u.is_some() && (entry.velocity.is_some() || entry.velocity_magnitude.is_some()) {
+            return Err(CfdError::InvalidCaseSpec(format!(
+                "bc.{name} cannot specify 'u' together with 'velocity' or 'velocity_magnitude'"
+            )));
+        }
+
+        let mut velocity = entry.velocity;
+        let mut velocity_magnitude = entry.velocity_magnitude;
+        let mut hook = entry.hook;
+
+        if let Some(u_var) = entry.u_variant {
+            if hook.is_some() {
+                return Err(CfdError::InvalidCaseSpec(format!(
+                    "bc.{name} cannot specify both 'u_variant' and an explicit 'hook'"
+                )));
+            }
+            let base_vel = match (entry.u, velocity.take(), velocity_magnitude.take()) {
+                (Some(u), None, None) => u,
+                (None, None, Some(vm)) => RawBcVelocity::Scalar(vm),
+                (None, Some(v), None) => RawBcVelocity::Vector(v),
+                _ => {
+                    return Err(CfdError::InvalidCaseSpec(format!(
+                        "bc.{name}.u_variant requires a baseline velocity 'u' (hint: e.g. u = \"uniform(0.015)\" and u_variant = \"parabolic(0.015)\")"
+                    )));
+                }
+            };
+            let base_exp = expand_bc_velocity_for_hook(&name, "u", base_vel)?;
+            let var_exp = expand_bc_velocity_for_hook(&name, "u_variant", u_var)?;
+            hook = Some(synthesize_bc_velocity_hook(&name, base_exp, Some(var_exp), hooks));
+        } else if let Some(u_val) = entry.u {
+            match u_val {
+                RawBcVelocity::Scalar(v) => {
+                    if kind == PatchKind::Wall {
+                        return Err(CfdError::InvalidCaseSpec(format!(
+                            "moving wall patch '{name}' requires a 3D velocity vector u = [ux, uy, uz], not scalar {v} (hint: e.g. u = [{v}, 0.0, 0.0])"
+                        )));
+                    }
+                    velocity_magnitude = Some(v);
+                }
+                RawBcVelocity::Vector(v) => {
+                    velocity = Some(v);
+                }
+                RawBcVelocity::Expr(expr) => {
+                    if hook.is_some() {
+                        return Err(CfdError::InvalidCaseSpec(format!(
+                            "bc.{name} cannot combine an inline velocity profile string 'u' with an explicit 'hook'"
+                        )));
+                    }
+                    if kind == PatchKind::Inlet {
+                        if let Some(u_res) = try_parse_uniform(&expr) {
+                            velocity_magnitude = Some(u_res?);
+                        } else {
+                            let exp = expand_profile_shorthand(&expr)?;
+                            hook = Some(synthesize_bc_velocity_hook(&name, exp, None, hooks));
+                        }
+                    } else {
+                        let exp = expand_profile_shorthand(&expr)?;
+                        hook = Some(synthesize_bc_velocity_hook(&name, exp, None, hooks));
+                    }
+                }
+            }
+        }
+
+        patches.push(BoundaryPatchSpec {
+            name,
+            kind,
+            tag: entry.tag,
+            selector: entry.selector,
+            velocity,
+            velocity_magnitude,
+            pressure: entry.pressure,
+            temperature: entry.temperature,
+            heat_flux: entry.heat_flux,
+            slip: entry.slip,
+            hook,
+        });
+    }
+    Ok(())
+}
+
+fn has_thermal_declarations(
+    thermal: &ThermalSpec,
+    patches: &[BoundaryPatchSpec],
+    hooks: &[PhysicsHookSpec],
+) -> bool {
+    thermal.volumetric_heat_source.is_some()
+        || patches
+            .iter()
+            .any(|p| p.temperature.is_some() || p.heat_flux.is_some())
+        || hooks.iter().any(|h| {
+            h.target == HookTarget::WallHeatFlux
+                || matches!(
+                    h.field,
+                    HookField::Temperature
+                        | HookField::HeatSource
+                        | HookField::HeatFlux
+                        | HookField::ThermalConductivity
+                )
+        })
+}
+
+fn build_auto_charts(thermal_active: bool, has_variant: bool) -> Vec<ChartSpec> {
+    let mut charts = vec![
+        ChartSpec {
+            kind: ChartKind::Residuals,
+            name: "residuals".into(),
+            format: ChartFormat::Both,
+            field: None,
+            plane: None,
+            offset: None,
+            width: default_chart_width(),
+            height: default_chart_height(),
+        },
+        ChartSpec {
+            kind: ChartKind::Slice,
+            name: "midplane_vel".into(),
+            format: ChartFormat::Both,
+            field: Some("|U|".into()),
+            plane: Some(SlicePlane::Xy),
+            offset: None,
+            width: default_chart_width(),
+            height: default_chart_height(),
+        },
+    ];
+    if thermal_active {
+        charts.push(ChartSpec {
+            kind: ChartKind::Slice,
+            name: "midplane_temp".into(),
+            format: ChartFormat::Both,
+            field: Some("T".into()),
+            plane: Some(SlicePlane::Xy),
+            offset: None,
+            width: default_chart_width(),
+            height: default_chart_height(),
+        });
+    }
+    if has_variant {
+        charts.push(ChartSpec {
+            kind: ChartKind::Comparison,
+            name: "ab_metrics".into(),
+            format: ChartFormat::Both,
+            field: None,
+            plane: None,
+            offset: None,
+            width: default_chart_width(),
+            height: default_chart_height(),
+        });
+    }
+    charts
+}
+
+fn normalize_raw_case_spec(raw: RawCaseSpec) -> Result<CaseSpec> {
+    let geometry = match raw.geometry {
+        RawGeometryInput::InlineScript(script) => GeometrySpec {
+            script: Some(script),
+            script_file: None,
+            stl_file: None,
+            dialect: ScriptDialect::Pipe,
+            part: None,
+        },
+        RawGeometryInput::Table(g) => g,
+    };
+
+    let fluid = resolve_raw_fluid(raw.fluid)?;
+    let mut patches = raw.patches;
+    let mut hooks = raw.hooks;
+    normalize_bc_entries(raw.bc, &mut patches, &mut hooks)?;
+
+    let raw_thermal = raw.thermal.unwrap_or_default();
+    let mut thermal = ThermalSpec {
+        enabled: raw_thermal.enabled.unwrap_or(false),
+        initial_temperature: raw_thermal
+            .initial_temperature
+            .unwrap_or(fluid.reference_temperature),
+        volumetric_heat_source: raw_thermal.volumetric_heat_source,
+    };
+    if raw_thermal.enabled.is_none() && has_thermal_declarations(&thermal, &patches, &hooks) {
+        thermal.enabled = true;
+    }
+
+    let thermal_active =
+        thermal.enabled || has_thermal_declarations(&thermal, &patches, &hooks);
+    let has_variant = raw
+        .solver
+        .run_variant
+        .unwrap_or_else(|| hooks.iter().any(PhysicsHookSpec::has_variant));
+
+    let charts = match raw.charts {
+        RawChartsInput::Empty => Vec::new(),
+        RawChartsInput::Auto => build_auto_charts(thermal_active, has_variant),
+        RawChartsInput::Explicit(v) => v,
+    };
+
+    Ok(CaseSpec {
+        name: raw.name,
+        unit: raw.unit,
+        default_wall_patch: raw.default_wall_patch,
+        geometry,
+        fluid,
+        thermal,
+        patches,
+        hooks,
+        mesh: raw.mesh,
+        solver: raw.solver,
+        export: raw.export,
+        charts,
+        gci: raw.gci,
+        sweep: raw.sweep,
+    })
 }
 
 fn default_case_name() -> String {
@@ -478,12 +1202,34 @@ fn default_chart_width() -> usize {
 fn default_chart_height() -> usize {
     500
 }
+fn default_gci_refinement_ratio() -> f64 {
+    1.5
+}
+fn default_gci_levels() -> usize {
+    3
+}
+fn default_gci_target_pct() -> f64 {
+    5.0
+}
+fn default_sweep_max_points() -> usize {
+    16
+}
 
 fn is_valid_identifier(name: &str) -> bool {
     !name.is_empty()
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn is_valid_sweep_key(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('.')
+        && !name.ends_with('.')
+        && !name.contains("..")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
 fn check_positive(val: f64, label: &str) -> Result<()> {
@@ -516,16 +1262,35 @@ fn check_relaxation(val: f64, label: &str) -> Result<()> {
 impl CaseSpec {
     /// Parse and validate a `CaseSpec` from TOML text.
     pub fn from_toml_str(input: &str) -> Result<Self> {
-        let spec: Self = from_toml_str(input)?;
+        let val = parse_toml(input)?;
+        let raw: RawCaseSpec = serde_json::from_value(val).map_err(CfdError::JsonParse)?;
+        let spec = normalize_raw_case_spec(raw)?;
         spec.validate()?;
         Ok(spec)
     }
 
     /// Parse and validate a `CaseSpec` from JSON text.
     pub fn from_json_str(input: &str) -> Result<Self> {
-        let spec: Self = serde_json::from_str(input)?;
+        let raw: RawCaseSpec = serde_json::from_str(input)?;
+        let spec = normalize_raw_case_spec(raw)?;
         spec.validate()?;
         Ok(spec)
+    }
+
+    /// Specialize any geometry-dependent profile shorthands (such as `parabolic(u_avg)`)
+    /// using the resolved `Boundary Patch` orientations, centroids, shapes, and extents.
+    ///
+    /// Idempotent: specs without unresolved shorthands are returned unchanged.
+    pub fn resolve_for_geometry(&self, bound: &BoundGeometry) -> Self {
+        let mut resolved = self.clone();
+        for hook in &mut resolved.hooks {
+            if let Some(ref patch_name) = hook.patch {
+                if let Some(bp) = bound.patch_by_name(patch_name) {
+                    resolve_parabolic_hook_for_patch(hook, bp, &bound.mesh);
+                }
+            }
+        }
+        resolved
     }
 
     /// Auto-detect JSON (`{...}`) vs TOML, parse, and validate.
@@ -585,7 +1350,7 @@ impl CaseSpec {
         }
         if sources != 1 {
             return Err(CfdError::InvalidCaseSpec(format!(
-                "geometry must specify exactly one of 'script', 'script_file', or 'stl_file' (found {sources})"
+                "geometry must specify exactly one of 'script', 'script_file', or 'stl_file' (found {sources}) (hint: set geometry = '''...''' or [geometry] script = '''...''')"
             )));
         }
 
@@ -627,15 +1392,20 @@ impl CaseSpec {
             }
         }
 
-        // Boundary Patches.
-        if self.patches.is_empty() {
-            return Err(CfdError::InvalidCaseSpec(
-                "at least one inlet and one outlet Boundary Patch must be declared".into(),
-            ));
-        }
+        // Boundary Patches (open inlet+outlet OR enclosed moving-wall / momentum-source cavity).
         let mut patch_names: BTreeSet<&str> = BTreeSet::new();
         let mut has_inlet = false;
         let mut has_outlet = false;
+        let mut has_moving_wall = false;
+        let has_momentum_source = self.hooks.iter().any(|h| {
+            h.target == HookTarget::VolumetricSource
+                && matches!(
+                    h.field,
+                    HookField::MomentumSourceX
+                        | HookField::MomentumSourceY
+                        | HookField::MomentumSourceZ
+                )
+        });
 
         for p in &self.patches {
             if !is_valid_identifier(&p.name) {
@@ -660,6 +1430,24 @@ impl CaseSpec {
                 for (axis, comp) in ['x', 'y', 'z'].into_iter().zip(v) {
                     check_finite(comp, &format!("patch '{}'.velocity.{axis}", p.name))?;
                 }
+                if p.kind == PatchKind::Wall && (v[0] * v[0] + v[1] * v[1] + v[2] * v[2] > 0.0) {
+                    has_moving_wall = true;
+                }
+            }
+            if p.kind == PatchKind::Wall
+                && self.hooks.iter().any(|h| {
+                    h.target == HookTarget::BoundaryProfile
+                        && h.patch.as_deref() == Some(p.name.as_str())
+                        && matches!(
+                            h.field,
+                            HookField::Velocity
+                                | HookField::VelocityX
+                                | HookField::VelocityY
+                                | HookField::VelocityZ
+                        )
+                })
+            {
+                has_moving_wall = true;
             }
             if let Some(vmag) = p.velocity_magnitude {
                 if !vmag.is_finite() || vmag < 0.0 {
@@ -710,7 +1498,7 @@ impl CaseSpec {
                     && !targeted_by_hook
                 {
                     return Err(CfdError::InvalidCaseSpec(format!(
-                        "inlet patch '{}' must specify velocity, velocity_magnitude, pressure, or a Physics Hook",
+                        "inlet patch '{}' must specify velocity, velocity_magnitude, pressure, or a Physics Hook (hint: add u = 0.01, u = \"parabolic(0.01)\", or p = 10.0)",
                         p.name
                     )));
                 }
@@ -729,14 +1517,19 @@ impl CaseSpec {
             }
         }
 
-        if !has_inlet {
+        if has_inlet && !has_outlet {
             return Err(CfdError::InvalidCaseSpec(
-                "Case Spec must declare at least one 'inlet' Boundary Patch".into(),
+                "Case Spec must declare at least one 'outlet' Boundary Patch (hint: add [bc.outlet] with p = 0.0, or [[patches]] kind = \"outlet\")".into(),
             ));
         }
-        if !has_outlet {
+        if !has_inlet && has_outlet {
             return Err(CfdError::InvalidCaseSpec(
-                "Case Spec must declare at least one 'outlet' Boundary Patch".into(),
+                "Case Spec must declare at least one 'inlet' Boundary Patch (hint: add [bc.inlet] with u = 0.01 or u = \"parabolic(0.01)\", or [[patches]] kind = \"inlet\")".into(),
+            ));
+        }
+        if !has_inlet && !has_outlet && !has_moving_wall && !has_momentum_source {
+            return Err(CfdError::InvalidCaseSpec(
+                "Case Spec must declare an inlet+outlet Boundary Patch pair or an enclosed driving source (hint: add [bc.inlet] + [bc.outlet], a moving wall [bc.lid] u = [1.0, 0.0, 0.0], or a volumetric momentum_source hook)".into(),
             ));
         }
 
@@ -779,6 +1572,11 @@ impl CaseSpec {
                         h.name
                     )));
                 }
+            }
+            if let Err(err) = CompiledHook::compile(h) {
+                return Err(CfdError::InvalidCaseSpec(format!(
+                    "{err} (hint: built-in vars: x,y,z,r,t,T,p,u,v,w,pi; funcs: sqrt,abs,sin,cos,exp,ln,pow,min,max,clamp,if)"
+                )));
             }
         }
 
@@ -874,6 +1672,52 @@ impl CaseSpec {
                     "slice chart '{}' must specify a plane (xy, xz, or yz)",
                     c.name
                 )));
+            }
+        }
+
+        // Optional 3-level Roache GCI config.
+        if let Some(ref gci) = self.gci {
+            if !gci.refinement_ratio.is_finite() || gci.refinement_ratio <= 1.0 {
+                return Err(CfdError::InvalidCaseSpec(format!(
+                    "gci.refinement_ratio must be finite and > 1.0, got {} (hint: recommended >= 1.3, e.g. 1.5)",
+                    gci.refinement_ratio
+                )));
+            }
+            if gci.levels < 3 {
+                return Err(CfdError::InvalidCaseSpec(format!(
+                    "gci.levels must be >= 3 for Richardson extrapolation, got {}",
+                    gci.levels
+                )));
+            }
+            check_positive(gci.target_gci_pct, "gci.target_gci_pct")?;
+        }
+
+        // Optional Parametric Sweep config.
+        if let Some(ref sweep) = self.sweep {
+            if sweep.params.is_empty() {
+                return Err(CfdError::InvalidCaseSpec(
+                    "sweep.params must declare at least one parameter list (hint: e.g. [sweep.params] u_in = [0.01, 0.02, 0.04])".into(),
+                ));
+            }
+            if sweep.max_points == 0 {
+                return Err(CfdError::InvalidCaseSpec(
+                    "sweep.max_points must be >= 1".into(),
+                ));
+            }
+            for (key, values) in &sweep.params {
+                if !is_valid_sweep_key(key) {
+                    return Err(CfdError::InvalidCaseSpec(format!(
+                        "sweep.params key '{key}' must be a valid parameter identifier or dotted path"
+                    )));
+                }
+                if values.is_empty() {
+                    return Err(CfdError::InvalidCaseSpec(format!(
+                        "sweep.params.{key} must contain at least one value"
+                    )));
+                }
+                for &v in values {
+                    check_finite(v, &format!("sweep.params.{key}"))?;
+                }
             }
         }
 
