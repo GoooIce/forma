@@ -432,7 +432,9 @@ pub fn compute_field_errors(
         vol_sum += vc;
         err_l1 += e * vc;
         err_l2_sq += e * e * vc;
-        if e > err_linf {
+        if !e.is_finite() {
+            err_linf = f64::NAN;
+        } else if e > err_linf {
             err_linf = e;
         }
     }
@@ -534,10 +536,14 @@ pub fn compute_nusselt_lmtd(
         || !heated_area_m2.is_finite()
         || !hydraulic_diameter_m.is_finite()
         || !k_w_m_k.is_finite()
+        || !dt1.is_finite()
+        || !dt2.is_finite()
         || heated_area_m2 <= 0.0
         || hydraulic_diameter_m <= 0.0
         || k_w_m_k <= 0.0
-        || dt1 * dt2 <= 0.0
+        || dt1 == 0.0
+        || dt2 == 0.0
+        || dt1.signum() != dt2.signum()
     {
         return f64::NAN;
     }
@@ -548,7 +554,7 @@ pub fn compute_nusselt_lmtd(
         (dt1 - dt2) / ratio.ln()
     };
     let q_avg = total_heat_w / heated_area_m2;
-    compute_nusselt_constant_flux(q_avg, t_bulk_1_k + dt_lm, t_bulk_1_k, hydraulic_diameter_m, k_w_m_k)
+    compute_nusselt_constant_flux(q_avg, dt_lm, 0.0, hydraulic_diameter_m, k_w_m_k)
 }
 
 fn trig_factor(func: &str, var: &str, omega: f64, phase: f64) -> String {
@@ -738,5 +744,63 @@ mod tests {
         let norms = compute_field_errors(&empty_mesh, &[], &exact);
         assert_eq!(norms.n_cells, 0);
         assert!(norms.l2.is_nan());
+    }
+
+    #[test]
+    fn compute_field_errors_propagates_nan_to_linf() {
+        let mesh = VolumeMesh {
+            points: Vec::new(),
+            faces: Vec::new(),
+            owner: Vec::new(),
+            neighbour: Vec::new(),
+            n_cells: 2,
+            cell_kinds: Vec::new(),
+            patches: Vec::new(),
+            cell_volumes: vec![1.0, 1.0],
+            cell_centroids: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+            face_centers: Vec::new(),
+            face_area_vectors: Vec::new(),
+            face_areas: Vec::new(),
+            cell_faces: Vec::new(),
+        };
+        let exact = PolynomialField::default();
+        let norms = compute_field_errors(&mesh, &[0.5, f64::NAN], &exact);
+        assert!(norms.l1.is_nan());
+        assert!(norms.l2.is_nan());
+        assert!(norms.linf.is_nan(), "NaN cell error must propagate to linf, got {}", norms.linf);
+
+        let norms_inf = compute_field_errors(&mesh, &[0.5, f64::INFINITY], &exact);
+        assert!(norms_inf.linf.is_nan(), "Inf cell error must propagate to linf");
+    }
+
+    #[test]
+    fn compute_nusselt_lmtd_guards_non_finite_and_tiny_dt_without_cancellation() {
+        // Non-finite inputs return NaN
+        assert!(compute_nusselt_lmtd(10.0, 1.0, f64::NAN, 300.0, 301.0, 0.02, 0.6).is_nan());
+        assert!(compute_nusselt_lmtd(10.0, 1.0, 350.0, f64::INFINITY, 301.0, 0.02, 0.6).is_nan());
+        // Opposite-sign temperature differences return NaN
+        assert!(compute_nusselt_lmtd(10.0, 1.0, 310.0, 300.0, 320.0, 0.02, 0.6).is_nan());
+        // Subnormal-product tiny dt1=dt2=1e-200 stays NaN via 1e-15 floor without underflow panic
+        assert!(compute_nusselt_lmtd(1e-200, 1.0, 1e-200, 0.0, 0.0, 0.02, 0.6).is_nan());
+
+        // Tiny delta-T (~1e-11 K) relative to ~300 K bulk temp must not suffer catastrophic cancellation
+        let nu_target = NU_PARALLEL_PLATES_CONST_TEMP;
+        let dh = 0.02_f64;
+        let k = 0.6_f64;
+        let tb1 = 300.0_f64;
+        let dt1 = 2.0e-11_f64;
+        let dt2 = 1.0e-11_f64;
+        let tw = tb1 + dt1;
+        let tb2 = tw - dt2;
+        let actual_dt1 = tw - tb1;
+        let actual_dt2 = tw - tb2;
+        let dt_lm = (actual_dt1 - actual_dt2) / (actual_dt1 / actual_dt2).ln();
+        let q_tot = nu_target * k / dh * dt_lm * 0.5;
+        let nu_lm = compute_nusselt_lmtd(q_tot, 0.5, tw, tb1, tb2, dh, k);
+        let rel_err = (nu_lm - nu_target).abs() / nu_target;
+        assert!(
+            rel_err < 1e-8,
+            "tiny-dT LMTD Nu lost precision due to cancellation: got {nu_lm:.12} vs {nu_target:.12} (rel_err={rel_err:.2e})"
+        );
     }
 }

@@ -19,5 +19,5 @@ To keep `forma-cfd` aligned with Forma's minimalist, zero-dependency, agent-firs
 - `forma-cfd` preserves its zero-added-external-crate discipline (`Cargo.lock` remains minimal) and zero impact on core `forma` / `forma.wasm` / `forma-mcp`.
 - Both full `Case Spec` tables and compact Fluid Preset / `[bc.*]` / shorthand syntax must deserialize into the same canonical `CaseSpec` model with strict validation and actionable inline hints.
 - `forma-cfd` exposes a compact `spec` command (~350 tokens) alongside first-class GCI (`--gci`) and Parametric Sweep capabilities in CLI and MCP without exceeding compact tool-schema budgets.
-- `tests/vv_benchmarks.rs` expands to gate the `Screening Solver` on MMS spatial convergence order, 3-level GCI uncertainty, Lid-Driven Cavity ($Re=100$), Thermal Graetz $Nu$, and laminar Backward-Facing Step ($Re=100$) completely offline.
+- `tests/vv_benchmarks.rs` and `tests/vv_extended.rs` expand to gate the `Screening Solver` on MMS spatial convergence order, 3-level GCI uncertainty, Lid-Driven Cavity ($Re=100$), Thermal Graetz $Nu$, and laminar Backward-Facing Step ($Re=100$) completely offline.
 - `export_openfoam` and `export_fluent` remain lean baseline handoff exporters (fixing the `bridge.rs` default image mismatch to match `simpleFoam`), without multi-dialect OpenFOAM abstraction layers.

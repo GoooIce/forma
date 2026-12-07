@@ -338,7 +338,7 @@ q = 25000.0
     // Idempotent second call produces identical spec
     assert_eq!(resolved.resolve_for_geometry(&bound), resolved);
 
-    // Explicit [thermal] enabled = false is respected
+    // Explicit [thermal] enabled = false is authoritative even with T/q declarations & charts = "auto"
     let disabled_thermal = r#"
 geometry = '''
 duct = box(0.2, 0.04, 0.04)
@@ -346,6 +346,7 @@ duct = box(0.2, 0.04, 0.04)
   | tag("outlet", faces="max_x")
 '''
 fluid = "water"
+charts = "auto"
 [thermal]
 enabled = false
 [bc.inlet]
@@ -353,9 +354,61 @@ u = 0.01
 T = 300.0
 [bc.outlet]
 p = 0.0
+[bc.wall]
+q = 10000.0
+[mesh]
+divisions = [6, 4, 4]
 "#;
     let dspec = CaseSpec::from_toml_str(disabled_thermal).expect("explicit thermal=false parses");
     assert!(!dspec.thermal.enabled);
+    assert!(dspec.thermal.explicitly_disabled);
+    assert!(
+        !dspec.thermal_active(),
+        "[thermal] enabled = false must override T/q declarations in thermal_active()"
+    );
+    assert!(
+        !dspec.charts.iter().any(|c| c.name == "midplane_temp"),
+        "charts = \"auto\" must not synthesize midplane_temp when [thermal] enabled = false"
+    );
+    let djson = serde_json::to_string(&dspec).expect("serialize disabled thermal spec");
+    let drt = CaseSpec::from_json_str(&djson).expect("roundtrip disabled thermal spec");
+    assert_eq!(drt, dspec);
+    assert!(!drt.thermal_active());
+
+    let drep = run_case(&dspec, None, &RunOptions::default())
+        .expect("isothermal solve with explicit [thermal] enabled = false");
+    let dbase = drep.baseline.as_ref().expect("baseline summary");
+    assert!(dbase.converged);
+    assert!(
+        dbase.bulk_outlet_temp_k.is_none(),
+        "explicit [thermal] enabled = false must solve isothermally, got T_out={:?}",
+        dbase.bulk_outlet_temp_k
+    );
+    assert!(dbase.max_temp_k.is_none());
+
+    // WallHeatFlux hook alone must activate thermal_active() unless explicitly disabled
+    let whf_hook_toml = r#"
+geometry = '''
+duct = box(0.2, 0.04, 0.04)
+  | tag("inlet", faces="min_x")
+  | tag("outlet", faces="max_x")
+  | tag("heater", faces="min_z")
+'''
+fluid = "water"
+[bc.inlet]
+u = 0.01
+[bc.outlet]
+p = 0.0
+[bc.heater]
+[[hooks]]
+name = "heater_flux"
+target = "wall_heat_flux"
+field = "temperature"
+patch = "heater"
+baseline = "5000.0"
+"#;
+    let whf_spec = CaseSpec::from_toml_str(whf_hook_toml).expect("wall_heat_flux hook parses");
+    assert!(whf_spec.thermal_active());
 }
 
 #[test]
@@ -534,7 +587,17 @@ fn spec_cfd_is_compact_complete_and_contains_valid_minimal_toml_example() {
         "uniform(",
         "charts = \"auto\"",
         "[gci]",
+        "3-level",
+        "refinement_ratio",
+        "target_gci_pct",
         "[sweep]",
+        "bc.<p>.<u|q|T|p>",
+        "fluid.<k>",
+        "hooks.<h>.<p>",
+        "geom.<v>",
+        "name",
+        "field",
+        "patch",
         "x,y,z,r,t,T,p,u,v,w,pi",
         "cfd_run",
         "forma-cfd",
@@ -544,6 +607,10 @@ fn spec_cfd_is_compact_complete_and_contains_valid_minimal_toml_example() {
             "SPEC_CFD missing required documentation token '{needle}'"
         );
     }
+    assert!(
+        !SPEC_CFD.contains("levels=3"),
+        "SPEC_CFD should document 3-level GCI without suggesting configurable levels=3"
+    );
 
     // Extract the embedded TOML example fenced block and assert it parses cleanly!
     let start = SPEC_CFD
@@ -844,4 +911,171 @@ openfoam = true
     assert!(tmp.path.join("charts/ab_metrics.png").is_file());
     assert!(tmp.path.join("openfoam/0/U").is_file());
     assert!(tmp.path.join("openfoam_variant/0/U").is_file());
+}
+
+#[test]
+fn rectangular_parabolic_clamps_both_axes_outside_corner_quadrants() {
+    // 1. Static EXPR_PARABOLIC_RECT (3-arg shorthand) must evaluate to 0.0 when |x| > ha AND |y| > hb.
+    let p3 = expand_profile_shorthand("parabolic(0.02, 0.04, 0.02)").expect("3-arg parabolic");
+    let c3 = CompiledExpr::parse_and_compile(&p3.expression, &p3.params).expect("compile p3");
+    let outside_both = c3.eval(&HookEvalContext::from_position([0.08, 0.05, 0.0]));
+    assert!(
+        outside_both == 0.0,
+        "static rectangular parabolic outside both half-extents must be 0.0, got {outside_both}"
+    );
+    let outside_one = c3.eval(&HookEvalContext::from_position([0.08, 0.0, 0.0]));
+    assert!(outside_one == 0.0);
+
+    // 2. Geometry-resolved rectangular parabolic on an X-normal duct (half_a=0.02, half_b=0.02)
+    // must also evaluate to 0.0 when |y| > 0.02 AND |z| > 0.02.
+    let toml = r#"
+geometry = '''
+duct = box(0.24, 0.04, 0.04)
+  | tag("inlet", faces="min_x")
+  | tag("outlet", faces="max_x")
+'''
+fluid = "water"
+[bc.inlet]
+u = "parabolic(0.02)"
+[bc.outlet]
+p = 0.0
+"#;
+    let spec = CaseSpec::from_toml_str(toml).expect("parse duct");
+    let bound = bind_case_geometry(&spec, None).expect("bind duct");
+    let resolved = spec.resolve_for_geometry(&bound);
+    let hooks = CompiledHookSet::compile(&resolved.hooks).expect("compile resolved");
+    let h = hooks
+        .find_for_patch("inlet", HookField::Velocity)
+        .expect("inlet hook");
+    let corner_val = h.eval(
+        HookVariant::Baseline,
+        &HookEvalContext::from_position([-0.12, 0.04, 0.04]),
+    );
+    assert!(
+        corner_val == 0.0,
+        "resolved rectangular parabolic outside both half-extents must be 0.0, got {corner_val}"
+    );
+}
+
+#[test]
+fn mixed_parabolic_baseline_and_variant_resolve_independently_without_clobbering() {
+    // Case A: baseline explicit radius (0.01) + variant auto geometry extent on a 0.04x0.04 duct (half=0.02)
+    let mixed_auto_duct = r#"
+geometry = '''
+duct = box(0.24, 0.04, 0.04)
+  | tag("inlet", faces="min_x")
+  | tag("outlet", faces="max_x")
+'''
+fluid = "water"
+[bc.inlet]
+u = "parabolic(0.015, 0.01)"
+u_variant = "parabolic(0.02)"
+[bc.outlet]
+p = 0.0
+"#;
+    let spec_a = CaseSpec::from_toml_str(mixed_auto_duct).expect("parse mixed auto duct");
+    let bound_a = bind_case_geometry(&spec_a, None).expect("bind duct");
+    let res_a = spec_a.resolve_for_geometry(&bound_a);
+    let hooks_a = CompiledHookSet::compile(&res_a.hooks).expect("compile mixed auto duct");
+    let h_a = hooks_a
+        .find_for_patch("inlet", HookField::Velocity)
+        .expect("inlet hook");
+
+    // At (y=0.01, z=0): baseline has half=0.01 -> u=0; variant has auto half=0.02 -> u = 2.25 * 0.02 * (1 - 0.25)
+    let y01 = HookEvalContext::from_position([-0.12, 0.01, 0.0]);
+    let center = HookEvalContext::from_position([-0.12, 0.0, 0.0]);
+    assert!((h_a.eval(HookVariant::Baseline, &center) - 2.25 * 0.015).abs() < 1e-12);
+    assert!(
+        h_a.eval(HookVariant::Baseline, &y01).abs() < 1e-12,
+        "baseline must retain explicit half=0.01 (expected 0 at y=0.01, got {})",
+        h_a.eval(HookVariant::Baseline, &y01)
+    );
+    assert!(
+        (h_a.eval(HookVariant::Variant, &y01) - 2.25 * 0.02 * 0.75).abs() < 1e-12,
+        "variant must use auto geometry half=0.02, got {}",
+        h_a.eval(HookVariant::Variant, &y01)
+    );
+
+    // Case A2: same mixed form on a circular pipe (R=0.05): baseline keeps r=0.01, variant gets R=0.05
+    let mixed_auto_pipe = r#"
+geometry = '''
+pipe = cyl(0.05, 0.5, segs=32, axis="x")
+  | tag("inlet", faces="min_x")
+  | tag("outlet", faces="max_x")
+'''
+fluid = "water"
+[bc.inlet]
+u = "parabolic(0.015, 0.01)"
+u_variant = "parabolic(0.02)"
+[bc.outlet]
+p = 0.0
+"#;
+    let spec_p = CaseSpec::from_toml_str(mixed_auto_pipe).expect("parse mixed auto pipe");
+    let bound_p = bind_case_geometry(&spec_p, None).expect("bind pipe");
+    let res_p = spec_p.resolve_for_geometry(&bound_p);
+    let hooks_p = CompiledHookSet::compile(&res_p.hooks).expect("compile mixed auto pipe");
+    let h_p = hooks_p
+        .find_for_patch("inlet", HookField::Velocity)
+        .expect("inlet pipe hook");
+    let r01 = HookEvalContext::from_position([-0.25, 0.01, 0.0]);
+    assert!(
+        h_p.eval(HookVariant::Baseline, &r01).abs() < 1e-12,
+        "pipe baseline must retain r=0.01 (got {})",
+        h_p.eval(HookVariant::Baseline, &r01)
+    );
+    let expected_var_pipe = 2.0 * 0.02 * (1.0 - (0.01_f64 / 0.05).powi(2));
+    assert!(
+        (h_p.eval(HookVariant::Variant, &r01) - expected_var_pipe).abs() < 1e-6,
+        "pipe variant must use auto R=0.05 (expected {expected_var_pipe}, got {})",
+        h_p.eval(HookVariant::Variant, &r01)
+    );
+
+    // Case B: baseline 2-arg radius (0.01) + variant 3-arg rect (0.015, 0.02) on a duct
+    let mixed_rect_duct = r#"
+geometry = '''
+duct = box(0.24, 0.04, 0.04)
+  | tag("inlet", faces="min_x")
+  | tag("outlet", faces="max_x")
+'''
+fluid = "water"
+[bc.inlet]
+u = "parabolic(0.015, 0.01)"
+u_variant = "parabolic(0.02, 0.015, 0.02)"
+[bc.outlet]
+p = 0.0
+"#;
+    let spec_b = CaseSpec::from_toml_str(mixed_rect_duct).expect("parse mixed rect duct");
+    let bound_b = bind_case_geometry(&spec_b, None).expect("bind rect duct");
+    let res_b = spec_b.resolve_for_geometry(&bound_b);
+    let hooks_b = CompiledHookSet::compile(&res_b.hooks).expect("compile mixed rect duct");
+    let h_b = hooks_b
+        .find_for_patch("inlet", HookField::Velocity)
+        .expect("inlet rect hook");
+
+    let pt_y = HookEvalContext::from_position([-0.12, 0.01, 0.0]);
+    let pt_z = HookEvalContext::from_position([-0.12, 0.0, 0.01]);
+    assert!(
+        h_b.eval(HookVariant::Baseline, &pt_y).abs() < 1e-12,
+        "baseline must keep half_a=0.01, got {}",
+        h_b.eval(HookVariant::Baseline, &pt_y)
+    );
+    assert!(
+        h_b.eval(HookVariant::Baseline, &pt_z).abs() < 1e-12,
+        "baseline must keep half_b=0.01, got {}",
+        h_b.eval(HookVariant::Baseline, &pt_z)
+    );
+    let exp_var_y = 2.25 * 0.02 * (1.0 - (0.01_f64 / 0.015).powi(2));
+    let exp_var_z = 2.25 * 0.02 * (1.0 - (0.01_f64 / 0.02).powi(2));
+    assert!(
+        (h_b.eval(HookVariant::Variant, &pt_y) - exp_var_y).abs() < 1e-12,
+        "variant must use half_a=0.015 (expected {exp_var_y}, got {})",
+        h_b.eval(HookVariant::Variant, &pt_y)
+    );
+    assert!(
+        (h_b.eval(HookVariant::Variant, &pt_z) - exp_var_z).abs() < 1e-12,
+        "variant must use half_b=0.02 (expected {exp_var_z}, got {})",
+        h_b.eval(HookVariant::Variant, &pt_z)
+    );
+    // Idempotent second resolve
+    assert_eq!(res_b.resolve_for_geometry(&bound_b), res_b);
 }

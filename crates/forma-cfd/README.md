@@ -4,7 +4,7 @@
   <img src="./assets/readme/hero.svg" width="100%" alt="forma-cfd — Pure-Rust CFD Optional Addon for Forma: one Case Spec to Volume Mesh, sub-second Screening Solver, MPI-safe Fluent UDFs, OpenFOAM cases, and headless SVG/PNG charts">
 </p>
 
-**A pure-Rust, zero-C-FFI CFD `Optional Addon` for [Forma](../../README.md) that turns a ~12-line declarative `Case Spec` into a face-based `Volume Mesh`, sub-second `Screening Solver` results, 3-level Roache `Grid Convergence Index (GCI)`, single-turn `Parametric Sweeps`, MPI-safe ANSYS Fluent UDFs + `.msh`, OpenFOAM `polyMesh` cases, and zero-GPU SVG/PNG charts in one turn.**
+**A pure-Rust, zero-C-FFI CFD `Optional Addon` for [Forma](../../README.md) that turns a ~12-line declarative `Case Spec` into a face-based `Volume Mesh`, sub-second `Screening Solver` results, 3-level Roache `Grid Convergence Index (GCI)`, single-turn `Parametric Sweeps`, MPI-safe ANSYS Fluent UDFs + `.msh`, OpenFOAM cases, and zero-GPU SVG/PNG charts in one turn.**
 
 - **Zero footprint on Forma core:** Excluded from `default-members` in [`Cargo.toml`](../../Cargo.toml) (`0 bytes` on `forma` / `forma.wasm`, `0 tokens` on core `forma-mcp`, `0` added external Cargo dependencies).
 - **Minimalist & agent-first:** Author a complete heated channel in ~12 lines using `Fluid Presets` (`water`, `air`, `glycol50`, `oil`), `[bc.<name>]` shorthands (`parabolic(...)`, `uniform(...)`), `charts = "auto"`, and a ~350-token `forma-cfd spec` zero-shot reference — 100% backward-compatible with full v1 `Case Spec` tables.
@@ -36,16 +36,16 @@ Measured completely offline on the built-in pure-Rust `Screening Solver` (3D col
 
 | Verification / Validation Case | Mesh | Runtime (`--release`) | Primary Accuracy Metric | Conservation | Gate |
 |---|---|---:|---|---|---|
-| **3D Laminar Poiseuille Pipe** ($Re = 100.5$) | 2,880 O-grid hex | `601.9 ms` | $\Delta P$ error **`1.29%`**, $u_{\max}$ error **`0.08%`** | Mass error **`0.0000%`** | `< 5%` |
-| **3D Forced-Convection Heated Duct** ($Re = 531.3$) | 1,280 structured hex | `106.8 ms` | Bulk $\Delta T$ error **`0.004%`** (`5.9885 K` vs `5.9888 K`) | Energy error **`0.0044%`** | `< 1%` / `< 2%` |
-| **Dual-Variant `Physics Hook` A/B** | Structured hex | `115.6 ms` | Distinct `baseline` vs `variant` flow & thermal deltas | `0.006%` / `0.011%` | Fluent UDF `0E/0W` |
-| **High-Re Regime Check** ($Re \approx 9{,}962$) | Structured duct | `< 200 ms` | Emits explicit `Re > 2300` laminar-regime warning | Mass `< 1%` | Auto-warn |
-| **`Manufactured Solution (MMS)` 2D Thermal** ($Pe = 5$) | `8×8 -> 16×16 -> 32×32` | `380 ms` | Observed spatial order **`p = 2.006`** ($L_2 = 5.78 \times 10^{-3}$) | Exact analytic source | `p >= 1.5` |
-| **`Manufactured Solution (MMS)` Viscous Momentum** | `ny = 8 -> 16 -> 32` | `22 ms` | Observed spatial order **`p = 2.042`** ($L_2 = 4.92 \times 10^{-6}$) | Exact analytic source | `p >= 1.5` |
-| **Roache 3-Level `Grid Convergence Index (GCI)`** | Coarse / Medium / Fine | `< 1.0 s` | **`GCI_fine < 1%`** ($\Delta P$, $u_{\max}$, $T_{\text{out}}$ monotonic) | Mass `< 0.01%` | `< 5%` |
-| **Ghia (1982) Lid-Driven Cavity** ($Re = 100$) | `32×32×1` enclosed hex | `302 ms` | **`u_RMSE = 0.0022`**, **`v_RMSE = 0.0038`**; vortex `(0.609, 0.750)` | Enclosed mass `0.0000%` | `< 0.02` RMSE |
-| **Thermal Graetz Parallel Plates** ($Pe_{D_h} = 80$) | `32×1×20` structured hex | `105 ms` / `78 ms` | Const-$q''$ **`Nu = 8.250`** (**`0.18%`**); Const-$T_w$ **`Nu = 7.541`** (**`0.01%`**) | Energy `< 0.05%` | `< 2%` |
-| **Laminar Backward-Facing Step** ($Re_{2h} = 100$, $ER = 2$) | 1,560 structured hex | `639 ms` | Reattachment **`X_r/S = 2.823`** (Armaly/Biswas `~2.92–3.0`) | Mass error **`0.0000%`** | `2.4–3.4` |
+| **3D Laminar Poiseuille Pipe** ($Re = 100.5$) | 2,880 O-grid hex | `632.1 ms` | $\Delta P$ error **`1.29%`**, $u_{\max}$ error **`0.08%`** | Mass error **`0.0000%`** | `< 5%` |
+| **3D Forced-Convection Heated Duct** ($Re = 531.3$) | 1,280 structured hex | `112.2 ms` | Bulk $\Delta T$ error **`0.004%`** (`5.9885 K` vs `5.9888 K`) | Energy error **`0.0000%`** | `E < 1%` / `ΔT < 2%` |
+| **Dual-Variant `Physics Hook` A/B** | 1,024 structured hex | `121.7 ms` | Distinct `baseline` vs `variant` flow & thermal deltas | `0.000%` / `0.000%` | Fluent UDF `0E/0W` |
+| **High-Re Regime Check** ($Re \approx 9{,}962$) | 800 O-grid pipe | `< 200 ms` | Emits explicit `Re > 2300` laminar-regime warning | Mass `< 1%` | Auto-warn |
+| **`Manufactured Solution (MMS)` 2D Thermal** ($Pe = 5$) | `8×8 -> 16×16 -> 32×32` | `380.7 ms` | Observed spatial order **`p = 2.006`** ($L_2 = 5.78 \times 10^{-3}$) | Exact analytic source | `p >= 1.5` |
+| **`Manufactured Solution (MMS)` Viscous Momentum** | `ny = 8 -> 16 -> 32` | `23.6 ms` | Observed spatial order **`p = 2.042`** ($L_2 = 4.92 \times 10^{-6}$) | Exact analytic source | `p >= 1.5` |
+| **Roache 3-Level `Grid Convergence Index (GCI)`** | Coarse / Medium / Fine | `< 1.6 s` (`0.54 s` duct / `1.57 s` pipe) | **`GCI_fine`: `0.04%–4.38%` ($\Delta P$), `0.73%–3.28%` ($u_{\max}$), `0.01%` ($T_{\text{out}}$)** | Mass `< 0.01%` | `GCI_fine < 5%` |
+| **Ghia (1982) Lid-Driven Cavity** ($Re = 100$) | `32×32×1` enclosed hex | `307.0 ms` | **`u_RMSE = 0.0022`**, **`v_RMSE = 0.0038`**; vortex `(0.609, 0.750)` | Enclosed mass `0.0000%` | `< 0.02` RMSE |
+| **Thermal Graetz Parallel Plates** ($Pe_{D_h} = 80$) | `32×1×20` structured hex | `109.1 ms` / `80.5 ms` | Const-$q''$ **`Nu = 8.250`** (**`0.18%`**); Const-$T_w$ **`Nu = 7.541`** (**`0.01%`**), **`Nu_lmtd = 7.327`** (**`2.83%`**) | Energy `< 0.02%` | `< 2%` local / `< 5%` LMTD |
+| **Laminar Backward-Facing Step** ($Re_{2h} = 100$, $ER = 2$) | 1,560 structured hex | `623.1 ms` | Reattachment **`X_r/S = 2.823`** (Armaly/Biswas `~2.92–3.0`) | Mass error **`0.0000%`** | `2.4–3.4` |
 
 ---
 
@@ -123,7 +123,7 @@ out/
 ├── baseline_summary.json             # Screening Solver baseline metrics
 ├── gci_report.json                   # 3-level Roache GCI report (when --gci is passed)
 ├── fluent/                           # Legacy ASCII .msh, MPI-safe C UDFs (0E/0W), run.jou
-├── openfoam/                         # Runnable polyMesh + 0/ + constant/ + system/ + coded* hooks
+├── openfoam/                         # Runnable `constant/polyMesh` + 0/ + constant/ + system/ + coded* hooks
 └── charts/                           # Zero-GPU SVG + PNG residuals, A/B bars, 2D slices, sweep trends
 ```
 
@@ -147,7 +147,7 @@ out/
 
 ### MCP Configuration (`forma-cfd --mcp`)
 
-Register `forma-cfd` separately only when working on CFD workflows so core `forma-mcp` keeps **`0` extra tool tokens**. `forma-cfd --mcp` exposes **exact 4 compact tools** (~350 tokens total schema):
+Register `forma-cfd` separately only when working on CFD workflows so core `forma-mcp` keeps **`0` extra tool tokens**. `forma-cfd --mcp` exposes **exactly 4 compact tools** (~350 tokens total schema):
 
 ```json
 {
@@ -172,7 +172,7 @@ Register `forma-cfd` separately only when working on CFD workflows so core `form
 ## Scope & Boundaries
 
 - **`Screening Solver` physics envelope:** 3D incompressible, steady/pseudo-transient, single-phase **laminar** internal flow, enclosed driven cavities, and forced-convection heat transfer. Turbulence models ($k\text{-}\omega$ SST, $k\text{-}\varepsilon$, LES), compressible/transonic flow, multiphase (VOF/DPM), chemical reactions, and moving meshes are out of scope for the built-in `Screening Solver`—when estimated $Re > 2300$, diagnostics emit an explicit warning to verify in a `Reference Solver`.
-- **External `Reference Solver` handoff:** Exports legacy ASCII Fluent `.msh` + MPI-parallel C UDFs and ESI-compatible OpenFOAM `polyMesh` cases (`simpleFoam` / `opencfd/openfoam-default:2406`). All exported cases and UDFs are verified offline by pure-Rust structural parsers and static linters; live commercial Fluent or Docker OpenFOAM execution is opt-in via `forma-cfd verify`.
+- **External `Reference Solver` handoff:** Exports legacy ASCII Fluent `.msh` + MPI-parallel C UDFs and ESI-compatible OpenFOAM cases (`simpleFoam` / `opencfd/openfoam-default:2406`). All exported cases and UDFs are verified offline by pure-Rust structural parsers and static linters; live commercial Fluent or Docker OpenFOAM execution is opt-in via `forma-cfd verify`.
 - **Architecture & vocabulary:** Governed by [`GLOSSARY.md`](../../GLOSSARY.md), [`ADR-0003`](../../docs/adr/0003-forma-cfd-optional-addon-and-unified-fvm.md), and [`ADR-0004`](../../docs/adr/0004-minimalist-agent-cfd-and-self-contained-vv.md).
 
 ## License

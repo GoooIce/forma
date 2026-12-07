@@ -11,7 +11,7 @@ use crate::charts::{
 use crate::error::{CfdError, Result};
 use crate::export_fluent::export_fluent_bundle;
 use crate::export_openfoam::export_openfoam_case;
-use crate::gci::{run_gci, GciOptions, GciReport};
+use crate::gci::{run_gci_bound, GciOptions, GciReport, GciStatus};
 use crate::mesher::{generate_volume_mesh, MeshOutcome, MeshQualityReport, MesherKind};
 use crate::patches::{bind_case_geometry, PatchBindingSummary};
 use crate::physics_hook::{CompiledHookSet, HookVariant};
@@ -476,8 +476,12 @@ pub fn run_case(
 ) -> Result<PipelineReport> {
     let t0 = Instant::now();
     spec.validate()?;
+    if opts.gci && !opts.solve {
+        return Err(CfdError::InvalidCaseSpec(
+            "cannot combine gci = true with solve = false (--no-solve --gci): 3-level Roache GCI requires running the Screening Solver".into(),
+        ));
+    }
 
-    let raw_spec = spec;
     let bound = bind_case_geometry(spec, opts.base_dir.as_deref())?;
     let resolved_spec = spec.resolve_for_geometry(&bound);
     let spec = &resolved_spec;
@@ -690,7 +694,26 @@ pub fn run_case(
             target_gci_pct: opts.gci_target,
             variant: HookVariant::Baseline,
         };
-        let rep = run_gci(raw_spec, &gci_opts)?;
+        let rep = run_gci_bound(spec, &bound, &hooks, &gci_opts)?;
+        for w in &rep.warnings {
+            warnings.push(format!("[gci] {w}"));
+        }
+        match rep.status {
+            GciStatus::Converged => {}
+            GciStatus::NeedsRefinement => {
+                warnings.push(format!(
+                    "GCI check needs refinement (max GCI_fine={:.2}% vs target {:.1}%)",
+                    rep.max_gci_fine_pct(),
+                    rep.target_gci_pct
+                ));
+            }
+            GciStatus::Oscillatory => {
+                warnings.push(format!(
+                    "GCI check detected oscillatory grid convergence (max GCI_fine={:.2}%)",
+                    rep.max_gci_fine_pct()
+                ));
+            }
+        }
         if let Some(dir) = out_dir {
             std::fs::create_dir_all(dir)?;
             let gci_json = dir.join("gci_report.json");

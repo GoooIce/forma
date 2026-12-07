@@ -123,12 +123,18 @@ pub struct FluidSpec {
     pub reference_pressure: f64,
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// Thermal energy equation settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ThermalSpec {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub enabled: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub explicitly_disabled: bool,
     #[serde(default = "default_t_ref")]
     pub initial_temperature: f64,
     #[serde(default, alias = "q_dot")]
@@ -139,6 +145,7 @@ impl Default for ThermalSpec {
     fn default() -> Self {
         Self {
             enabled: false,
+            explicitly_disabled: false,
             initial_temperature: default_t_ref(),
             volumetric_heat_source: None,
         }
@@ -588,6 +595,8 @@ impl<'de> Deserialize<'de> for RawFluidInput {
 struct RawThermalSpec {
     #[serde(default)]
     enabled: Option<bool>,
+    #[serde(default)]
+    explicitly_disabled: bool,
     #[serde(default)]
     initial_temperature: Option<f64>,
     #[serde(default, alias = "q_dot")]
@@ -1101,18 +1110,34 @@ fn normalize_raw_case_spec(raw: RawCaseSpec) -> Result<CaseSpec> {
 
     let raw_thermal = raw.thermal.unwrap_or_default();
     let mut thermal = ThermalSpec {
-        enabled: raw_thermal.enabled.unwrap_or(false),
+        enabled: false,
+        explicitly_disabled: false,
         initial_temperature: raw_thermal
             .initial_temperature
             .unwrap_or(fluid.reference_temperature),
         volumetric_heat_source: raw_thermal.volumetric_heat_source,
     };
-    if raw_thermal.enabled.is_none() && has_thermal_declarations(&thermal, &patches, &hooks) {
-        thermal.enabled = true;
+    let declared_thermal = has_thermal_declarations(&thermal, &patches, &hooks);
+    match raw_thermal.enabled {
+        Some(false) => {
+            thermal.enabled = false;
+            thermal.explicitly_disabled = true;
+        }
+        Some(true) => {
+            thermal.enabled = true;
+            thermal.explicitly_disabled = false;
+        }
+        None if raw_thermal.explicitly_disabled => {
+            thermal.enabled = false;
+            thermal.explicitly_disabled = true;
+        }
+        None => {
+            thermal.enabled = declared_thermal;
+            thermal.explicitly_disabled = false;
+        }
     }
 
-    let thermal_active =
-        thermal.enabled || has_thermal_declarations(&thermal, &patches, &hooks);
+    let thermal_active = !thermal.explicitly_disabled && (thermal.enabled || declared_thermal);
     let has_variant = raw
         .solver
         .run_variant
@@ -1677,15 +1702,16 @@ impl CaseSpec {
 
         // Optional 3-level Roache GCI config.
         if let Some(ref gci) = self.gci {
-            if !gci.refinement_ratio.is_finite() || gci.refinement_ratio <= 1.0 {
+            let min_r = crate::gci::MIN_GCI_REFINEMENT_RATIO;
+            if !gci.refinement_ratio.is_finite() || gci.refinement_ratio < min_r {
                 return Err(CfdError::InvalidCaseSpec(format!(
-                    "gci.refinement_ratio must be finite and > 1.0, got {} (hint: recommended >= 1.3, e.g. 1.5)",
+                    "gci.refinement_ratio must be finite and >= {min_r}, got {} (hint: recommended 1.3-1.5)",
                     gci.refinement_ratio
                 )));
             }
-            if gci.levels < 3 {
+            if gci.levels != 3 {
                 return Err(CfdError::InvalidCaseSpec(format!(
-                    "gci.levels must be >= 3 for Richardson extrapolation, got {}",
+                    "gci.levels must be exactly 3 for 3-level Roache Richardson extrapolation, got {}",
                     gci.levels
                 )));
             }
@@ -1731,20 +1757,9 @@ impl CaseSpec {
     }
 
     pub fn thermal_active(&self) -> bool {
-        self.thermal.enabled
-            || self.thermal.volumetric_heat_source.is_some()
-            || self
-                .patches
-                .iter()
-                .any(|p| p.temperature.is_some() || p.heat_flux.is_some())
-            || self.hooks.iter().any(|h| {
-                matches!(
-                    h.field,
-                    HookField::Temperature
-                        | HookField::HeatSource
-                        | HookField::HeatFlux
-                        | HookField::ThermalConductivity
-                )
-            })
+        if self.thermal.explicitly_disabled {
+            return false;
+        }
+        self.thermal.enabled || has_thermal_declarations(&self.thermal, &self.patches, &self.hooks)
     }
 }

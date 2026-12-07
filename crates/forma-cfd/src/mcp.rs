@@ -450,6 +450,31 @@ fn handle_cfd_inspect(args: &Value) -> (bool, String) {
         Err(e) => return (true, format!("ERR: {e}")),
     };
     if show_spec {
+        const CONFLICT_KEYS: &[&str] = &[
+            "case",
+            "case_toml",
+            "case_path",
+            "input",
+            "path",
+            "file",
+            "mesh",
+            "stl_out",
+            "stl",
+        ];
+        let conflicting: Vec<&str> = CONFLICT_KEYS
+            .iter()
+            .copied()
+            .filter(|&k| args.get(k).is_some_and(|v| !v.is_null()))
+            .collect();
+        if !conflicting.is_empty() {
+            return (
+                true,
+                format!(
+                    "ERR: 'spec=true' cannot be combined with {}; pass only {{\"spec\": true}} to fetch SPEC_CFD",
+                    conflicting.join(", ")
+                ),
+            );
+        }
         return (false, SPEC_CFD.to_string());
     }
 

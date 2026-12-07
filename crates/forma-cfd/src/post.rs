@@ -579,7 +579,7 @@ fn short_metric_name(name: &str) -> &str {
     }
 }
 
-fn fmt_compact_num(v: f64) -> String {
+pub(crate) fn fmt_compact_num(v: f64) -> String {
     if !v.is_finite() {
         return format!("{v}");
     }
@@ -591,11 +591,13 @@ fn fmt_compact_num(v: f64) -> String {
         return format!("{v:.2e}");
     }
     let s = if av >= 100.0 {
-        format!("{v:.1}")
-    } else if av >= 1.0 {
         format!("{v:.2}")
-    } else {
+    } else if av >= 1.0 {
         format!("{v:.3}")
+    } else if av >= 1e-2 {
+        format!("{v:.4}")
+    } else {
+        format!("{v:.5}")
     };
     trim_trailing_zeros(s)
 }
