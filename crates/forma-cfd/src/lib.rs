@@ -4,9 +4,12 @@
 //! binding with multi-solid ASCII STL export, and the canonical face-based
 //! `VolumeMesh` IR shared across the Screening Solver and Reference Solver exporters.
 
+pub mod bridge;
 pub mod case_spec;
 pub mod charts;
 pub mod error;
+pub mod export_fluent;
+pub mod export_openfoam;
 pub mod mesher;
 pub mod patches;
 pub mod physics_hook;
@@ -17,6 +20,11 @@ pub mod udf_codegen;
 pub mod udf_lint;
 pub mod volume_mesh;
 
+pub use bridge::{
+    execute_verify, is_tool_available, plan_verify, BridgeMode, CommandStep, SshConfig, StepOutput,
+    VerifyBackend, VerifyPlan, VerifyRequest, VerifyResult, DEFAULT_FLUENT_EXECUTABLE,
+    DEFAULT_FLUENT_JOURNAL, DEFAULT_OPENFOAM_DOCKER_IMAGE, DEFAULT_OPENFOAM_SOLVER,
+};
 pub use case_spec::{
     BoundaryPatchSpec, CaseSpec, ChartFormat, ChartKind, ChartSpec, ExportConfig, FluidSpec,
     GeometrySpec, HookField, HookTarget, LengthUnit, MeshConfig, MeshStrategy, PatchKind,
@@ -27,6 +35,14 @@ pub use charts::{
     render_metric_comparison_svg, render_residuals_png, render_residuals_svg, ChartOptions,
 };
 pub use error::{CfdError, Result};
+pub use export_fluent::{
+    export_fluent_bundle, export_fluent_msh_string, export_fluent_msh_string_with_spec,
+    validate_fluent_msh, FluentBundle, FluentMshSummary, FluentZoneSummary,
+};
+pub use export_openfoam::{
+    export_openfoam_case, validate_openfoam_case, OpenFoamCase, OpenFoamCaseSummary,
+    OpenFoamPatchSummary,
+};
 pub use mesher::{
     build_fallback_bundle, detect_canonical_box, detect_canonical_pipe, evaluate_mesh_quality,
     generate_volume_mesh, mesh_structured_duct, mesh_structured_pipe, mesh_unstructured_tet,
