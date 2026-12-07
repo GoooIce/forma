@@ -134,14 +134,26 @@ pub fn read_stl_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
         }
     }
 
-    // Fallback: ASCII STL
+    // Fallback: ASCII STL (preserving `solid <name>` as an additional face tag when present)
     let text = std::str::from_utf8(bytes).map_err(|_| "STL is neither valid binary nor UTF-8 ASCII".to_string())?;
     let mut mesh = PolyMesh::new();
     let mut weld: HashMap<(i64, i64, i64), usize> = HashMap::new();
     let mut cur: Vec<usize> = Vec::with_capacity(3);
+    let mut current_solid: Option<String> = None;
     for line in text.lines() {
         let l = line.trim();
-        if let Some(rest) = l.strip_prefix("vertex") {
+        if l.starts_with("endsolid") {
+            current_solid = None;
+        } else if let Some(rest) = l.strip_prefix("solid") {
+            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+                let name = rest.split_whitespace().next().unwrap_or("");
+                current_solid = if name.is_empty() {
+                    None
+                } else {
+                    Some(name.to_string())
+                };
+            }
+        } else if let Some(rest) = l.strip_prefix("vertex") {
             let mut nums = rest.split_whitespace();
             let x: f64 = nums.next().ok_or("ASCII STL vertex x")?.parse().map_err(|e| format!("STL x: {e}"))?;
             let y: f64 = nums.next().ok_or("ASCII STL vertex y")?.parse().map_err(|e| format!("STL y: {e}"))?;
@@ -157,7 +169,10 @@ pub fn read_stl_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
                     return Err(format!("STL exceeds max face budget ({MAX_IMPORT_FACES})"));
                 }
                 if cur[0] != cur[1] && cur[1] != cur[2] && cur[2] != cur[0] {
-                    mesh.add_face(SmallVec::from_slice(&cur), 0, Some("imported"));
+                    let fi = mesh.add_face(SmallVec::from_slice(&cur), 0, Some("imported"));
+                    if let Some(ref sname) = current_solid {
+                        mesh.faces[fi].add_tag(sname.clone());
+                    }
                 }
                 cur.clear();
             }
