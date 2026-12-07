@@ -12,6 +12,7 @@ pub mod export_fluent;
 pub mod export_openfoam;
 pub mod mcp;
 pub mod mesher;
+pub mod mms;
 pub mod patches;
 pub mod physics_hook;
 pub mod pipeline;
@@ -54,6 +55,12 @@ pub use mesher::{
     generate_volume_mesh, mesh_structured_duct, mesh_structured_pipe, mesh_unstructured_tet,
     subdivide_long_edges, CanonicalBox, CanonicalPipe, FallbackBundle, MeshOutcome,
     MeshQualityGate, MeshQualityReport, MesherKind, PatchAreaReport,
+};
+pub use mms::{
+    compute_field_errors, compute_nusselt_constant_flux, compute_nusselt_constant_temp,
+    compute_nusselt_lmtd, observed_order, ExactScalarField, MmsErrorNorms, PolynomialField,
+    SinCosThermalField, NU_CIRCULAR_PIPE_CONST_FLUX, NU_CIRCULAR_PIPE_CONST_TEMP,
+    NU_PARALLEL_PLATES_CONST_FLUX, NU_PARALLEL_PLATES_CONST_TEMP,
 };
 pub use patches::{
     bind_case_geometry, bind_mesh_patches, parse_face_selector, BoundGeometry, BoundPatch,

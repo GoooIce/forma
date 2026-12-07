@@ -569,6 +569,7 @@ struct InternalFaceGeom {
     owner: usize,
     neighbour: usize,
     sf: [f64; 3],
+    normal: [f64; 3],
     d_vec: [f64; 3],
     g_f: f64,
     d_geom: f64,
@@ -648,6 +649,7 @@ impl MeshGeom {
                 owner,
                 neighbour,
                 sf,
+                normal,
                 d_vec,
                 g_f,
                 d_geom,
@@ -1003,8 +1005,43 @@ fn evaluate_boundary_state(
                 let is_slip = b.spec.is_some_and(|s| s.slip);
                 let vbc = if is_slip {
                     VelBc::Slip
+                } else if b.vel_x.is_some() || b.vel_y.is_some() || b.vel_z.is_some() {
+                    let base = b.spec.and_then(|s| s.velocity).unwrap_or([0.0; 3]);
+                    let vx = match b.vel_x {
+                        Some(h) => h.eval_checked(variant, &ctx)?,
+                        None => base[0],
+                    };
+                    let vy = match b.vel_y {
+                        Some(h) => h.eval_checked(variant, &ctx)?,
+                        None => base[1],
+                    };
+                    let vz = match b.vel_z {
+                        Some(h) => h.eval_checked(variant, &ctx)?,
+                        None => base[2],
+                    };
+                    let raw = [vx, vy, vz];
+                    // Enforce impermeability: project out any normal component across walls.
+                    let vn = dot3(raw, bf.normal);
+                    VelBc::Fixed(sub3(raw, scale3(bf.normal, vn)))
+                } else if let Some(h) = b.vel_mag {
+                    let mag = h.eval_checked(variant, &ctx)?;
+                    let fallback_dir = if bf.normal[0].abs() < 0.9 {
+                        [1.0, 0.0, 0.0]
+                    } else {
+                        [0.0, 1.0, 0.0]
+                    };
+                    let ref_dir = b.spec.and_then(|s| s.velocity).unwrap_or(fallback_dir);
+                    let tan = sub3(ref_dir, scale3(bf.normal, dot3(ref_dir, bf.normal)));
+                    let tan_len = norm3(tan);
+                    if tan_len > 1e-12 {
+                        VelBc::Fixed(scale3(tan, mag / tan_len))
+                    } else {
+                        VelBc::Fixed([0.0, 0.0, 0.0])
+                    }
                 } else if let Some(v_vec) = b.spec.and_then(|s| s.velocity) {
-                    VelBc::Fixed(v_vec)
+                    // Enforce zero normal flux across moving walls by keeping only tangential shear velocity.
+                    let vn = dot3(v_vec, bf.normal);
+                    VelBc::Fixed(sub3(v_vec, scale3(bf.normal, vn)))
                 } else {
                     VelBc::Fixed([0.0, 0.0, 0.0])
                 };
@@ -1232,6 +1269,33 @@ impl<'a> PhysicsHooks<'a> {
 // Hydraulic diameter & post-solve conservation diagnostics
 // ============================================================================
 
+/// Compute domain axis-aligned bounding-box extents `[lx, ly, lz]` from `mesh.points`.
+fn compute_domain_extents(mesh: &VolumeMesh) -> [f64; 3] {
+    if mesh.points.is_empty() {
+        return [0.0; 3];
+    }
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for &pt in &mesh.points {
+        for k in 0..3 {
+            lo[k] = lo[k].min(pt[k]);
+            hi[k] = hi[k].max(pt[k]);
+        }
+    }
+    [
+        (hi[0] - lo[0]).max(0.0),
+        (hi[1] - lo[1]).max(0.0),
+        (hi[2] - lo[2]).max(0.0),
+    ]
+}
+
+/// Project anisotropic component-wise momentum inverse-diagonal `d = [V/a_u, V/a_v, V/a_w]`
+/// onto face unit normal `n`: `d_n = d_x n_x^2 + d_y n_y^2 + d_z n_z^2`.
+#[inline]
+fn normal_d(d: [f64; 3], n: [f64; 3]) -> f64 {
+    d[0] * n[0] * n[0] + d[1] * n[1] * n[1] + d[2] * n[2] * n[2]
+}
+
 /// Compute exact inlet perimeter from boundary edges of all inlet faces, returning
 /// `(inlet_area, inlet_perimeter, hydraulic_diameter)`.
 fn compute_inlet_hydraulic_diameter(mesh: &VolumeMesh) -> (f64, f64, f64) {
@@ -1389,6 +1453,13 @@ pub fn solve_screening(
         temp.fill(t_ref_bulk);
     }
 
+    let domain_extents = compute_domain_extents(mesh);
+    let max_domain_extent = domain_extents[0]
+        .max(domain_extents[1])
+        .max(domain_extents[2])
+        .max(1e-12);
+    let vol_total_geom: f64 = mesh.cell_volumes.iter().sum();
+
     // Initialize face mass fluxes conservatively at inlets/outlets.
     let mut face_mdot = vec![0.0_f64; n_faces];
     for (f, ig) in geom.internal.iter().enumerate() {
@@ -1398,6 +1469,10 @@ pub fn solve_screening(
     let mut total_m_in = 0.0;
     let mut total_out_area = 0.0;
     for (bf, bg) in geom.boundary.iter().enumerate() {
+        if mesh.patches[bg.patch_idx].kind == PatchKind::Wall {
+            face_mdot[bg.face_idx] = 0.0;
+            continue;
+        }
         match bcs.vel[bf] {
             VelBc::Fixed(ub) => {
                 let mf = phys.rho[bg.owner] * dot3(ub, bg.sf);
@@ -1470,8 +1545,8 @@ pub fn solve_screening(
     let mut u_old = vec![0.0_f64; n];
     let mut v_old = vec![0.0_f64; n];
     let mut w_old = vec![0.0_f64; n];
-    let mut ap_avg = vec![0.0_f64; n];
-    let mut d_cell = vec![0.0_f64; n];
+    let mut ap_diag = vec![[0.0_f64; 3]; n];
+    let mut d_cell = vec![[0.0_f64; 3]; n];
     let mut mdot_star = vec![0.0_f64; n_faces];
     let mut mass_imb = vec![0.0_f64; n];
     let mut pp = vec![0.0_f64; n];
@@ -1557,6 +1632,18 @@ pub fn solve_screening(
 
         // Velocity scale for component-invariant momentum residual normalization.
         let mut u_max_cur = norm3(u_init);
+        let mut a_moving_wall_iter = 0.0;
+        for (bf, bg) in geom.boundary.iter().enumerate() {
+            if let VelBc::Fixed(ub) = bcs.vel[bf] {
+                let sp = norm3(ub);
+                if sp > u_max_cur {
+                    u_max_cur = sp;
+                }
+                if mesh.patches[bg.patch_idx].kind == PatchKind::Wall && sp > 1e-12 {
+                    a_moving_wall_iter += bg.area;
+                }
+            }
+        }
         for c in 0..n {
             let umag = (u[c] * u[c] + v[c] * v[c] + w[c] * w[c]).sqrt();
             if umag > u_max_cur {
@@ -1568,7 +1655,7 @@ pub fn solve_screening(
         u_old.copy_from_slice(&u);
         v_old.copy_from_slice(&v);
         w_old.copy_from_slice(&w);
-        ap_avg.fill(0.0);
+        ap_diag.fill([0.0; 3]);
 
         // 4. Assemble and solve U, V, W momentum equations.
         let mut mom_res = [0.0_f64; 3];
@@ -1683,7 +1770,7 @@ pub fn solve_screening(
                 let a_rel = a_unrel * inv_alpha;
                 vals[pat.diag_pos[c]] = a_rel;
                 rhs[c] += one_minus_over_alpha * a_unrel * phi_old[c];
-                ap_avg[c] += a_rel / 3.0;
+                ap_diag[c][comp] = a_rel;
             }
 
             // Solve momentum component with SGS-BiCGSTAB.
@@ -1708,7 +1795,12 @@ pub fn solve_screening(
 
         // 5. Rhie-Chow face mass flux interpolation (Majumdar under-relaxation consistent).
         for c in 0..n {
-            d_cell[c] = mesh.cell_volumes[c] / ap_avg[c].max(1e-30);
+            let vc = mesh.cell_volumes[c];
+            d_cell[c] = [
+                vc / ap_diag[c][0].max(1e-30),
+                vc / ap_diag[c][1].max(1e-30),
+                vc / ap_diag[c][2].max(1e-30),
+            ];
         }
 
         for (f, ig) in geom.internal.iter().enumerate() {
@@ -1720,7 +1812,7 @@ pub fn solve_screening(
                 [u_old[nb], v_old[nb], w_old[nb]],
                 ig.g_f,
             );
-            let d_f = ig.g_f * d_cell[o] + (1.0 - ig.g_f) * d_cell[nb];
+            let d_f = normal_d(lerp3(d_cell[o], d_cell[nb], ig.g_f), ig.normal);
             let rho_f = ig.g_f * phys.rho[o] + (1.0 - ig.g_f) * phys.rho[nb];
             let grad_p_f = lerp3(grad_p[o], grad_p[nb], ig.g_f);
             let dp_rc = (p[nb] - p[o]) - dot3(grad_p_f, ig.d_vec);
@@ -1734,6 +1826,11 @@ pub fn solve_screening(
         for (bf, bg) in geom.boundary.iter().enumerate() {
             let o = bg.owner;
             let rho_o = phys.rho[o];
+            if mesh.patches[bg.patch_idx].kind == PatchKind::Wall {
+                c_bnd[bf] = 0.0;
+                mdot_star[bg.face_idx] = 0.0;
+                continue;
+            }
             match (bcs.vel[bf], bcs.pres[bf]) {
                 (VelBc::Fixed(ub), _) => {
                     c_bnd[bf] = 0.0;
@@ -1749,7 +1846,7 @@ pub fn solve_screening(
                 }
                 (VelBc::ZeroGradient, PresBc::Fixed(pb)) => {
                     let dp_rc = (pb - p[o]) - dot3(grad_p[o], bg.d_b);
-                    let cb = rho_o * d_cell[o] * bg.d_geom;
+                    let cb = rho_o * normal_d(d_cell[o], bg.normal) * bg.d_geom;
                     c_bnd[bf] = cb;
                     let mf = rho_o * dot3([u[o], v[o], w[o]], bg.sf) - cb * dp_rc
                         + (1.0 - alpha_u)
@@ -1778,9 +1875,18 @@ pub fn solve_screening(
             mass_imb[bg.owner] += mdot_star[bg.face_idx];
         }
 
-        let m_scale = iter_m_in
-            .max(spec.fluid.density * u_scale * a_in_sum.max(1e-6))
-            .max(1e-30);
+        let m_scale = if a_in_sum > 1e-18 {
+            iter_m_in
+                .max(spec.fluid.density * u_scale * a_in_sum.max(1e-6))
+                .max(1e-30)
+        } else {
+            let a_char = if a_moving_wall_iter > 1e-18 {
+                a_moving_wall_iter
+            } else {
+                vol_total_geom / max_domain_extent
+            };
+            (spec.fluid.density * u_scale * a_char).max(1e-30)
+        };
         let cont_res = mass_imb.iter().map(|v| v.abs()).sum::<f64>() / m_scale;
 
         // 7. Assemble and solve SPD Pressure-Correction equation A_p p' = -R_mass.
@@ -1802,12 +1908,20 @@ pub fn solve_screening(
             }
         }
         if !bcs.has_fixed_pressure {
-            // Pin cell 0 to anchor pressure when no fixed-pressure patch exists.
+            // Symmetrically pin cell 0 (zero row 0 and column 0 off-diagonals) so A_p stays
+            // strictly SPD for SGS-PCG when no fixed-pressure boundary patch exists.
             let start = pat.row_ptr[0];
             let end = pat.row_ptr[1];
-            let d0 = vals[pat.diag_pos[0]].max(1.0);
-            for slot in &mut vals[start..end] {
-                *slot = 0.0;
+            let d0 = vals[pat.diag_pos[0]].max(1e-30);
+            for k in start..end {
+                let col = pat.col_idx[k];
+                if col != 0 {
+                    let c_start = pat.row_ptr[col];
+                    if pat.col_idx[c_start] == 0 {
+                        vals[c_start] = 0.0;
+                    }
+                }
+                vals[k] = 0.0;
             }
             vals[pat.diag_pos[0]] = d0;
             rhs[0] = 0.0;
@@ -1845,7 +1959,7 @@ pub fn solve_screening(
                 if ig.non_ortho_weight > 0.0 && dot3(ig.t_vec, ig.t_vec) > 0.0 {
                     let o = ig.owner;
                     let nb = ig.neighbour;
-                    let d_f = ig.g_f * d_cell[o] + (1.0 - ig.g_f) * d_cell[nb];
+                    let d_f = normal_d(lerp3(d_cell[o], d_cell[nb], ig.g_f), ig.normal);
                     let rho_f = ig.g_f * phys.rho[o] + (1.0 - ig.g_f) * phys.rho[nb];
                     let gpp_f = lerp3(grad_pp[o], grad_pp[nb], ig.g_f);
                     let qno = ig.non_ortho_weight * rho_f * d_f * dot3(gpp_f, ig.t_vec);
@@ -1860,8 +1974,10 @@ pub fn solve_screening(
                     && dot3(bg.t_vec, bg.t_vec) > 0.0
                 {
                     let o = bg.owner;
-                    let qno =
-                        bg.non_ortho_weight * phys.rho[o] * d_cell[o] * dot3(grad_pp[o], bg.t_vec);
+                    let qno = bg.non_ortho_weight
+                        * phys.rho[o]
+                        * normal_d(d_cell[o], bg.normal)
+                        * dot3(grad_pp[o], bg.t_vec);
                     q_no_bnd[bf] = qno;
                     rhs[o] += qno;
                 }
@@ -1918,9 +2034,9 @@ pub fn solve_screening(
         for c in 0..n {
             let inv_v = 1.0 / mesh.cell_volumes[c];
             let gpp = scale3(grad_pp[c], inv_v);
-            u[c] -= d_cell[c] * gpp[0];
-            v[c] -= d_cell[c] * gpp[1];
-            w[c] -= d_cell[c] * gpp[2];
+            u[c] -= d_cell[c][0] * gpp[0];
+            v[c] -= d_cell[c][1] * gpp[1];
+            w[c] -= d_cell[c][2] * gpp[2];
         }
 
         // 9. Solve coupled steady thermal energy equation (shifted theta = T - T_ref_bulk).
@@ -2153,7 +2269,11 @@ pub fn solve_screening(
     let mut mt_out_sum = 0.0;
     let mut m_out_t_denom = 0.0;
     let mut wall_heat_in_w = 0.0;
+    let mut wall_heat_abs_w = 0.0;
     let mut inlet_diff_heat_w = 0.0;
+    let mut moving_wall_area_m2 = 0.0;
+    let mut moving_wall_speed_area = 0.0;
+    let mut moving_wall_dir_area = [0.0_f64; 3];
 
     for (pi, patch) in mesh.patches.iter().enumerate() {
         let start_bf = patch.start_face - n_int;
@@ -2198,8 +2318,16 @@ pub fn solve_screening(
             } else {
                 bg.area
             };
-            u_mag_weight_sum += norm3(uf) * flow_w;
+            let u_mag_f = norm3(uf);
+            u_mag_weight_sum += u_mag_f * flow_w;
             u_weight_total += flow_w;
+            if patch.kind == PatchKind::Wall && u_mag_f > 1e-12 {
+                moving_wall_area_m2 += bg.area;
+                moving_wall_speed_area += u_mag_f * bg.area;
+                for k in 0..3 {
+                    moving_wall_dir_area[k] += uf[k].abs() * bg.area;
+                }
+            }
 
             if thermal_active {
                 let (tf, q_face_in) = match bcs.temp[bf] {
@@ -2236,6 +2364,7 @@ pub fn solve_screening(
                     }
                     PatchKind::Wall => {
                         wall_heat_in_w += q_face_in;
+                        wall_heat_abs_w += q_face_in.abs();
                     }
                     PatchKind::Symmetry => {}
                 }
@@ -2301,9 +2430,6 @@ pub fn solve_screening(
     };
     let pressure_drop_pa = p_in_avg - p_out_avg;
 
-    let mass_imbalance_pct = 100.0 * (total_m_in_kg_s - total_m_out_kg_s).abs()
-        / total_m_in_kg_s.max(total_m_out_kg_s).max(1e-30);
-
     let mut max_velocity_m_s = 0.0_f64;
     let mut vol_total = 0.0;
     let mut rho_vol_sum = 0.0;
@@ -2323,7 +2449,7 @@ pub fn solve_screening(
         }
     }
 
-    // Hydraulic diameter and Reynolds number.
+    // Hydraulic diameter (open duct/pipe) or characteristic cavity length & Reynolds number.
     let (inlet_area_m2, _inlet_perim_m, dh_m) = compute_inlet_hydraulic_diameter(mesh);
     let rho_eff = if vol_total > 1e-30 {
         rho_vol_sum / vol_total
@@ -2335,15 +2461,57 @@ pub fn solve_screening(
     } else {
         spec.fluid.viscosity
     };
+    let (u_char_m_s, l_char_m) = if inlet_area_m2 > 1e-30 {
+        (total_m_in_kg_s / (rho_eff * inlet_area_m2), dh_m)
+    } else if moving_wall_area_m2 > 1e-18 {
+        let u_wall = moving_wall_speed_area / moving_wall_area_m2;
+        let dir_sum =
+            moving_wall_dir_area[0] + moving_wall_dir_area[1] + moving_wall_dir_area[2];
+        let l_cav = if dir_sum > 1e-18 {
+            (moving_wall_dir_area[0] * domain_extents[0]
+                + moving_wall_dir_area[1] * domain_extents[1]
+                + moving_wall_dir_area[2] * domain_extents[2])
+                / dir_sum
+        } else {
+            max_domain_extent
+        };
+        (u_wall, l_cav)
+    } else {
+        (max_velocity_m_s, max_domain_extent)
+    };
     let u_mean_inlet = if inlet_area_m2 > 1e-30 {
-        total_m_in_kg_s / (rho_eff * inlet_area_m2)
+        u_char_m_s
     } else {
         0.0
     };
-    let reynolds_number = if dh_m > 0.0 && mu_eff > 0.0 {
-        Some(rho_eff * u_mean_inlet * dh_m / mu_eff)
+    let reynolds_number = if l_char_m > 0.0 && mu_eff > 0.0 {
+        Some(rho_eff * u_char_m_s * l_char_m / mu_eff)
     } else {
         None
+    };
+
+    let mass_imbalance_pct = if a_in_total > 1e-30 || a_out_total > 1e-30 {
+        100.0 * (total_m_in_kg_s - total_m_out_kg_s).abs()
+            / total_m_in_kg_s.max(total_m_out_kg_s).max(1e-30)
+    } else {
+        // Enclosed domain: evaluate post-correction cell-by-cell discrete continuity error.
+        mass_imb.fill(0.0);
+        for (f, ig) in geom.internal.iter().enumerate() {
+            let mf = face_mdot[f];
+            mass_imb[ig.owner] += mf;
+            mass_imb[ig.neighbour] -= mf;
+        }
+        for bg in &geom.boundary {
+            mass_imb[bg.owner] += face_mdot[bg.face_idx];
+        }
+        let a_char = if moving_wall_area_m2 > 1e-18 {
+            moving_wall_area_m2
+        } else {
+            vol_total / max_domain_extent
+        };
+        let enc_scale = (rho_eff * u_char_m_s.max(max_velocity_m_s).max(1e-6) * a_char).max(1e-30);
+        let imb_l1: f64 = mass_imb.iter().map(|v| v.abs()).sum();
+        100.0 * imb_l1 / enc_scale
     };
 
     // Thermal diagnostics & energy balance error (%).
@@ -2368,11 +2536,24 @@ pub fn solve_screening(
         let t_max = temp.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         let q_in_total = wall_heat_in_w + vol_heat_in_w;
         let q_adv_net = total_m_out_kg_s * cp * (t_out_bulk - t_in_bulk);
-        let q_scale = q_in_total.abs().max(q_adv_net.abs());
-        let e_err_pct = if q_scale > 1e-12 {
-            100.0 * (q_in_total - q_adv_net).abs() / q_scale
+        let e_err_pct = if total_m_out_kg_s > 1e-18 {
+            let q_balance_in = q_in_total + inlet_diff_heat_w;
+            let q_scale = q_balance_in.abs().max(q_adv_net.abs());
+            if q_scale > 1e-12 {
+                100.0 * (q_balance_in - q_adv_net).abs() / q_scale
+            } else {
+                0.0
+            }
         } else {
-            0.0
+            let q_scale = vol_heat_in_w
+                .abs()
+                .max(wall_heat_in_w.abs())
+                .max(0.5 * wall_heat_abs_w);
+            if q_scale > 1e-12 {
+                100.0 * q_in_total.abs() / q_scale
+            } else {
+                0.0
+            }
         };
         (
             Some(t_in_bulk),
@@ -2403,8 +2584,11 @@ pub fn solve_screening(
     }
 
     let mut extra_metrics = BTreeMap::new();
-    extra_metrics.insert("hydraulic_diameter_m".into(), dh_m);
+    extra_metrics.insert("hydraulic_diameter_m".into(), l_char_m);
     extra_metrics.insert("inlet_mean_velocity_m_s".into(), u_mean_inlet);
+    if inlet_area_m2 <= 1e-30 {
+        extra_metrics.insert("characteristic_velocity_m_s".into(), u_char_m_s);
+    }
     if let Some(tin) = bulk_inlet_temp_k {
         extra_metrics.insert("bulk_inlet_temp_k".into(), tin);
         extra_metrics.insert("wall_heat_input_w".into(), wall_heat_in_w);
