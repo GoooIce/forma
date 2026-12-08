@@ -9,6 +9,7 @@ pub mod compare;
 pub mod element_mesh;
 pub mod error;
 pub mod export_calculix;
+pub mod gci;
 pub mod linear_solver;
 pub mod lint_inp;
 pub mod patches;
@@ -30,6 +31,11 @@ pub use compare::{
 pub use export_calculix::{
     export_calculix_bundle, export_calculix_inp, CalculixBundle, CalculixExport,
     CalculixExportSummary,
+};
+pub use gci::{
+    compute_roache_gci, compute_roache_gci_named, run_fea_gci, run_fea_gci_on_surface,
+    FeaGciLevelSummary, FeaGciOptions, FeaGciReport, GciMetric, GciStatus, SingularityWarning,
+    MIN_GCI_REFINEMENT_RATIO, ROACHE_SAFETY_FACTOR,
 };
 pub use lint_inp::{
     lint_calculix_inp, lint_calculix_inp_file, InpDeckSummary, InpLintIssue, InpLintReport,
