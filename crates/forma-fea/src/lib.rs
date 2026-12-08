@@ -3,12 +3,36 @@
 //! Strictly excluded from workspace `default-members` with zero added external Cargo
 //! dependencies so core `forma`, `forma-mcp`, and `WASM Distribution` builds remain untouched.
 
+pub mod bridge;
 pub mod case_spec;
+pub mod compare;
 pub mod element_mesh;
 pub mod error;
+pub mod export_calculix;
+pub mod lint_inp;
 pub mod patches;
 pub mod presets;
 pub mod spec_doc;
+
+pub use bridge::{
+    execute_calculix_verify, is_tool_available, plan_calculix_verify, BridgeMode, CommandStep,
+    FeaVerifyPlan, FeaVerifyRequest, FeaVerifyResult, SshConfig, StepOutput,
+    DEFAULT_CALCULIX_DOCKER_IMAGE, DEFAULT_CALCULIX_EXECUTABLE,
+};
+pub use compare::{
+    compare_fea_files, compare_fea_runs, load_fea_metrics_file, parse_calculix_dat,
+    parse_calculix_dat_file, parse_calculix_frd, parse_calculix_frd_file, percentile_of,
+    render_compare_png, render_compare_svg, von_mises_stress, CalculixResult, FeaCompareReport,
+    FeaCompareTolerance, FeaMetricDelta, FeaMetricStatus, FeaRunMetrics,
+};
+pub use export_calculix::{
+    export_calculix_bundle, export_calculix_inp, CalculixBundle, CalculixExport,
+    CalculixExportSummary,
+};
+pub use lint_inp::{
+    lint_calculix_inp, lint_calculix_inp_file, InpDeckSummary, InpLintIssue, InpLintReport,
+    InpLintSeverity,
+};
 
 pub use case_spec::{
     celsius_to_kelvin, kelvin_to_celsius, meters_to_mm, pa_to_mpa, AnalysisMode, BodyLoadSpec,
