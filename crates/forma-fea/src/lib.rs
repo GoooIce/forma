@@ -12,7 +12,9 @@ pub mod export_calculix;
 pub mod gci;
 pub mod linear_solver;
 pub mod lint_inp;
+pub mod mcp;
 pub mod patches;
+pub mod pipeline;
 pub mod presets;
 pub mod solver;
 pub mod spec_doc;
@@ -68,6 +70,13 @@ pub use error::{FeaError, Result};
 pub use patches::{
     bind_case_surface, bind_surface_patches, eval_geometry_source, parse_face_selector,
     BoundSurface, BoundSurfacePatch, PatchQuery, DEFAULT_FREE_PATCH_NAME,
+};
+pub use pipeline::{
+    compare_inputs, export_case, inspect_case, run_case, FeaArtifactKind, FeaArtifactRecord,
+    FeaCompareOptions, FeaComparePipelineReport, FeaCompareSource, FeaExportOptions,
+    FeaExportReport, FeaExportTarget, FeaInspectOptions, FeaInspectReport, FeaLoadCaseSummary,
+    FeaMeshReportSummary, FeaMeshStatus, FeaPatchSummary, FeaPipelineReport, FeaPipelineStatus,
+    FeaRunOptions, FeaSolveSummary, FeaSurfaceBindingSummary,
 };
 pub use presets::{list_solid_presets, solid_preset, solid_preset_names, PrintAxis, SolidPreset};
 pub use linear_solver::{

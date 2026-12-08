@@ -607,6 +607,41 @@ pub struct FeaRunMetrics {
 }
 
 impl FeaRunMetrics {
+    /// Construct normalized [`FeaRunMetrics`] directly from a [`crate::solver::FeaSolveResult`].
+    pub fn from_solve_result(res: &crate::solver::FeaSolveResult) -> Self {
+        let structural_active = matches!(
+            res.mode,
+            crate::case_spec::AnalysisMode::Structural
+                | crate::case_spec::AnalysisMode::ThermoElastic
+        );
+        let governing_lc = res
+            .load_cases
+            .iter()
+            .find(|lc| lc.name == res.envelope.governing_load_case)
+            .or_else(|| res.load_cases.first());
+        let total_reaction_force_n = governing_lc
+            .and_then(|lc| lc.structural.as_ref())
+            .map(|st| st.total_reaction_force_n);
+        let min_safety_factor = if structural_active && res.envelope.min_safety_factor.is_finite() {
+            Some(res.envelope.min_safety_factor)
+        } else {
+            None
+        };
+        Self {
+            label: res.case_name.clone(),
+            solver: "forma-fea".into(),
+            n_nodes: Some(res.n_nodes),
+            max_disp_m: structural_active.then_some(res.envelope.max_disp_m),
+            max_von_mises_pa: structural_active.then_some(res.envelope.max_von_mises_pa),
+            p99_von_mises_pa: structural_active.then_some(res.envelope.p99_von_mises_pa),
+            min_safety_factor,
+            min_temp_k: res.envelope.min_temp_k,
+            max_temp_k: res.envelope.max_temp_k,
+            total_reaction_force_n,
+            extra_metrics: BTreeMap::new(),
+        }
+    }
+
     /// Construct normalized [`FeaRunMetrics`] from a parsed [`CalculixResult`].
     /// If `yield_strength_pa` is provided and `max_von_mises_pa > 0`, computes `min_safety_factor`.
     pub fn from_calculix_result(
@@ -666,10 +701,27 @@ impl FeaRunMetrics {
             }
         }
 
-        // Flexible extraction for Screening Solver JSON envelopes (`summary`, `load_cases[0]`, etc.).
+        // Flexible extraction for Screening Solver / pipeline JSON envelopes.
         let root = val
             .get("summary")
-            .or_else(|| val.get("load_cases").and_then(|lc| lc.as_array()).and_then(|a| a.first()))
+            .filter(|v| v.is_object())
+            .or_else(|| {
+                val.get("report")
+                    .and_then(|r| r.get("summary"))
+                    .filter(|v| v.is_object())
+            })
+            .or_else(|| val.get("envelope").filter(|v| v.is_object()))
+            .or_else(|| {
+                val.get("solve")
+                    .and_then(|s| s.get("envelope"))
+                    .filter(|v| v.is_object())
+            })
+            .or_else(|| {
+                val.get("load_cases")
+                    .and_then(|lc| lc.as_array())
+                    .and_then(|a| a.first())
+                    .filter(|v| v.is_object())
+            })
             .unwrap_or(&val);
 
         let label = val

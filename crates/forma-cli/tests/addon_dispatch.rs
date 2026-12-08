@@ -42,6 +42,23 @@ fn missing_cfd_addon_prints_actionable_error() {
         "expected actionable forma-cfd install/build hint, got: {stderr}"
     );
 
+    let out_fea = Command::new(&isolated_forma)
+        .args(["fea", "--version"])
+        .env("PATH", "")
+        .output()
+        .expect("run isolated forma fea");
+    assert_eq!(
+        out_fea.status.code(),
+        Some(2),
+        "missing optional fea addon should exit 2, stderr={}",
+        String::from_utf8_lossy(&out_fea.stderr)
+    );
+    let stderr_fea = String::from_utf8_lossy(&out_fea.stderr);
+    assert!(
+        stderr_fea.contains("forma-fea") && stderr_fea.contains("cargo build --release -p forma-fea"),
+        "expected actionable forma-fea install/build hint, got: {stderr_fea}"
+    );
+
     // Truly unknown subcommands still report unknown subcommand.
     let unknown = Command::new(&isolated_forma)
         .args(["definitely-not-a-command"])
@@ -108,6 +125,23 @@ fn dispatches_addon_via_sibling_and_path_and_propagates_exit_code() {
     assert_eq!(
         String::from_utf8_lossy(&out_path.stdout).trim(),
         "PATH_CUSTOM:--flag 42"
+    );
+
+    // 3. PATH lookup for `forma fea ...` -> `<path_dir>/forma-fea`
+    let path_fea = path_dir.join("forma-fea");
+    write_executable_stub(
+        &path_fea,
+        "#!/bin/sh\necho \"PATH_FEA:$*\"\nexit 0\n",
+    );
+    let out_fea = Command::new(&isolated_forma)
+        .args(["fea", "spec"])
+        .env("PATH", &path_dir)
+        .output()
+        .expect("run PATH forma fea");
+    assert_eq!(out_fea.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&out_fea.stdout).trim(),
+        "PATH_FEA:spec"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
