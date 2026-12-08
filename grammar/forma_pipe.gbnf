@@ -34,7 +34,7 @@ pipe-op    ::= "add" | "union" | "cut" | "sub" | "diff" | "intersect"
              | "move" | "translate" | "rot" | "rotate" | "scale"
              | "align_z0" | "align" | "on" | "place_on" | "mirror"
              | "pattern_linear" | "pattern_radial" | "array" | "radial"
-             | "mat" | "material" | "color"
+             | "mat" | "material" | "color" | "tag"
              | "decimate" | "lod" | "smooth" | "flat" | "solidify" | "deform"
              | "unwrap" | "uv" | "remesh" | "bisect" | "group"
 

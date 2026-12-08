@@ -366,6 +366,19 @@ impl PolyMesh {
         }
     }
 
+    /// Apply `tag` to every face matched by `sel`, returning the number of matched faces.
+    /// When `replace` is true, existing tags on matched faces are cleared first.
+    pub fn tag_faces(&mut self, sel: &crate::selector::FaceSelector, tag: &str, replace: bool) -> usize {
+        let matched = sel.select(self);
+        for &fi in &matched {
+            if replace {
+                self.faces[fi].tags.clear();
+            }
+            self.faces[fi].add_tag(tag);
+        }
+        matched.len()
+    }
+
     pub fn aabb(&self) -> Aabb {
         let mut bb = Aabb::empty();
         for &v in &self.verts {

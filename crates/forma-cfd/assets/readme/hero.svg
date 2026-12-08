@@ -1,0 +1,175 @@
+<svg xmlns="http://www.w3.org/2000/svg"
+     width="1200" height="380" viewBox="0 0 1200 380"
+     role="img" aria-labelledby="hero-title hero-desc">
+  <title id="hero-title">forma-cfd — Pure-Rust CFD Optional Addon for Forma</title>
+  <desc id="hero-desc">Hero diagram for forma-cfd showing its butterfly O-grid pipe velocity contours, parabolic laminar flow profile, and sub-second pure-Rust CFD metrics.</desc>
+
+  <defs>
+    <linearGradient id="bg-grad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#07090d"/>
+      <stop offset="100%" stop-color="#0c121d"/>
+    </linearGradient>
+    <linearGradient id="accent-bar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#7ef0a8"/>
+      <stop offset="55%" stop-color="#5cc8ff"/>
+      <stop offset="100%" stop-color="#f59e0b"/>
+    </linearGradient>
+    <radialGradient id="pipe-flow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#fde725"/>
+      <stop offset="28%" stop-color="#7ad151"/>
+      <stop offset="58%" stop-color="#22a884"/>
+      <stop offset="82%" stop-color="#2a788e"/>
+      <stop offset="100%" stop-color="#440154"/>
+    </radialGradient>
+    <linearGradient id="vel-bar" x1="0" y1="1" x2="0" y2="0">
+      <stop offset="0%" stop-color="#440154"/>
+      <stop offset="30%" stop-color="#2a788e"/>
+      <stop offset="65%" stop-color="#22a884"/>
+      <stop offset="100%" stop-color="#fde725"/>
+    </linearGradient>
+    <linearGradient id="parabola-fill" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#5cc8ff" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#7ef0a8" stop-opacity="0.34"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Canvas background (works identically on GitHub light and dark themes) -->
+  <rect width="1200" height="380" rx="22" fill="url(#bg-grad)"/>
+  <rect x="1" y="1" width="1198" height="378" rx="21" fill="none" stroke="#1e293b" stroke-width="2"/>
+  <rect x="52" y="0" width="220" height="4" rx="2" fill="url(#accent-bar)"/>
+
+  <!-- Left: Identity, Value Promise, and Measured Proof Pills -->
+  <g id="title-block" transform="translate(52 46)">
+    <text x="0" y="18"
+          font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+          font-size="18" font-weight="600" letter-spacing="1.6" fill="#7ef0a8">
+      FORMA OPTIONAL ADDON · PURE RUST · ZERO C/C++ FFI
+    </text>
+
+    <text x="0" y="90"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
+          font-size="64" font-weight="800" letter-spacing="-1.5" fill="#f3f6fb">
+      forma-cfd
+    </text>
+
+    <text x="0" y="138"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
+          font-size="22" font-weight="500" fill="#cbd5e1">
+      One Case Spec to Volume Mesh, sub-second Screening Solver,
+    </text>
+    <text x="0" y="168"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
+          font-size="22" font-weight="500" fill="#cbd5e1">
+      MPI-safe Fluent UDFs, OpenFOAM cases &amp; headless charts.
+    </text>
+
+    <!-- 3 Measured Proof Pills -->
+    <g transform="translate(0 202)">
+      <rect x="0" y="0" width="194" height="62" rx="12" fill="#0f1726" stroke="#23324a" stroke-width="1.5"/>
+      <text x="16" y="28"
+            font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+            font-size="22" font-weight="700" fill="#7ef0a8">377.5 ms</text>
+      <text x="16" y="50"
+            font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+            font-size="18" fill="#94a3b8">dual A/B run</text>
+
+      <rect x="208" y="0" width="204" height="62" rx="12" fill="#0f1726" stroke="#23324a" stroke-width="1.5"/>
+      <text x="224" y="28"
+            font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+            font-size="22" font-weight="700" fill="#5cc8ff">1.29% dP</text>
+      <text x="224" y="50"
+            font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+            font-size="18" fill="#94a3b8">Poiseuille V&amp;V</text>
+
+      <rect x="426" y="0" width="196" height="62" rx="12" fill="#0f1726" stroke="#23324a" stroke-width="1.5"/>
+      <text x="442" y="28"
+            font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+            font-size="22" font-weight="700" fill="#f59e0b">0 B Core</text>
+      <text x="442" y="50"
+            font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+            font-size="18" fill="#94a3b8">4 MCP tools</text>
+    </g>
+
+    <text x="0" y="300"
+          font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+          font-size="18" fill="#8c9bb3">
+      CLI: forma cfd run case.toml   ·   MCP: forma-cfd --mcp
+    </text>
+  </g>
+
+  <!-- Right: Project-Native CFD Specimen (5-Block O-Grid Pipe + Parabolic Profile) -->
+  <g id="cfd-specimen" transform="translate(716 36)">
+    <rect x="0" y="0" width="432" height="308" rx="16" fill="#0e141f" stroke="#23324a" stroke-width="1.5"/>
+
+    <!-- Panel header -->
+    <text x="20" y="30"
+          font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+          font-size="18" font-weight="600" fill="#94a3b8">
+      O-GRID FVM · LAMINAR PIPE
+    </text>
+    <circle cx="406" cy="24" r="5" fill="#7ef0a8"/>
+
+    <line x1="20" y1="44" x2="412" y2="44" stroke="#1e293b" stroke-width="1.2"/>
+
+    <!-- 5-Block Butterfly O-Grid Circular Pipe Cross-Section -->
+    <g transform="translate(122 152)">
+      <circle cx="0" cy="0" r="82" fill="url(#pipe-flow)" stroke="#e2e8f0" stroke-width="2"/>
+      <!-- Concentric radial O-grid rings -->
+      <circle cx="0" cy="0" r="64" fill="none" stroke="#07090d" stroke-opacity="0.45" stroke-width="1.2"/>
+      <circle cx="0" cy="0" r="46" fill="none" stroke="#07090d" stroke-opacity="0.45" stroke-width="1.2"/>
+      <!-- Inner square core of butterfly O-grid -->
+      <rect x="-28" y="-28" width="56" height="56" fill="none" stroke="#07090d" stroke-opacity="0.6" stroke-width="1.4"/>
+      <line x1="-28" y1="-9" x2="28" y2="-9" stroke="#07090d" stroke-opacity="0.4" stroke-width="1.1"/>
+      <line x1="-28" y1="9" x2="28" y2="9" stroke="#07090d" stroke-opacity="0.4" stroke-width="1.1"/>
+      <line x1="-9" y1="-28" x2="-9" y2="28" stroke="#07090d" stroke-opacity="0.4" stroke-width="1.1"/>
+      <line x1="9" y1="-28" x2="9" y2="28" stroke="#07090d" stroke-opacity="0.4" stroke-width="1.1"/>
+      <!-- Diagonal O-grid block seams connecting core corners to outer circle -->
+      <line x1="28" y1="28" x2="58" y2="58" stroke="#07090d" stroke-opacity="0.6" stroke-width="1.4"/>
+      <line x1="-28" y1="28" x2="-58" y2="58" stroke="#07090d" stroke-opacity="0.6" stroke-width="1.4"/>
+      <line x1="28" y1="-28" x2="58" y2="-58" stroke="#07090d" stroke-opacity="0.6" stroke-width="1.4"/>
+      <line x1="-28" y1="-28" x2="-58" y2="-58" stroke="#07090d" stroke-opacity="0.6" stroke-width="1.4"/>
+      <!-- Intermediate spokes -->
+      <line x1="28" y1="0" x2="82" y2="0" stroke="#07090d" stroke-opacity="0.38" stroke-width="1.1"/>
+      <line x1="-28" y1="0" x2="-82" y2="0" stroke="#07090d" stroke-opacity="0.38" stroke-width="1.1"/>
+      <line x1="0" y1="28" x2="0" y2="82" stroke="#07090d" stroke-opacity="0.38" stroke-width="1.1"/>
+      <line x1="0" y1="-28" x2="0" y2="-82" stroke="#07090d" stroke-opacity="0.38" stroke-width="1.1"/>
+    </g>
+
+    <!-- Viridis Colorbar -->
+    <rect x="220" y="72" width="12" height="160" rx="3" fill="url(#vel-bar)" stroke="#334155" stroke-width="1"/>
+    <text x="238" y="86" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="16" fill="#cbd5e1">2ū</text>
+    <text x="238" y="232" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="16" fill="#94a3b8">0</text>
+
+    <!-- Parabolic Laminar Velocity Profile u(r) -->
+    <g transform="translate(274 72)">
+      <!-- Wall lines -->
+      <line x1="0" y1="0" x2="132" y2="0" stroke="#475569" stroke-width="2"/>
+      <line x1="0" y1="160" x2="132" y2="160" stroke="#475569" stroke-width="2"/>
+      <!-- Axis -->
+      <line x1="0" y1="0" x2="0" y2="160" stroke="#64748b" stroke-width="1.5"/>
+      <line x1="0" y1="80" x2="132" y2="80" stroke="#334155" stroke-dasharray="4 4" stroke-width="1.2"/>
+      <!-- Parabolic profile curve -->
+      <path d="M 0,0 Q 224,80 0,160 Z" fill="url(#parabola-fill)"/>
+      <path d="M 0,0 Q 224,80 0,160" fill="none" stroke="#7ef0a8" stroke-width="2.5"/>
+      <!-- Velocity vectors -->
+      <line x1="0" y1="28" x2="58" y2="28" stroke="#5cc8ff" stroke-width="2"/>
+      <polygon points="58,24 66,28 58,32" fill="#5cc8ff"/>
+      <line x1="0" y1="54" x2="94" y2="54" stroke="#5cc8ff" stroke-width="2"/>
+      <polygon points="94,50 102,54 94,58" fill="#5cc8ff"/>
+      <line x1="0" y1="80" x2="108" y2="80" stroke="#fde725" stroke-width="2.4"/>
+      <polygon points="108,75 117,80 108,85" fill="#fde725"/>
+      <line x1="0" y1="106" x2="94" y2="106" stroke="#5cc8ff" stroke-width="2"/>
+      <polygon points="94,102 102,106 94,110" fill="#5cc8ff"/>
+      <line x1="0" y1="132" x2="58" y2="132" stroke="#5cc8ff" stroke-width="2"/>
+      <polygon points="58,128 66,132 58,136" fill="#5cc8ff"/>
+    </g>
+
+    <!-- Bottom live telemetry strip -->
+    <rect x="16" y="254" width="400" height="38" rx="8" fill="#080c14" stroke="#1e293b" stroke-width="1.2"/>
+    <text x="28" y="279"
+          font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+          font-size="18" fill="#cbd5e1">
+      m_err 0.00% · Q_err 0.01% · UDF 0E/0W
+    </text>
+  </g>
+</svg>

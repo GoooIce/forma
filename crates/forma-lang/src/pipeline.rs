@@ -446,7 +446,7 @@ const CALL_NAMES: &[&str] = &[
 const PIPE_OP_NAMES: &[&str] = &[
     "add", "union", "cut", "sub", "diff", "intersect", "bevel", "shell", "extrude", "inset", "subsurf",
     "subdiv", "move", "translate", "rot", "rotate", "scale", "align_z0", "align", "on", "place_on", "mat", "material",
-    "color", "mirror", "pattern_linear", "array", "pattern_radial", "radial", "decimate", "lod", "smooth", "flat",
+    "color", "tag", "mirror", "pattern_linear", "array", "pattern_radial", "radial", "decimate", "lod", "smooth", "flat",
     "solidify", "deform", "unwrap", "uv", "remesh", "bisect", "group",
 ];
 
@@ -495,6 +495,12 @@ fn is_bare_selector_kw(id: &str) -> bool {
             | "right"
             | "sides"
             | "side"
+            | "min_x"
+            | "max_x"
+            | "min_y"
+            | "max_y"
+            | "min_z"
+            | "max_z"
             | "x"
             | "y"
             | "z"
@@ -589,6 +595,7 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
         "remesh" => &["voxel_size", "size"],
         "bisect" => &["normal", "offset", "clear_inner"],
         "group" => &["path", "name"],
+        "tag" => &["name", "tag", "faces", "replace"],
         _ => return None,
     })
 }
@@ -2446,6 +2453,33 @@ impl<'a> Parser<'a> {
                 let path = kw.get("path").or_else(|| kw.get("name")).or_else(|| pos.first())
                     .ok_or(format!("{ctx}: missing group path (e.g. | group(\"pavilion/drum\"))"))?.as_str(&ctx)?;
                 self.pending_group = Some(path.to_string());
+                Ok(mesh)
+            }
+            "tag" => {
+                let raw_name = kw
+                    .get("name")
+                    .or_else(|| kw.get("tag"))
+                    .or_else(|| pos.first())
+                    .ok_or(format!("{ctx}: missing tag name (e.g. | tag(\"inlet\", faces=\"min_x\"))"))?
+                    .as_str(&ctx)?;
+                let tag_name = raw_name.trim();
+                if tag_name.is_empty() {
+                    return Err(format!("{ctx}: tag name must not be empty"));
+                }
+                let sel = match kw.get("faces").or_else(|| pos.get(1)) {
+                    Some(v) => FaceSelector::parse_simple(v.as_str(&ctx)?).map_err(|e| format!("{ctx}: {e}"))?,
+                    None => FaceSelector::All,
+                };
+                let replace = kw
+                    .get("replace")
+                    .or_else(|| pos.get(2))
+                    .map(|v| v.as_bool(&ctx))
+                    .transpose()?
+                    .unwrap_or(false);
+                let matched = mesh.tag_faces(&sel, tag_name, replace);
+                if matched == 0 {
+                    return Err(format!("{ctx}: tag '{tag_name}': face selector matched 0 faces"));
+                }
                 Ok(mesh)
             }
             _ => Err(format!("{ctx}: unknown pipeline op '{op_name}'{}", unknown_name_hint(op_name, PIPE_OP_NAMES))),

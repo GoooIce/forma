@@ -1152,6 +1152,144 @@ pub fn write_stl_binary(mesh: &PolyMesh, path: &Path) -> Result<(), String> {
     w.flush().map_err(|e| e.to_string())
 }
 
+fn sanitize_stl_solid_name(name: &str) -> Result<String, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("STL solid/patch name must not be empty".into());
+    }
+    let cleaned: String = trimmed
+        .chars()
+        .map(|c| if c.is_whitespace() || c.is_control() { '_' } else { c })
+        .collect();
+    if cleaned.chars().all(|c| c == '_') {
+        return Err(format!("STL solid/patch name '{name}' contains no printable identifier characters"));
+    }
+    Ok(cleaned)
+}
+
+/// Export a `PolyMesh` as a multi-solid ASCII `.stl` partitioned by face tags, suitable for
+/// CFD boundary patch workflows (ANSYS Fluent, OpenFOAM `snappyHexMesh`, Gmsh).
+///
+/// - When `patch_tags` is non-empty, each face is matched against `patch_tags`:
+///   - Matching more than one tag in `patch_tags` returns an error (overlap violation).
+///   - Matching zero tags falls back to `default_patch` (e.g. `"wall"`).
+///   - Solids are emitted in `patch_tags` order followed by `default_patch` (omitting empty solids).
+/// - When `patch_tags` is empty, each face uses its most recently added tag (`face.tags.last()`),
+///   or `default_patch` if untagged, preserving deterministic first-seen solid order.
+pub fn write_stl_ascii_tagged_bytes(
+    mesh: &PolyMesh,
+    patch_tags: &[&str],
+    default_patch: &str,
+) -> Result<Vec<u8>, String> {
+    if mesh.faces.is_empty() || mesh.verts.is_empty() {
+        return Err("cannot export empty mesh to ASCII STL".into());
+    }
+    let default_name = sanitize_stl_solid_name(default_patch)?;
+
+    let mut clean_patch_tags: Vec<(&str, String)> = Vec::with_capacity(patch_tags.len());
+    for &raw in patch_tags {
+        let cleaned = sanitize_stl_solid_name(raw)?;
+        if clean_patch_tags.iter().any(|(orig, c)| *orig == raw || c == &cleaned) {
+            return Err(format!("duplicate patch tag '{raw}' in ASCII STL export"));
+        }
+        clean_patch_tags.push((raw, cleaned));
+    }
+
+    let mut solid_names: Vec<String> = Vec::new();
+    let mut solid_faces: Vec<Vec<usize>> = Vec::new();
+
+    if !clean_patch_tags.is_empty() {
+        for (_, cname) in &clean_patch_tags {
+            solid_names.push(cname.clone());
+            solid_faces.push(Vec::new());
+        }
+        let default_idx = match solid_names.iter().position(|n| n == &default_name) {
+            Some(idx) => idx,
+            None => {
+                solid_names.push(default_name.clone());
+                solid_faces.push(Vec::new());
+                solid_names.len() - 1
+            }
+        };
+
+        for (fi, face) in mesh.faces.iter().enumerate() {
+            let mut matched_idx: Option<usize> = None;
+            for (pi, (orig, _)) in clean_patch_tags.iter().enumerate() {
+                if face.has_tag(orig) {
+                    if let Some(prev_idx) = matched_idx {
+                        return Err(format!(
+                            "overlapping patch tags on face {fi}: '{}' and '{}'",
+                            solid_names[prev_idx], solid_names[pi]
+                        ));
+                    }
+                    matched_idx = Some(pi);
+                }
+            }
+            solid_faces[matched_idx.unwrap_or(default_idx)].push(fi);
+        }
+    } else {
+        for (fi, face) in mesh.faces.iter().enumerate() {
+            let sname = match face.tags.last() {
+                Some(t) => sanitize_stl_solid_name(t)?,
+                None => default_name.clone(),
+            };
+            let idx = match solid_names.iter().position(|n| n == &sname) {
+                Some(i) => i,
+                None => {
+                    solid_names.push(sname);
+                    solid_faces.push(Vec::new());
+                    solid_names.len() - 1
+                }
+            };
+            solid_faces[idx].push(fi);
+        }
+    }
+
+    let est_tris: usize = mesh.faces.iter().map(|f| f.verts.len().saturating_sub(2)).sum();
+    let mut out = Vec::with_capacity(est_tris * 220 + solid_names.len() * 32);
+    for (sname, faces) in solid_names.iter().zip(solid_faces.iter()) {
+        if faces.is_empty() {
+            continue;
+        }
+        writeln!(out, "solid {sname}").map_err(|e| e.to_string())?;
+        for &fi in faces {
+            let n = mesh.face_normal(fi);
+            for [a, b, c] in mesh.triangulate_face(fi) {
+                let va = mesh.verts[a];
+                let vb = mesh.verts[b];
+                let vc = mesh.verts[c];
+                writeln!(out, "  facet normal {:.9e} {:.9e} {:.9e}", n.x, n.y, n.z)
+                    .map_err(|e| e.to_string())?;
+                writeln!(out, "    outer loop").map_err(|e| e.to_string())?;
+                writeln!(out, "      vertex {:.9e} {:.9e} {:.9e}", va.x, va.y, va.z)
+                    .map_err(|e| e.to_string())?;
+                writeln!(out, "      vertex {:.9e} {:.9e} {:.9e}", vb.x, vb.y, vb.z)
+                    .map_err(|e| e.to_string())?;
+                writeln!(out, "      vertex {:.9e} {:.9e} {:.9e}", vc.x, vc.y, vc.z)
+                    .map_err(|e| e.to_string())?;
+                writeln!(out, "    endloop").map_err(|e| e.to_string())?;
+                writeln!(out, "  endfacet").map_err(|e| e.to_string())?;
+            }
+        }
+        writeln!(out, "endsolid {sname}").map_err(|e| e.to_string())?;
+    }
+    Ok(out)
+}
+
+/// Export a `PolyMesh` to a multi-solid ASCII `.stl` file partitioned by face tags.
+pub fn write_stl_ascii_tagged(
+    mesh: &PolyMesh,
+    path: &Path,
+    patch_tags: &[&str],
+    default_patch: &str,
+) -> Result<(), String> {
+    let bytes = write_stl_ascii_tagged_bytes(mesh, patch_tags, default_patch)?;
+    let f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
+    let mut w = BufWriter::new(f);
+    w.write_all(&bytes).map_err(|e| e.to_string())?;
+    w.flush().map_err(|e| e.to_string())
+}
+
 /// Export a PolyMesh to 3MF bytes, declaring model coordinates as metres.
 pub fn write_3mf_bytes(mesh: &PolyMesh) -> Result<Vec<u8>, String> {
     write_3mf_bytes_with_unit(mesh, Unit::Meter)
