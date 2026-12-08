@@ -1,6 +1,7 @@
 use forma_fea::case_spec::{
     AnalysisMode, CaseSpec, ChartKind, ElementOrder, GciTarget, LengthUnit, MechanicalBc,
-    MeshStrategy, ScalarExpr, ThermalBc, Vec3Expr, ENGINEERING_DISPLAY_UNITS,
+    MeshStrategy, ScalarExpr, SweepValue, ThermalBc, Vec3Expr, ENGINEERING_DISPLAY_UNITS,
+    SI_DISPLAY_UNITS,
 };
 use forma_fea::element_mesh::ElementKind;
 use forma_fea::error::FeaError;
@@ -11,17 +12,20 @@ use forma_fea::spec_doc::SPEC_FEA;
 #[test]
 fn spec_fea_is_compact_and_its_embedded_minimal_example_parses_and_binds() {
     assert!(
-        SPEC_FEA.len() <= 2_200,
-        "SPEC_FEA must stay compact (<= 2,200 bytes), got {} bytes",
+        SPEC_FEA.len() <= 1_680,
+        "SPEC_FEA must stay compact (<= 1,680 bytes; <= 450 tokens), got {} bytes",
         SPEC_FEA.len()
     );
-    // Rough whitespace/punctuation token budget check (<= ~450 tokens).
-    let approx_tokens = SPEC_FEA.len() / 4;
+    let approx_tokens = SPEC_FEA.len().div_ceil(4);
     assert!(
-        approx_tokens <= 550,
-        "SPEC_FEA byte footprint too large: {} bytes (~{} tokens)",
+        approx_tokens <= 450,
+        "SPEC_FEA token budget exceeded: {} bytes (~{} tokens, limit <= 450)",
         SPEC_FEA.len(),
         approx_tokens
+    );
+    assert!(
+        SPEC_FEA.contains("[export]") && SPEC_FEA.contains("calculix=true"),
+        "SPEC_FEA must document [export] calculix/stl options"
     );
 
     // Extract the embedded ```toml ... ``` snippet from SPEC_FEA and ensure it parses and binds cleanly!
@@ -394,4 +398,96 @@ q0 = 2.0e4
         .compile()
         .expect("compile q_dot");
     assert!((compiled_q.eval_at([0.0, 0.2, 0.0]) - 22_000.0).abs() < 1e-6);
+}
+
+#[test]
+fn explicit_patches_accept_symmetry_alias_solid_preset_sweeps_and_honest_display_units() {
+    // 1. Explicit `[[patches]]` accepts `constraint = { kind = "symmetry" }` and top-level `kind = "symmetry"`.
+    let sym_toml = r#"
+name = "explicit_symmetry_and_preset_sweep"
+display_units = "si"
+geometry = '''
+h = 10
+beam = box(100, 10, h)
+  | tag("sym_x", faces="min_x")
+  | tag("sym_y", faces="min_y")
+  | tag("sym_z", faces="min_z")
+  | tag("tip", faces="max_x")
+'''
+material = "al_6061_t6"
+
+[[patches]]
+name = "sym_x"
+constraint = { kind = "symmetry" }
+
+[[patches]]
+name = "sym_y"
+constraint = { kind = "symmetry", normal = [0.0, -1.0, 0.0] }
+
+[[patches]]
+name = "sym_z"
+kind = "symmetry"
+
+[[patches]]
+name = "tip"
+force = [100.0, 0.0, 0.0]
+
+[sweep]
+max_points = 12
+
+[sweep.params]
+"geom.h" = [8.0, 12.0]
+"material.preset" = ["al_6061_t6", "steel_a36", "petg_fdm"]
+"#;
+    let spec = CaseSpec::from_toml_str(sym_toml).expect("parse symmetry + preset sweep + si units");
+    assert_eq!(spec.display_units, SI_DISPLAY_UNITS);
+    assert_eq!(
+        spec.patch_by_name("sym_x").and_then(|p| p.constraint.clone()),
+        Some(MechanicalBc::Roller { normal: None })
+    );
+    assert_eq!(
+        spec.patch_by_name("sym_y").and_then(|p| p.constraint.clone()),
+        Some(MechanicalBc::Roller {
+            normal: Some([0.0, -1.0, 0.0])
+        })
+    );
+    assert_eq!(
+        spec.patch_by_name("sym_z").and_then(|p| p.constraint.clone()),
+        Some(MechanicalBc::Roller { normal: None })
+    );
+
+    let sweep = spec.sweep.as_ref().expect("sweep config");
+    assert_eq!(
+        sweep.params.get("geom.h"),
+        Some(&vec![SweepValue::Number(8.0), SweepValue::Number(12.0)])
+    );
+    assert_eq!(
+        sweep.params.get("material.preset"),
+        Some(&vec![
+            SweepValue::Text("al_6061_t6".into()),
+            SweepValue::Text("steel_a36".into()),
+            SweepValue::Text("petg_fdm".into()),
+        ])
+    );
+
+    // JSON round-trip preserves SI_DISPLAY_UNITS and polymorphic SweepValue params!
+    let json = serde_json::to_string(&spec).expect("serialize");
+    let rt = CaseSpec::from_json_str(&json).expect("deserialize");
+    assert_eq!(rt.display_units, SI_DISPLAY_UNITS);
+    assert_eq!(rt, spec);
+
+    // 2. Unrecognized display_units MUST fail validation cleanly (never silently discarded!).
+    let bad_units = r#"
+name = "bad_units"
+display_units = "imperial_psi"
+geometry = 'b = box(1, 1, 1) | tag("root", faces="min_x")'
+material = "steel_a36"
+[bc.root]
+fixed = true
+"#;
+    let err = CaseSpec::from_toml_str(bad_units).expect_err("must reject unknown display_units");
+    assert!(
+        err.to_string().contains("display_units"),
+        "expected display_units error, got: {err}"
+    );
 }

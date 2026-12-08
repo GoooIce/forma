@@ -340,9 +340,140 @@ fn bridge_local_executes_mock_ccx_and_auto_ingests_frd_output() {
     let parsed = res
         .parsed_result
         .expect("should auto-ingest demo.frd after execution");
+    assert!(res.parse_warnings.is_empty());
     assert!(parsed.max_disp_m.unwrap() > 1e-3);
     assert!(parsed.max_von_mises_pa.unwrap() > 1.2e8);
 
+    // 2. Malformed .frd + valid .dat fallback -> succeeds with parsed_result from .dat AND non-empty parse_warnings!
+    let malformed_dir = tmp_dir.join("fallback_dat");
+    std::fs::create_dir_all(&malformed_dir).unwrap();
+    let fixture_dat = malformed_dir.join("fixture.dat");
+    std::fs::write(&fixture_dat, sample_calculix_dat()).unwrap();
+    let mock_ccx_fallback = malformed_dir.join("mock_ccx_fb.sh");
+    let fb_script = format!(
+        "#!/usr/bin/env sh\nset -eu\nprintf 'CORRUPT FRD GARBAGE\\n' > \"$2.frd\"\ncp '{}' \"$2.dat\"\n",
+        fixture_dat.display()
+    );
+    std::fs::write(&mock_ccx_fallback, fb_script).unwrap();
+    let mut perms_fb = std::fs::metadata(&mock_ccx_fallback).unwrap().permissions();
+    perms_fb.set_mode(0o755);
+    std::fs::set_permissions(&mock_ccx_fallback, perms_fb).unwrap();
+
+    let mut fb_req = FeaVerifyRequest::new(BridgeMode::Local, &malformed_dir, "demo_fb");
+    fb_req.ccx_executable = Some(mock_ccx_fallback.to_string_lossy().into_owned());
+    let fb_res = execute_calculix_verify(&fb_req).expect("fallback to valid .dat must succeed");
+    assert!(fb_res.executed && fb_res.succeeded);
+    assert!(
+        !fb_res.parse_warnings.is_empty(),
+        "malformed .frd must record a parse_warning even when .dat fallback succeeds"
+    );
+    assert!(fb_res.parse_warnings[0].contains("demo_fb.frd"));
+    let fb_parsed = fb_res.parsed_result.expect("parsed from fallback .dat");
+    assert_eq!(fb_parsed.source_format, "calculix_dat");
+    assert!(fb_parsed.patch_reactions.contains_key("PATCH_ROOT"));
+
+    // 3. Malformed .frd ONLY (no .dat) -> MUST return Err(FeaError::Bridge), never silently swallow!
+    let bad_only_dir = tmp_dir.join("bad_only");
+    std::fs::create_dir_all(&bad_only_dir).unwrap();
+    let mock_ccx_bad = bad_only_dir.join("mock_ccx_bad.sh");
+    std::fs::write(
+        &mock_ccx_bad,
+        "#!/usr/bin/env sh\nset -eu\nprintf 'NOT A VALID FRD\\n' > \"$2.frd\"\n",
+    )
+    .unwrap();
+    let mut perms_bad = std::fs::metadata(&mock_ccx_bad).unwrap().permissions();
+    perms_bad.set_mode(0o755);
+    std::fs::set_permissions(&mock_ccx_bad, perms_bad).unwrap();
+
+    let mut bad_req = FeaVerifyRequest::new(BridgeMode::Local, &bad_only_dir, "demo_bad");
+    bad_req.ccx_executable = Some(mock_ccx_bad.to_string_lossy().into_owned());
+    let bad_err = execute_calculix_verify(&bad_req)
+        .expect_err("malformed-only .frd must return an explicit parse error, not silent None");
+    assert!(
+        bad_err.to_string().contains("demo_bad.frd"),
+        "expected error citing demo_bad.frd, got: {bad_err}"
+    );
+
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn compare_fea_runs_computes_per_node_rms_max_deltas_and_per_patch_deltas() {
+    let frd = parse_calculix_frd(&sample_calculix_frd()).expect("parse .frd");
+    let dat = parse_calculix_dat(&sample_calculix_dat()).expect("parse .dat");
+
+    let mut baseline = FeaRunMetrics::from_calculix_result("ccx_frd", &frd, None);
+    baseline.patch_reactions.insert("root".into(), [0.0, 0.0, 500.0]);
+    baseline.patch_heat_flows.insert("hot".into(), 120.0);
+
+    // Perturb node 2 displacement by +2% in Z, node 2 vM stress by +3%, node 2 temp by +1 K,
+    // and match CalculiX `PATCH_ROOT` against canonical `root` with a +1% reaction shift.
+    let mut variant = baseline.clone();
+    variant.label = "screening".into();
+    variant.solver = "forma-fea".into();
+    variant.node_disp_m.insert(2, [1.0e-4, -2.0e-4, -1.53e-3]); // diff = 3e-5 m at node 2
+    if let Some(vm2) = variant.node_von_mises_pa.get_mut(&2) {
+        *vm2 *= 1.03;
+    }
+    variant.node_temp_k.insert(2, 346.5); // +1.0 K at node 2
+    variant.patch_reactions.clear();
+    variant.patch_reactions.insert("PATCH_ROOT".into(), [0.0, 0.0, 505.0]); // +1.0% vs 500 N
+    variant.patch_heat_flows.insert("hot".into(), 123.6); // +3.0% vs 120 W
+
+    let tol = FeaCompareTolerance::default(); // warn 2%, fail 5%
+    let rep = compare_fea_runs(&baseline, &variant, tol);
+    assert!(rep.passed, "small perturbations within 5% must pass: {}", rep.format_compact());
+
+    // Node displacement delta: 3 nodes matched, max error 3e-5 m at node #2, RMS = 3e-5 / sqrt(3).
+    let nd_disp = rep.node_delta("node_disp_m").expect("node_disp_m delta");
+    assert_eq!(nd_disp.n_matched_nodes, 3);
+    assert_eq!(nd_disp.max_delta_node_id, 2);
+    assert!((nd_disp.max_abs_delta - 3.0e-5).abs() < 1e-12);
+    assert!((nd_disp.rms_abs_delta - 3.0e-5 / 3.0_f64.sqrt()).abs() < 1e-12);
+
+    // Node von Mises & node temperature deltas present too.
+    let nd_vm = rep.node_delta("node_von_mises_pa").expect("node_von_mises_pa delta");
+    assert_eq!(nd_vm.n_matched_nodes, 3);
+    assert_eq!(nd_vm.max_delta_node_id, 2);
+    let nd_t = rep.node_delta("node_temp_k").expect("node_temp_k delta");
+    assert_eq!(nd_t.n_matched_nodes, 3);
+    assert!((nd_t.max_abs_delta - 1.0).abs() < 1e-9);
+
+    // Patch reaction (canonicalized `PATCH_ROOT` <-> `root`) and patch heat flow deltas!
+    let pr = rep
+        .patch_delta("root", "reaction_force_mag_n")
+        .expect("patch reaction delta for root");
+    assert!((pr.rel_delta_pct.unwrap() - 1.0).abs() < 1e-6);
+    assert_eq!(pr.vector_abs_delta, Some([0.0, 0.0, 5.0]));
+    assert_eq!(pr.status, FeaMetricStatus::Pass);
+
+    let pq = rep
+        .patch_delta("hot", "heat_flow_w")
+        .expect("patch heat flow delta for hot");
+    assert!((pq.rel_delta_pct.unwrap() - 3.0).abs() < 1e-6);
+    assert_eq!(pq.status, FeaMetricStatus::Warn);
+
+    // Compact output surfaces node and patch lines cleanly.
+    let compact = rep.format_compact();
+    assert!(compact.contains("nodes(node_disp_m"), "missing node line: {compact}");
+    assert!(compact.contains("patch(root.reaction_F)"), "missing patch reaction: {compact}");
+    assert!(compact.contains("patch(hot.heat_Q)"), "missing patch heat flow: {compact}");
+
+    // Verify `.dat` parsed `PATCH_ROOT` total force automatically populates patch_reactions!
+    let dat_metrics = FeaRunMetrics::from_calculix_result("ccx_dat", &dat, None);
+    let dat_cmp = compare_fea_runs(&baseline, &dat_metrics, tol);
+    assert!(dat_cmp.passed);
+    assert!(dat_cmp.patch_delta("root", "reaction_force_mag_n").is_some());
+    assert!(dat_cmp.node_delta("node_disp_m").is_some());
+
+    // Large nodal deviation on full-matched mesh must fail `passed`!
+    let mut bad_var = baseline.clone();
+    bad_var.node_disp_m.insert(2, [1.0e-4, -2.0e-4, -2.5e-3]); // huge deviation
+    let fail_rep = compare_fea_runs(&baseline, &bad_var, tol);
+    assert!(!fail_rep.passed);
+    assert_eq!(
+        fail_rep.node_delta("node_disp_m").unwrap().status,
+        FeaMetricStatus::Fail
+    );
 }
 

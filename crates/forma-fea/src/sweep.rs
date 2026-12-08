@@ -8,6 +8,7 @@
 //! of FDM anisotropy / thin-wall / bevel / yield / large-strain diagnostics, Pareto rankings,
 //! Markdown/compact/JSON reporting, and automatic zero-GPU SVG/PNG trend chart artifacts.
 
+pub use crate::case_spec::SweepValue;
 use crate::case_spec::{
     kelvin_to_celsius, meters_to_mm, pa_to_mpa, AnalysisMode, CaseSpec, FeaHookField,
     LoadCaseSpec, MaterialSpec, MechanicalBc, PhysicsHookSpec, ScalarExpr, SweepConfig, ThermalBc,
@@ -18,11 +19,13 @@ use crate::presets::{PrintAxis, DEFAULT_REFERENCE_TEMPERATURE_K};
 use crate::solver::{solve_case, DiagnosticWarning};
 use crate::viz::{render_sweep_chart_png, render_sweep_chart_svg};
 use forma_cae::canvas::ChartOptions;
+use forma_cae::script_rewrite::{
+    inject_geometry_scalar, is_valid_forma_ident, script_contains_identifier,
+};
 use forma_cae::util::fmt_compact_num;
 use forma_cae::vec3::{norm3, scale3};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fmt;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -40,68 +43,6 @@ fn default_true() -> bool {
 
 fn default_target_sf() -> f64 {
     DEFAULT_TARGET_SF
-}
-
-/// Polymorphic sweep parameter value supporting numeric scalars and categorical identifiers
-/// (such as `Solid Preset` names `"al_6061_t6"`, `"steel_a36"`, `"petg_fdm"` or `print_axis`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum SweepValue {
-    Number(f64),
-    Text(String),
-}
-
-impl SweepValue {
-    pub fn as_f64(&self) -> Option<f64> {
-        match self {
-            Self::Number(v) => Some(*v),
-            Self::Text(_) => None,
-        }
-    }
-
-    pub fn as_str(&self) -> Option<&str> {
-        match self {
-            Self::Text(s) => Some(s.as_str()),
-            Self::Number(_) => None,
-        }
-    }
-
-    pub fn display_compact(&self) -> String {
-        match self {
-            Self::Number(v) => fmt_compact_num(*v),
-            Self::Text(s) => s.clone(),
-        }
-    }
-}
-
-impl From<f64> for SweepValue {
-    fn from(v: f64) -> Self {
-        Self::Number(v)
-    }
-}
-
-impl From<i32> for SweepValue {
-    fn from(v: i32) -> Self {
-        Self::Number(f64::from(v))
-    }
-}
-
-impl From<&str> for SweepValue {
-    fn from(s: &str) -> Self {
-        Self::Text(s.to_string())
-    }
-}
-
-impl From<String> for SweepValue {
-    fn from(s: String) -> Self {
-        Self::Text(s)
-    }
-}
-
-impl fmt::Display for SweepValue {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.display_compact())
-    }
 }
 
 /// FEA `Parametric Sweep` definition supporting both numeric scalars and categorical values
@@ -163,15 +104,8 @@ impl FeaSweepConfig {
 
 impl From<&SweepConfig> for FeaSweepConfig {
     fn from(cfg: &SweepConfig) -> Self {
-        let mut params = BTreeMap::new();
-        for (k, vals) in &cfg.params {
-            params.insert(
-                k.clone(),
-                vals.iter().copied().map(SweepValue::Number).collect(),
-            );
-        }
         Self {
-            params,
+            params: cfg.params.clone(),
             max_points: cfg.max_points,
             chart: cfg.chart,
             target_sf: default_target_sf(),
@@ -1544,144 +1478,6 @@ fn target_load_cases_mut<'a>(
             .collect()
     } else {
         load_cases.iter_mut().collect()
-    }
-}
-
-fn is_valid_forma_ident(name: &str) -> bool {
-    let mut bytes = name.bytes();
-    let Some(first) = bytes.next() else {
-        return false;
-    };
-    (first.is_ascii_alphabetic() || first == b'_')
-        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
-}
-
-fn is_top_level_assignment_for(line: &str, var: &str) -> bool {
-    let trimmed = line.trim_start();
-    let Some(rest) = trimmed.strip_prefix(var) else {
-        return false;
-    };
-    if let Some(next_ch) = rest.chars().next() {
-        if next_ch.is_ascii_alphanumeric() || next_ch == '_' {
-            return false;
-        }
-    }
-    let after_ws = rest.trim_start();
-    after_ws.starts_with('=') && !after_ws.starts_with("==")
-}
-
-fn script_contains_identifier(script: &str, ident: &str) -> bool {
-    let bytes = script.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
-    while i < len {
-        let b = bytes[i];
-        if b == b'#' {
-            while i < len && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if b == b'"' {
-            i += 1;
-            while i < len && bytes[i] != b'"' {
-                i += 1;
-            }
-            if i < len {
-                i += 1;
-            }
-            continue;
-        }
-        if b.is_ascii_alphabetic() || b == b'_' {
-            let start = i;
-            i += 1;
-            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
-            }
-            if &script[start..i] == ident {
-                return true;
-            }
-            continue;
-        }
-        i += 1;
-    }
-    false
-}
-
-fn split_code_and_comment(line: &str) -> (&str, &str) {
-    let mut in_string = false;
-    for (idx, ch) in line.char_indices() {
-        if ch == '"' {
-            in_string = !in_string;
-        } else if ch == '#' && !in_string {
-            return (&line[..idx], &line[idx..]);
-        }
-    }
-    (line, "")
-}
-
-fn split_statements_outside_strings(code: &str) -> Vec<&str> {
-    let mut stmts = Vec::new();
-    let mut in_string = false;
-    let mut start = 0usize;
-    for (idx, ch) in code.char_indices() {
-        if ch == '"' {
-            in_string = !in_string;
-        } else if ch == ';' && !in_string {
-            stmts.push(&code[start..idx]);
-            start = idx + 1;
-        }
-    }
-    stmts.push(&code[start..]);
-    stmts
-}
-
-fn inject_geometry_scalar(script: &str, var: &str, value: f64) -> String {
-    let mut replaced = false;
-    let mut out = String::with_capacity(script.len() + var.len() + 24);
-    for line in script.split_inclusive('\n') {
-        let (body, ending) = if let Some(stripped) = line.strip_suffix("\r\n") {
-            (stripped, "\r\n")
-        } else if let Some(stripped) = line.strip_suffix('\n') {
-            (stripped, "\n")
-        } else {
-            (line, "")
-        };
-        let (code, comment) = split_code_and_comment(body);
-        let stmts = split_statements_outside_strings(code);
-        let mut line_replaced = false;
-        let mut rebuilt = String::new();
-        for (idx, stmt) in stmts.iter().enumerate() {
-            if idx > 0 {
-                rebuilt.push(';');
-            }
-            if is_top_level_assignment_for(stmt, var) {
-                let lead_len = stmt.len() - stmt.trim_start().len();
-                let trail_len = stmt.len() - stmt.trim_end().len();
-                let leading = &stmt[..lead_len];
-                let trailing = &stmt[stmt.len() - trail_len..];
-                let _ = write!(rebuilt, "{leading}{var} = {value}{trailing}");
-                line_replaced = true;
-                replaced = true;
-            } else {
-                rebuilt.push_str(stmt);
-            }
-        }
-        if line_replaced {
-            out.push_str(&rebuilt);
-            out.push_str(comment);
-            out.push_str(ending);
-        } else {
-            out.push_str(line);
-        }
-    }
-    if replaced {
-        out
-    } else {
-        let mut prepended = String::with_capacity(script.len() + var.len() + 24);
-        let _ = writeln!(prepended, "{var} = {value}");
-        prepended.push_str(script);
-        prepended
     }
 }
 

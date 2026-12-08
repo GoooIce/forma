@@ -12,6 +12,7 @@ use forma_cae::expr::{CompiledExpr, HookEvalContext};
 use forma_cae::gci::MIN_GCI_REFINEMENT_RATIO;
 pub use forma_cae::schema::{ChartFormat, GeometrySpec, LengthUnit, ScriptDialect, SlicePlane};
 use forma_cae::toml_lite::parse_toml;
+use forma_cae::util::fmt_compact_num;
 use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -23,8 +24,8 @@ const POINT_EDGE_LOAD_HINT: &str = "point, vertex, node, and edge concentrated l
 
 const STANDARD_GRAVITY_Z: [f64; 3] = [0.0, 0.0, -9.80665];
 
-/// Canonical engineering display unit labels paired with strict SI internal solving.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Canonical display unit labels paired with strict SI internal solving.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct DisplayConventions {
     pub displacement_unit: &'static str,
     pub stress_unit: &'static str,
@@ -39,6 +40,88 @@ pub const ENGINEERING_DISPLAY_UNITS: DisplayConventions = DisplayConventions {
     safety_factor_unit: "SF",
     temperature_unit: "°C",
 };
+
+/// Strict SI display conventions (`m`, `Pa`, `SF`, `K`).
+pub const SI_DISPLAY_UNITS: DisplayConventions = DisplayConventions {
+    displacement_unit: "m",
+    stress_unit: "Pa",
+    safety_factor_unit: "SF",
+    temperature_unit: "K",
+};
+
+impl DisplayConventions {
+    /// True when strict SI display units (`m`, `Pa`, `SF`, `K`) are selected.
+    pub const fn is_si(self) -> bool {
+        self.displacement_unit.len() == 1 && self.displacement_unit.as_bytes()[0] == b'm'
+    }
+}
+
+impl<'de> Deserialize<'de> for DisplayConventions {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let val = Value::deserialize(deserializer)?;
+        resolve_display_units(Some(&val)).map_err(de::Error::custom)
+    }
+}
+
+fn resolve_display_units(raw: Option<&Value>) -> Result<DisplayConventions> {
+    let Some(val) = raw else {
+        return Ok(ENGINEERING_DISPLAY_UNITS);
+    };
+    if val.is_null() {
+        return Ok(ENGINEERING_DISPLAY_UNITS);
+    }
+    if let Some(s) = val.as_str() {
+        return match s.trim().to_ascii_lowercase().as_str() {
+            "engineering" | "eng" => Ok(ENGINEERING_DISPLAY_UNITS),
+            "si" => Ok(SI_DISPLAY_UNITS),
+            other => Err(FeaError::InvalidCaseSpec(format!(
+                "unsupported display_units '{other}' (expected \"engineering\" or \"si\")"
+            ))),
+        };
+    }
+    if let Some(map) = val.as_object() {
+        let disp = map
+            .get("displacement_unit")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let stress = map.get("stress_unit").and_then(Value::as_str).unwrap_or("");
+        let sf = map
+            .get("safety_factor_unit")
+            .and_then(Value::as_str)
+            .unwrap_or("SF");
+        let temp = map
+            .get("temperature_unit")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let allowed_keys = ["displacement_unit", "stress_unit", "safety_factor_unit", "temperature_unit"];
+        if map.keys().any(|k| !allowed_keys.contains(&k.as_str())) {
+            return Err(FeaError::InvalidCaseSpec(
+                "display_units table contains unrecognized fields (expected \"engineering\", \"si\", or canonical DisplayConventions fields)".into(),
+            ));
+        }
+        if disp == ENGINEERING_DISPLAY_UNITS.displacement_unit
+            && stress == ENGINEERING_DISPLAY_UNITS.stress_unit
+            && sf == ENGINEERING_DISPLAY_UNITS.safety_factor_unit
+            && temp == ENGINEERING_DISPLAY_UNITS.temperature_unit
+        {
+            return Ok(ENGINEERING_DISPLAY_UNITS);
+        }
+        if disp == SI_DISPLAY_UNITS.displacement_unit
+            && stress == SI_DISPLAY_UNITS.stress_unit
+            && sf == SI_DISPLAY_UNITS.safety_factor_unit
+            && temp == SI_DISPLAY_UNITS.temperature_unit
+        {
+            return Ok(SI_DISPLAY_UNITS);
+        }
+        return Err(FeaError::InvalidCaseSpec(format!(
+            "unsupported display_units combination (displacement='{disp}', stress='{stress}', sf='{sf}', temperature='{temp}'); expected \"engineering\" (mm/MPa/SF/°C) or \"si\" (m/Pa/SF/K)"
+        )));
+    }
+    Err(FeaError::InvalidCaseSpec(
+        "display_units must be \"engineering\", \"si\", or a canonical DisplayConventions table"
+            .into(),
+    ))
+}
 
 /// Convert SI metres to engineering millimetres.
 #[inline]
@@ -355,8 +438,9 @@ pub enum AnalysisMode {
     ThermoElastic,
 }
 
-/// Homogeneous isotropic linear-elastic & thermal solid material definition (SI units),
-/// carrying optional FDM interlayer strength metadata (`yield_strength_z`, `print_axis`).
+/// Homogeneous isotropic linear-elastic & thermal solid properties (SI units, optionally
+/// instantiated from a built-in `Solid Preset`), carrying optional FDM interlayer strength
+/// metadata (`yield_strength_z`, `print_axis`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MaterialSpec {
@@ -456,6 +540,7 @@ pub enum MechanicalBc {
     },
     /// Frictionless roller / symmetry boundary (`u · n = 0`, free tangential motion).
     /// When `normal` is `None`, uses the patch's area-weighted outward unit normal.
+    #[serde(alias = "symmetry")]
     Roller {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         normal: Option<[f64; 3]>,
@@ -900,12 +985,75 @@ impl Default for GciConfig {
     }
 }
 
-/// Configuration for single-turn `Parametric Sweep` execution.
+/// Polymorphic `Parametric Sweep` parameter value supporting numeric scalars and categorical
+/// identifiers (such as `Solid Preset` names `"al_6061_t6"`, `"steel_a36"`, `"petg_fdm"` or `print_axis`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SweepValue {
+    Number(f64),
+    Text(String),
+}
+
+impl SweepValue {
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Self::Number(v) => Some(*v),
+            Self::Text(_) => None,
+        }
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::Text(s) => Some(s.as_str()),
+            Self::Number(_) => None,
+        }
+    }
+
+    pub fn display_compact(&self) -> String {
+        match self {
+            Self::Number(v) => fmt_compact_num(*v),
+            Self::Text(s) => s.clone(),
+        }
+    }
+}
+
+impl From<f64> for SweepValue {
+    fn from(v: f64) -> Self {
+        Self::Number(v)
+    }
+}
+
+impl From<i32> for SweepValue {
+    fn from(v: i32) -> Self {
+        Self::Number(f64::from(v))
+    }
+}
+
+impl From<&str> for SweepValue {
+    fn from(s: &str) -> Self {
+        Self::Text(s.to_string())
+    }
+}
+
+impl From<String> for SweepValue {
+    fn from(s: String) -> Self {
+        Self::Text(s)
+    }
+}
+
+impl fmt::Display for SweepValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.display_compact())
+    }
+}
+
+/// Configuration for single-turn `Parametric Sweep` execution (numeric scalars and categorical
+/// values such as `Solid Preset` names in `[sweep.params]`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SweepConfig {
     #[serde(default)]
-    pub params: BTreeMap<String, Vec<f64>>,
+    pub params: BTreeMap<String, Vec<SweepValue>>,
     #[serde(default = "default_sweep_max_points")]
     pub max_points: usize,
     #[serde(default = "default_true")]
@@ -1708,6 +1856,17 @@ fn parse_raw_bc_mechanics_and_thermal(
     if let Some(ref c) = entry.constraint {
         mech_candidates.push(c.clone());
     }
+    if let Some(ref kind_str) = entry.kind {
+        match kind_str.trim().to_ascii_lowercase().as_str() {
+            "fixed" => mech_candidates.push(MechanicalBc::Fixed),
+            "roller" | "symmetry" => mech_candidates.push(MechanicalBc::Roller { normal: None }),
+            other => {
+                return Err(FeaError::InvalidCaseSpec(format!(
+                    "{context}.kind = '{other}' is unsupported (expected 'fixed', 'roller', or 'symmetry', or use explicit constraint/load fields)"
+                )));
+            }
+        }
+    }
     if entry.fixed == Some(true) {
         mech_candidates.push(MechanicalBc::Fixed);
     }
@@ -1818,7 +1977,7 @@ fn parse_raw_bc_mechanics_and_thermal(
 }
 
 fn normalize_raw_case_spec(raw: RawCaseSpec) -> Result<CaseSpec> {
-    let _ = &raw.display_units;
+    let display_units = resolve_display_units(raw.display_units.as_ref())?;
     for (label, val) in [
         ("point_loads", &raw.point_loads),
         ("point_load", &raw.point_load),
@@ -2128,7 +2287,7 @@ fn normalize_raw_case_spec(raw: RawCaseSpec) -> Result<CaseSpec> {
         unit: raw.unit,
         mode,
         default_free_patch: raw.default_free_patch,
-        display_units: ENGINEERING_DISPLAY_UNITS,
+        display_units,
         geometry,
         material,
         thermal: raw.thermal,
@@ -2926,8 +3085,19 @@ impl CaseSpec {
                         "sweep.params.{key} must contain at least one value"
                     )));
                 }
-                for &v in values {
-                    check_finite(v, &format!("sweep.params.{key}"))?;
+                for v in values {
+                    match v {
+                        SweepValue::Number(n) => {
+                            check_finite(*n, &format!("sweep.params.{key}"))?;
+                        }
+                        SweepValue::Text(s) => {
+                            if s.trim().is_empty() {
+                                return Err(FeaError::InvalidCaseSpec(format!(
+                                    "sweep.params.{key} contains an empty string value"
+                                )));
+                            }
+                        }
+                    }
                 }
             }
         }

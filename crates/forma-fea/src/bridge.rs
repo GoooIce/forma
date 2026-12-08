@@ -86,6 +86,9 @@ pub struct FeaVerifyResult {
     pub step_outputs: Vec<StepOutput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parsed_result: Option<CalculixResult>,
+    /// Non-fatal result parsing diagnostics (e.g. `.frd` failed to parse and fell back to `.dat`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parse_warnings: Vec<String>,
     pub summary: String,
 }
 
@@ -292,6 +295,7 @@ pub fn execute_calculix_verify(req: &FeaVerifyRequest) -> Result<FeaVerifyResult
             plan,
             step_outputs: Vec::new(),
             parsed_result: None,
+            parse_warnings: Vec::new(),
             summary,
         });
     }
@@ -322,24 +326,61 @@ pub fn execute_calculix_verify(req: &FeaVerifyRequest) -> Result<FeaVerifyResult
     };
     let frd_path = output_dir.join(format!("{}.frd", plan.case_stem));
     let dat_path = output_dir.join(format!("{}.dat", plan.case_stem));
+    let mut parse_warnings: Vec<String> = Vec::new();
     let parsed_result = if frd_path.is_file() {
-        parse_calculix_frd_file(&frd_path).ok()
+        match parse_calculix_frd_file(&frd_path) {
+            Ok(res) => Some(res),
+            Err(frd_err) => {
+                parse_warnings.push(format!(
+                    "failed to parse '{}': {frd_err}",
+                    frd_path.display()
+                ));
+                if dat_path.is_file() {
+                    match parse_calculix_dat_file(&dat_path) {
+                        Ok(res) => Some(res),
+                        Err(dat_err) => {
+                            return Err(FeaError::Bridge(format!(
+                                "CalculiX '{}' ran but failed to parse both '{}' ({frd_err}) and fallback '{}' ({dat_err})",
+                                plan.case_stem,
+                                frd_path.display(),
+                                dat_path.display()
+                            )));
+                        }
+                    }
+                } else {
+                    return Err(FeaError::Bridge(format!(
+                        "CalculiX '{}' ran but failed to parse '{}': {frd_err}",
+                        plan.case_stem,
+                        frd_path.display()
+                    )));
+                }
+            }
+        }
     } else if dat_path.is_file() {
-        parse_calculix_dat_file(&dat_path).ok()
+        match parse_calculix_dat_file(&dat_path) {
+            Ok(res) => Some(res),
+            Err(dat_err) => {
+                return Err(FeaError::Bridge(format!(
+                    "CalculiX '{}' ran but failed to parse '{}': {dat_err}",
+                    plan.case_stem,
+                    dat_path.display()
+                )));
+            }
+        }
     } else {
         None
     };
 
+    let parse_note = match (&parsed_result, parse_warnings.is_empty()) {
+        (Some(_), true) => "; parsed output",
+        (Some(_), false) => "; parsed fallback output with warning",
+        (None, _) => "",
+    };
     let summary = format!(
-        "Verified CalculiX '{}' via {} ({} step(s) succeeded{}).",
+        "Verified CalculiX '{}' via {} ({} step(s) succeeded{parse_note}).",
         plan.case_stem,
         req.mode.as_str(),
         outputs.len(),
-        if parsed_result.is_some() {
-            "; parsed output"
-        } else {
-            ""
-        }
     );
 
     Ok(FeaVerifyResult {
@@ -349,6 +390,7 @@ pub fn execute_calculix_verify(req: &FeaVerifyRequest) -> Result<FeaVerifyResult
         plan,
         step_outputs: outputs,
         parsed_result,
+        parse_warnings,
         summary,
     })
 }

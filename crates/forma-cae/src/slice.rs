@@ -163,7 +163,7 @@ pub fn render_slice_grid_2d_svg(grid: &SliceGrid2D, opts: &SliceRenderOptions) -
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\">"
     );
 
-    svg.push_str("<defs><linearGradient id=\"cfd_cbar\" x1=\"0\" y1=\"1\" x2=\"0\" y2=\"0\">");
+    svg.push_str("<defs><linearGradient id=\"cae_cbar\" x1=\"0\" y1=\"1\" x2=\"0\" y2=\"0\">");
     for s in 0..=8 {
         let t = (s as f64) / 8.0;
         let hex = rgba_to_hex(sample_colormap(t, opts.colormap));
@@ -301,7 +301,7 @@ pub fn render_slice_grid_2d_svg(grid: &SliceGrid2D, opts: &SliceRenderOptions) -
 
     let _ = writeln!(
         svg,
-        "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{:.1}\" fill=\"url(#cfd_cbar)\" stroke=\"#334155\" stroke-width=\"1\"/>",
+        "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{:.1}\" fill=\"url(#cae_cbar)\" stroke=\"#334155\" stroke-width=\"1\"/>",
         lay.cb_x, lay.cb_y, lay.cb_w, lay.cb_h
     );
     for step in 0..=4 {

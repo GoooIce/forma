@@ -395,7 +395,7 @@ pub struct FeaSolveSummary {
     pub n_dofs_thermal: usize,
     pub total_volume_m3: f64,
     pub mass_kg: f64,
-    #[serde(default = "default_display_units", skip_deserializing)]
+    #[serde(default = "default_display_units")]
     pub display_units: DisplayConventions,
     pub structural_factorization_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -434,7 +434,7 @@ impl FeaSolveSummary {
             n_dofs_thermal: res.n_dofs_thermal,
             total_volume_m3: res.total_volume_m3,
             mass_kg: res.mass_kg,
-            display_units: ENGINEERING_DISPLAY_UNITS,
+            display_units: spec.display_units,
             structural_factorization_count: res.structural_factorization_count,
             structural_backend: res.structural_backend,
             envelope: res.envelope.clone(),
@@ -554,6 +554,7 @@ impl FeaPipelineReport {
         }
 
         if let Some(ref s) = self.solve {
+            let use_si = s.display_units.is_si();
             if matches!(s.mode, AnalysisMode::Structural | AnalysisMode::ThermoElastic) {
                 let sf_str = if let Some(sf_z) = s.envelope.min_safety_factor_z {
                     format!(
@@ -563,11 +564,21 @@ impl FeaPipelineReport {
                 } else {
                     format!("SF={:.2}", s.envelope.min_safety_factor)
                 };
-                let _ = write!(
-                    out,
-                    "\n  stress: max_vm={:.2}MPa p99_vm={:.2}MPa disp={:.4}mm {sf_str}",
-                    s.max_vm_mpa, s.p99_vm_mpa, s.max_disp_mm,
-                );
+                if use_si {
+                    let _ = write!(
+                        out,
+                        "\n  stress: max_vm={}Pa p99_vm={}Pa disp={}m {sf_str}",
+                        fmt_compact_num(s.envelope.max_von_mises_pa),
+                        fmt_compact_num(s.envelope.p99_von_mises_pa),
+                        fmt_compact_num(s.envelope.max_disp_m),
+                    );
+                } else {
+                    let _ = write!(
+                        out,
+                        "\n  stress: max_vm={:.2}MPa p99_vm={:.2}MPa disp={:.4}mm {sf_str}",
+                        s.max_vm_mpa, s.p99_vm_mpa, s.max_disp_mm,
+                    );
+                }
                 if s.load_cases.len() > 1 {
                     let _ = write!(
                         out,
@@ -577,7 +588,12 @@ impl FeaPipelineReport {
                     );
                 }
             }
-            if let (Some(tmin), Some(tmax)) = (s.min_temp_c, s.max_temp_c) {
+            if use_si {
+                if let (Some(tmin_k), Some(tmax_k)) = (s.envelope.min_temp_k, s.envelope.max_temp_k)
+                {
+                    let _ = write!(out, "\n  temp: min={tmin_k:.2}K max={tmax_k:.2}K");
+                }
+            } else if let (Some(tmin), Some(tmax)) = (s.min_temp_c, s.max_temp_c) {
                 let _ = write!(out, "\n  temp: min={tmin:.2}°C max={tmax:.2}°C");
             }
         }

@@ -8,7 +8,7 @@ use forma_cae::canvas::{
     AXIS_COLOR, BG_COLOR, GRID_COLOR, MUTED_TEXT_COLOR, PLOT_BG_COLOR, TEXT_COLOR, TOL_COLOR,
 };
 use forma_cae::util::fmt_compact_num;
-use forma_cae::vec3::norm3;
+use forma_cae::vec3::{norm3, sub3};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -82,6 +82,9 @@ pub struct CalculixResult {
     pub max_temp_k: Option<f64>,
     /// Total resultant reaction force `[Fx, Fy, Fz]` in N.
     pub total_reaction_force_n: Option<[f64; 3]>,
+    /// Per-set resultant reaction forces parsed from `.dat` `total force ... for set <NAME>` tables.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub patch_reactions: BTreeMap<String, [f64; 3]>,
     /// Maximum heat flux magnitude `|q|` in W/m².
     pub max_heat_flux_w_m2: Option<f64>,
 }
@@ -435,6 +438,7 @@ pub fn parse_calculix_dat(input: &str) -> Result<CalculixResult> {
     };
 
     let mut section = DatSection::None;
+    let mut current_set_name: Option<String> = None;
     let mut explicit_total_rf: Option<[f64; 3]> = None;
     let mut stress_ip_seq = 0usize;
     let mut hfl_ip_seq = 0usize;
@@ -449,6 +453,13 @@ pub fn parse_calculix_dat(input: &str) -> Result<CalculixResult> {
 
         // Recognize CalculiX .dat section headers.
         if lower.contains("for set") && lower.contains("and time") {
+            current_set_name = lower.find("for set").and_then(|s_pos| {
+                let after = &trimmed[s_pos + "for set".len()..];
+                let after_low = &lower[s_pos + "for set".len()..];
+                let end = after_low.find("and time")?;
+                let name = after[..end].trim();
+                (!name.is_empty()).then(|| name.to_string())
+            });
             if let Some(t_pos) = lower.rfind("and time") {
                 if let Some(t_tok) = trimmed[t_pos + 8..].split_whitespace().next() {
                     if let Ok(t) = t_tok.parse::<f64>() {
@@ -519,6 +530,9 @@ pub fn parse_calculix_dat(input: &str) -> Result<CalculixResult> {
                     toks[1].parse::<f64>(),
                     toks[2].parse::<f64>(),
                 ) {
+                    if let Some(ref sname) = current_set_name {
+                        res.patch_reactions.insert(sname.clone(), [fx, fy, fz]);
+                    }
                     explicit_total_rf = Some([fx, fy, fz]);
                     any_data = true;
                 }
@@ -602,6 +616,21 @@ pub struct FeaRunMetrics {
     pub max_temp_k: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_reaction_force_n: Option<[f64; 3]>,
+    /// Optional per-node displacement vectors `[ux, uy, uz]` (SI m) keyed by 1-based node ID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub node_disp_m: BTreeMap<usize, [f64; 3]>,
+    /// Optional per-node von Mises equivalent stresses (SI Pa) keyed by 1-based node ID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub node_von_mises_pa: BTreeMap<usize, f64>,
+    /// Optional per-node temperatures (SI K) keyed by 1-based node ID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub node_temp_k: BTreeMap<usize, f64>,
+    /// Optional per-`Boundary Patch` resultant reaction force vectors `[Fx, Fy, Fz]` (SI N).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub patch_reactions: BTreeMap<String, [f64; 3]>,
+    /// Optional per-`Boundary Patch` integrated heat flows (SI W).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub patch_heat_flows: BTreeMap<String, f64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra_metrics: BTreeMap<String, f64>,
 }
@@ -619,9 +648,52 @@ impl FeaRunMetrics {
             .iter()
             .find(|lc| lc.name == res.envelope.governing_load_case)
             .or_else(|| res.load_cases.first());
-        let total_reaction_force_n = governing_lc
-            .and_then(|lc| lc.structural.as_ref())
-            .map(|st| st.total_reaction_force_n);
+        let st_opt = governing_lc.and_then(|lc| lc.structural.as_ref());
+        let th_opt = governing_lc.and_then(|lc| lc.thermal.as_ref());
+        let total_reaction_force_n = st_opt.map(|st| st.total_reaction_force_n);
+        let node_disp_m: BTreeMap<usize, [f64; 3]> = st_opt
+            .map(|st| {
+                st.node_disp_m
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &u)| (i + 1, u))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let node_von_mises_pa: BTreeMap<usize, f64> = st_opt
+            .map(|st| {
+                st.node_von_mises_pa
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &vm)| (i + 1, vm))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let node_temp_k: BTreeMap<usize, f64> = th_opt
+            .map(|th| {
+                th.node_temp_k
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &t)| (i + 1, t))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let patch_reactions: BTreeMap<String, [f64; 3]> = st_opt
+            .map(|st| {
+                st.patch_reactions
+                    .iter()
+                    .map(|pr| (pr.patch_name.clone(), pr.force_n))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let patch_heat_flows: BTreeMap<String, f64> = th_opt
+            .map(|th| {
+                th.patch_heat_flows
+                    .iter()
+                    .map(|ph| (ph.patch_name.clone(), ph.heat_in_w))
+                    .collect()
+            })
+            .unwrap_or_default();
         let min_safety_factor = if structural_active && res.envelope.min_safety_factor.is_finite() {
             Some(res.envelope.min_safety_factor)
         } else {
@@ -638,6 +710,11 @@ impl FeaRunMetrics {
             min_temp_k: res.envelope.min_temp_k,
             max_temp_k: res.envelope.max_temp_k,
             total_reaction_force_n,
+            node_disp_m,
+            node_von_mises_pa,
+            node_temp_k,
+            patch_reactions,
+            patch_heat_flows,
             extra_metrics: BTreeMap::new(),
         }
     }
@@ -664,6 +741,16 @@ impl FeaRunMetrics {
         } else {
             None
         };
+        // CalculiX `.frd` STRESS blocks are keyed by 1-based node IDs; `.dat` STRESS blocks are
+        // keyed by sequential integration-point index, so only populate nodal vM from `.frd`.
+        let node_von_mises_pa: BTreeMap<usize, f64> = if res.source_format == "calculix_frd" {
+            res.stresses
+                .iter()
+                .map(|(&nid, &s)| (nid, von_mises_stress(s)))
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
         Self {
             label: label.into(),
             solver: res.source_format.clone(),
@@ -675,29 +762,59 @@ impl FeaRunMetrics {
             min_temp_k: res.min_temp_k,
             max_temp_k: res.max_temp_k,
             total_reaction_force_n: res.total_reaction_force_n,
+            node_disp_m: res.displacements.clone(),
+            node_von_mises_pa,
+            node_temp_k: res.temperatures.clone(),
+            patch_reactions: res.patch_reactions.clone(),
+            patch_heat_flows: BTreeMap::new(),
             extra_metrics: BTreeMap::new(),
         }
+    }
+
+    fn has_any_metric_or_field(&self) -> bool {
+        self.max_disp_m.is_some()
+            || self.max_von_mises_pa.is_some()
+            || self.p99_von_mises_pa.is_some()
+            || self.min_safety_factor.is_some()
+            || self.min_temp_k.is_some()
+            || self.max_temp_k.is_some()
+            || !self.node_disp_m.is_empty()
+            || !self.node_von_mises_pa.is_empty()
+            || !self.node_temp_k.is_empty()
+            || !self.patch_reactions.is_empty()
+            || !self.patch_heat_flows.is_empty()
+            || !self.extra_metrics.is_empty()
     }
 
     /// Parse [`FeaRunMetrics`] flexibly from a `forma-fea` JSON summary (supports direct
     /// [`FeaRunMetrics`] schema, flat solver JSON reports, and nested `summary`/`load_cases` JSON).
     pub fn from_json_str(default_label: &str, input: &str) -> Result<Self> {
         let val: Value = serde_json::from_str(input)?;
-        if let Ok(mut direct) = serde_json::from_value::<Self>(val.clone()) {
-            if direct.max_disp_m.is_some()
-                || direct.max_von_mises_pa.is_some()
-                || direct.p99_von_mises_pa.is_some()
-                || direct.min_safety_factor.is_some()
-                || direct.max_temp_k.is_some()
-                || !direct.extra_metrics.is_empty()
-            {
-                if direct.label.trim().is_empty() {
-                    direct.label = default_label.to_string();
+        for candidate in [
+            Some(&val),
+            val.get("summary").filter(|v| v.is_object()),
+            val.get("report")
+                .and_then(|r| r.get("summary"))
+                .filter(|v| v.is_object()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Ok(mut direct) = serde_json::from_value::<Self>(candidate.clone()) {
+                if direct.has_any_metric_or_field() {
+                    if direct.label.trim().is_empty() {
+                        direct.label = val
+                            .get("case_name")
+                            .and_then(Value::as_str)
+                            .unwrap_or(default_label)
+                            .to_string();
+                    }
+                    if direct.solver.trim().is_empty() {
+                        direct.solver = "json".into();
+                    }
+                    backfill_patch_maps_from_report_json(&val, &mut direct);
+                    return Ok(direct);
                 }
-                if direct.solver.trim().is_empty() {
-                    direct.solver = "json".into();
-                }
-                return Ok(direct);
             }
         }
 
@@ -796,7 +913,7 @@ impl FeaRunMetrics {
             )));
         }
 
-        Ok(Self {
+        let mut parsed = Self {
             label,
             solver,
             n_nodes,
@@ -807,8 +924,15 @@ impl FeaRunMetrics {
             min_temp_k,
             max_temp_k,
             total_reaction_force_n,
+            node_disp_m: BTreeMap::new(),
+            node_von_mises_pa: BTreeMap::new(),
+            node_temp_k: BTreeMap::new(),
+            patch_reactions: BTreeMap::new(),
+            patch_heat_flows: BTreeMap::new(),
             extra_metrics: BTreeMap::new(),
-        })
+        };
+        backfill_patch_maps_from_report_json(&val, &mut parsed);
+        Ok(parsed)
     }
 
     /// Parse [`FeaRunMetrics`] from a CSV summary (`metric,value` key-value rows or header+data table).
@@ -1035,6 +1159,50 @@ impl FeaMetricDelta {
     }
 }
 
+/// Per-node field comparison across matched 1-based node IDs (`variant` minus `baseline`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NodeFieldDelta {
+    /// Field identifier (`"node_disp_m"`, `"node_von_mises_pa"`, or `"node_temp_k"`).
+    pub field: String,
+    /// SI unit (`"m"`, `"Pa"`, `"K"`).
+    pub unit: String,
+    /// Number of matched 1-based node IDs present in both baseline and variant.
+    pub n_matched_nodes: usize,
+    /// Root-mean-square error across matched nodes.
+    pub rms_abs_delta: f64,
+    /// Relative RMS error as a percentage of baseline RMS (`None` if baseline RMS is ~0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rms_rel_delta_pct: Option<f64>,
+    /// Maximum absolute pointwise delta across matched nodes.
+    pub max_abs_delta: f64,
+    /// 1-based node ID where `max_abs_delta` occurred.
+    pub max_delta_node_id: usize,
+    /// Relative max-abs error as a percentage of baseline peak magnitude (`None` if baseline peak is ~0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rel_delta_pct: Option<f64>,
+    pub status: FeaMetricStatus,
+}
+
+/// Per-`Boundary Patch` reaction force or integrated heat-flow delta (`variant` minus `baseline`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PatchMetricDelta {
+    /// Canonical `Boundary Patch` name.
+    pub patch: String,
+    /// Quantity identifier (`"reaction_force_mag_n"` or `"heat_flow_w"`).
+    pub metric: String,
+    /// SI unit (`"N"` or `"W"`).
+    pub unit: String,
+    pub baseline: f64,
+    pub variant: f64,
+    pub abs_delta: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rel_delta_pct: Option<f64>,
+    /// Component-wise reaction force delta `[dFx, dFy, dFz]` in N (when comparing patch reactions).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vector_abs_delta: Option<[f64; 3]>,
+    pub status: FeaMetricStatus,
+}
+
 /// Structured comparison report returned by [`compare_fea_runs`] and [`compare_fea_files`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FeaCompareReport {
@@ -1044,6 +1212,10 @@ pub struct FeaCompareReport {
     pub max_rel_delta_pct: Option<f64>,
     pub tolerance_pct: f64,
     pub metrics: Vec<FeaMetricDelta>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub node_deltas: Vec<NodeFieldDelta>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub patch_deltas: Vec<PatchMetricDelta>,
     #[serde(default)]
     pub warnings: Vec<String>,
 }
@@ -1053,10 +1225,30 @@ impl FeaCompareReport {
         self.metrics.iter().find(|m| m.name == name)
     }
 
+    pub fn node_delta(&self, field: &str) -> Option<&NodeFieldDelta> {
+        self.node_deltas.iter().find(|d| d.field == field)
+    }
+
+    pub fn patch_delta(&self, patch: &str, metric: &str) -> Option<&PatchMetricDelta> {
+        let key = canonical_patch_key(patch);
+        self.patch_deltas
+            .iter()
+            .find(|p| canonical_patch_key(&p.patch) == key && p.metric == metric)
+    }
+
     /// Compact token-efficient engineering comparison summary for CLI / MCP output.
     pub fn format_compact(&self) -> String {
+        let any_warn = self.metrics.iter().any(|m| m.status == FeaMetricStatus::Warn)
+            || self
+                .node_deltas
+                .iter()
+                .any(|d| d.status == FeaMetricStatus::Warn)
+            || self
+                .patch_deltas
+                .iter()
+                .any(|p| p.status == FeaMetricStatus::Warn);
         let status = if self.passed {
-            if self.metrics.iter().any(|m| m.status == FeaMetricStatus::Warn) {
+            if any_warn {
                 "WARN"
             } else {
                 "PASS"
@@ -1064,7 +1256,7 @@ impl FeaCompareReport {
         } else {
             "FAIL"
         };
-        let mut out = String::with_capacity(256);
+        let mut out = String::with_capacity(320);
         let _ = write!(
             out,
             "FEA compare {status} ({} vs {}, tol={:.1}%):",
@@ -1092,6 +1284,52 @@ impl FeaCompareReport {
                 );
             }
         }
+        for nd in &self.node_deltas {
+            let rel_str = nd
+                .rms_rel_delta_pct
+                .map(|p| format!(" ({p:.2}%)"))
+                .unwrap_or_default();
+            let _ = write!(
+                out,
+                "\n  nodes({}, n={}): rms={}{}{rel_str}, max={}{}@#{} [{}]",
+                nd.field,
+                nd.n_matched_nodes,
+                fmt_compact_num(nd.rms_abs_delta),
+                nd.unit,
+                fmt_compact_num(nd.max_abs_delta),
+                nd.unit,
+                nd.max_delta_node_id,
+                nd.status.as_str()
+            );
+        }
+        for pd in &self.patch_deltas {
+            let short_m = match pd.metric.as_str() {
+                "reaction_force_mag_n" => "reaction_F",
+                "heat_flow_w" => "heat_Q",
+                other => other,
+            };
+            let sign = if pd.abs_delta >= 0.0 { "+" } else { "" };
+            if let Some(pct) = pd.rel_delta_pct {
+                let psign = if pct >= 0.0 { "+" } else { "" };
+                let _ = write!(
+                    out,
+                    "\n  patch({}.{short_m}): {psign}{pct:.2}% ({sign}{}{}) [{}]",
+                    pd.patch,
+                    fmt_compact_num(pd.abs_delta),
+                    pd.unit,
+                    pd.status.as_str()
+                );
+            } else {
+                let _ = write!(
+                    out,
+                    "\n  patch({}.{short_m}): {sign}{}{} [{}]",
+                    pd.patch,
+                    fmt_compact_num(pd.abs_delta),
+                    pd.unit,
+                    pd.status.as_str()
+                );
+            }
+        }
         if !self.warnings.is_empty() {
             let _ = write!(out, "\n  warn: {}", self.warnings.join("; "));
         }
@@ -1107,6 +1345,217 @@ impl FeaCompareReport {
     }
 }
 
+fn backfill_patch_maps_from_report_json(val: &Value, metrics: &mut FeaRunMetrics) {
+    let lc_opt = val
+        .get("solve")
+        .and_then(|s| {
+            let gov = s
+                .get("envelope")
+                .and_then(|e| e.get("governing_load_case"))
+                .and_then(Value::as_str);
+            let lcs = s.get("load_cases").and_then(Value::as_array)?;
+            gov.and_then(|name| {
+                lcs.iter()
+                    .find(|lc| lc.get("name").and_then(Value::as_str) == Some(name))
+            })
+            .or_else(|| lcs.first())
+        })
+        .or_else(|| {
+            val.get("load_cases")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+        });
+    let Some(lc) = lc_opt else {
+        return;
+    };
+    if metrics.patch_reactions.is_empty() {
+        if let Some(arr) = lc.get("patch_reactions").and_then(Value::as_array) {
+            for item in arr {
+                if let (Some(name), Some(f)) = (
+                    item.get("patch_name").and_then(Value::as_str),
+                    item.get("force_n").and_then(Value::as_array),
+                ) {
+                    if f.len() >= 3 {
+                        if let (Some(fx), Some(fy), Some(fz)) =
+                            (f[0].as_f64(), f[1].as_f64(), f[2].as_f64())
+                        {
+                            metrics.patch_reactions.insert(name.to_string(), [fx, fy, fz]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if metrics.patch_heat_flows.is_empty() {
+        if let Some(arr) = lc.get("patch_heat_flows").and_then(Value::as_array) {
+            for item in arr {
+                if let (Some(name), Some(q)) = (
+                    item.get("patch_name").and_then(Value::as_str),
+                    item.get("heat_in_w")
+                        .or_else(|| item.get("heat_flow_w"))
+                        .and_then(Value::as_f64),
+                ) {
+                    if q.is_finite() {
+                        metrics.patch_heat_flows.insert(name.to_string(), q);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn canonical_patch_key(name: &str) -> String {
+    let trimmed = name.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    lower
+        .strip_prefix("patch_")
+        .unwrap_or(lower.as_str())
+        .to_string()
+}
+
+fn classify_rel_pct(
+    rel_pct: Option<f64>,
+    baseline_scale: f64,
+    abs_err: f64,
+    full_match: bool,
+    tol: FeaCompareTolerance,
+) -> FeaMetricStatus {
+    if !full_match {
+        return FeaMetricStatus::Info;
+    }
+    match rel_pct {
+        Some(pct) => {
+            let ap = pct.abs();
+            if ap <= tol.warn_rel_delta_pct {
+                FeaMetricStatus::Pass
+            } else if ap <= tol.max_rel_delta_pct {
+                FeaMetricStatus::Warn
+            } else {
+                FeaMetricStatus::Fail
+            }
+        }
+        None => {
+            if baseline_scale <= 1e-15 && abs_err <= 1e-15 {
+                FeaMetricStatus::Pass
+            } else {
+                FeaMetricStatus::Info
+            }
+        }
+    }
+}
+
+fn compare_node_vec3_field(
+    field: &str,
+    unit: &str,
+    base: &BTreeMap<usize, [f64; 3]>,
+    var: &BTreeMap<usize, [f64; 3]>,
+    tol: FeaCompareTolerance,
+) -> Option<NodeFieldDelta> {
+    if base.is_empty() || var.is_empty() {
+        return None;
+    }
+    let mut n_matched = 0usize;
+    let mut sum_sq_err = 0.0_f64;
+    let mut sum_sq_base = 0.0_f64;
+    let mut max_abs = 0.0_f64;
+    let mut max_node = 0usize;
+    let mut max_base = 0.0_f64;
+    for (&nid, &bv) in base {
+        let Some(&vv) = var.get(&nid) else {
+            continue;
+        };
+        let err = norm3(sub3(vv, bv));
+        let bmag = norm3(bv);
+        if !err.is_finite() || !bmag.is_finite() {
+            continue;
+        }
+        n_matched += 1;
+        sum_sq_err += err * err;
+        sum_sq_base += bmag * bmag;
+        max_base = max_base.max(bmag);
+        if err > max_abs || n_matched == 1 {
+            max_abs = err;
+            max_node = nid;
+        }
+    }
+    if n_matched == 0 {
+        return None;
+    }
+    let rms_abs = (sum_sq_err / (n_matched as f64)).sqrt();
+    let rms_base = (sum_sq_base / (n_matched as f64)).sqrt();
+    let rms_rel = (rms_base > 1e-15).then_some(100.0 * rms_abs / rms_base);
+    let max_rel = (max_base > 1e-15).then_some(100.0 * max_abs / max_base);
+    let full_match = n_matched == base.len() && n_matched == var.len();
+    let status = classify_rel_pct(rms_rel.or(max_rel), rms_base.max(max_base), max_abs, full_match, tol);
+    Some(NodeFieldDelta {
+        field: field.to_string(),
+        unit: unit.to_string(),
+        n_matched_nodes: n_matched,
+        rms_abs_delta: rms_abs,
+        rms_rel_delta_pct: rms_rel,
+        max_abs_delta: max_abs,
+        max_delta_node_id: max_node,
+        max_rel_delta_pct: max_rel,
+        status,
+    })
+}
+
+fn compare_node_scalar_field(
+    field: &str,
+    unit: &str,
+    base: &BTreeMap<usize, f64>,
+    var: &BTreeMap<usize, f64>,
+    tol: FeaCompareTolerance,
+) -> Option<NodeFieldDelta> {
+    if base.is_empty() || var.is_empty() {
+        return None;
+    }
+    let mut n_matched = 0usize;
+    let mut sum_sq_err = 0.0_f64;
+    let mut sum_sq_base = 0.0_f64;
+    let mut max_abs = 0.0_f64;
+    let mut max_node = 0usize;
+    let mut max_base = 0.0_f64;
+    for (&nid, &bv) in base {
+        let Some(&vv) = var.get(&nid) else {
+            continue;
+        };
+        let err = (vv - bv).abs();
+        let bmag = bv.abs();
+        if !err.is_finite() || !bmag.is_finite() {
+            continue;
+        }
+        n_matched += 1;
+        sum_sq_err += err * err;
+        sum_sq_base += bmag * bmag;
+        max_base = max_base.max(bmag);
+        if err > max_abs || n_matched == 1 {
+            max_abs = err;
+            max_node = nid;
+        }
+    }
+    if n_matched == 0 {
+        return None;
+    }
+    let rms_abs = (sum_sq_err / (n_matched as f64)).sqrt();
+    let rms_base = (sum_sq_base / (n_matched as f64)).sqrt();
+    let rms_rel = (rms_base > 1e-15).then_some(100.0 * rms_abs / rms_base);
+    let max_rel = (max_base > 1e-15).then_some(100.0 * max_abs / max_base);
+    let full_match = n_matched == base.len() && n_matched == var.len();
+    let status = classify_rel_pct(rms_rel.or(max_rel), rms_base.max(max_base), max_abs, full_match, tol);
+    Some(NodeFieldDelta {
+        field: field.to_string(),
+        unit: unit.to_string(),
+        n_matched_nodes: n_matched,
+        rms_abs_delta: rms_abs,
+        rms_rel_delta_pct: rms_rel,
+        max_abs_delta: max_abs,
+        max_delta_node_id: max_node,
+        max_rel_delta_pct: max_rel,
+        status,
+    })
+}
+
 fn short_fea_metric_name(name: &str) -> &str {
     match name {
         "max_disp_m" => "max_disp",
@@ -1120,13 +1569,16 @@ fn short_fea_metric_name(name: &str) -> &str {
     }
 }
 
-/// Quantitatively compare `variant` against `baseline` (e.g. `Screening Solver` vs CalculiX `Reference Solver`).
+/// Quantitatively compare `variant` against `baseline` (e.g. `Screening Solver` vs CalculiX `Reference Solver`),
+/// including global summary metrics, per-node field RMS/max-abs deltas, and per-`Boundary Patch` deltas.
 pub fn compare_fea_runs(
     baseline: &FeaRunMetrics,
     variant: &FeaRunMetrics,
     tol: FeaCompareTolerance,
 ) -> FeaCompareReport {
     let mut metrics = Vec::new();
+    let mut node_deltas = Vec::new();
+    let mut patch_deltas = Vec::new();
     let mut warnings = Vec::new();
 
     if let (Some(b), Some(v)) = (baseline.max_disp_m, variant.max_disp_m) {
@@ -1162,16 +1614,108 @@ pub fn compare_fea_runs(
         }
     }
 
-    if metrics.is_empty() {
+    // Per-node RMS & max-abs deltas across matched 1-based node IDs.
+    if let Some(d) = compare_node_vec3_field(
+        "node_disp_m",
+        "m",
+        &baseline.node_disp_m,
+        &variant.node_disp_m,
+        tol,
+    ) {
+        node_deltas.push(d);
+    }
+    if let Some(d) = compare_node_scalar_field(
+        "node_von_mises_pa",
+        "Pa",
+        &baseline.node_von_mises_pa,
+        &variant.node_von_mises_pa,
+        tol,
+    ) {
+        node_deltas.push(d);
+    }
+    if let Some(d) = compare_node_scalar_field(
+        "node_temp_k",
+        "K",
+        &baseline.node_temp_k,
+        &variant.node_temp_k,
+        tol,
+    ) {
+        node_deltas.push(d);
+    }
+
+    // Per-Boundary-Patch reaction force & heat flow deltas (canonicalizing `PATCH_` prefix).
+    let var_patch_rf: BTreeMap<String, (&str, [f64; 3])> = variant
+        .patch_reactions
+        .iter()
+        .map(|(k, &v)| (canonical_patch_key(k), (k.as_str(), v)))
+        .collect();
+    for (b_name, &bf) in &baseline.patch_reactions {
+        let key = canonical_patch_key(b_name);
+        if let Some(&(_v_name, vf)) = var_patch_rf.get(&key) {
+            let delta = FeaMetricDelta::compute(
+                "reaction_force_mag_n",
+                "N",
+                norm3(bf),
+                norm3(vf),
+                tol,
+            );
+            patch_deltas.push(PatchMetricDelta {
+                patch: key,
+                metric: delta.name,
+                unit: delta.unit,
+                baseline: delta.baseline,
+                variant: delta.variant,
+                abs_delta: delta.abs_delta,
+                rel_delta_pct: delta.rel_delta_pct,
+                vector_abs_delta: Some(sub3(vf, bf)),
+                status: delta.status,
+            });
+        }
+    }
+
+    let var_patch_q: BTreeMap<String, (&str, f64)> = variant
+        .patch_heat_flows
+        .iter()
+        .map(|(k, &v)| (canonical_patch_key(k), (k.as_str(), v)))
+        .collect();
+    for (b_name, &bq) in &baseline.patch_heat_flows {
+        let key = canonical_patch_key(b_name);
+        if let Some(&(_v_name, vq)) = var_patch_q.get(&key) {
+            let delta = FeaMetricDelta::compute("heat_flow_w", "W", bq, vq, tol);
+            patch_deltas.push(PatchMetricDelta {
+                patch: key,
+                metric: delta.name,
+                unit: delta.unit,
+                baseline: delta.baseline,
+                variant: delta.variant,
+                abs_delta: delta.abs_delta,
+                rel_delta_pct: delta.rel_delta_pct,
+                vector_abs_delta: None,
+                status: delta.status,
+            });
+        }
+    }
+
+    if metrics.is_empty() && node_deltas.is_empty() && patch_deltas.is_empty() {
         warnings.push("no overlapping comparable FEA metrics found between baseline and variant".into());
     }
 
     let max_rel_delta_pct = metrics
         .iter()
         .filter_map(|m| m.rel_delta_pct.map(f64::abs))
+        .chain(
+            node_deltas
+                .iter()
+                .filter(|d| d.status != FeaMetricStatus::Info)
+                .filter_map(|d| d.rms_rel_delta_pct.map(f64::abs)),
+        )
+        .chain(patch_deltas.iter().filter_map(|p| p.rel_delta_pct.map(f64::abs)))
         .reduce(f64::max);
-    let passed = !metrics.is_empty()
-        && metrics.iter().all(|m| m.status != FeaMetricStatus::Fail);
+    let has_any = !metrics.is_empty() || !node_deltas.is_empty() || !patch_deltas.is_empty();
+    let passed = has_any
+        && metrics.iter().all(|m| m.status != FeaMetricStatus::Fail)
+        && node_deltas.iter().all(|d| d.status != FeaMetricStatus::Fail)
+        && patch_deltas.iter().all(|p| p.status != FeaMetricStatus::Fail);
 
     FeaCompareReport {
         baseline_label: baseline.label.clone(),
@@ -1180,6 +1724,8 @@ pub fn compare_fea_runs(
         max_rel_delta_pct,
         tolerance_pct: tol.max_rel_delta_pct,
         metrics,
+        node_deltas,
+        patch_deltas,
         warnings,
     }
 }

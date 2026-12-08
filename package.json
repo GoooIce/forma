@@ -45,6 +45,7 @@
     "bin/",
     "lib/",
     "docs/",
+    "!docs/research/**",
     "wasm/forma.wasm",
     "grammar/forma_pipe.gbnf",
     "SKILL.md",

@@ -36,6 +36,19 @@ use std::time::Instant;
 /// whenever the requested ratio is `>= 1.25`.
 const PREFERRED_MIN_RATIO: f64 = 1.25;
 
+/// Parse a CLI or MCP GCI target string (`max_disp`, `p99_vm`, `max_vm`, `max_temp` and common aliases).
+pub fn parse_gci_target(raw: &str) -> Result<GciTarget> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "max_disp" | "disp" | "displacement" => Ok(GciTarget::MaxDisp),
+        "p99_vm" | "p99" | "p99_von_mises" => Ok(GciTarget::P99Vm),
+        "max_vm" | "vm" | "von_mises" => Ok(GciTarget::MaxVm),
+        "max_temp" | "temp" | "temperature" => Ok(GciTarget::MaxTemp),
+        other => Err(FeaError::InvalidCaseSpec(format!(
+            "unknown GCI target '{other}' (expected max_disp|p99_vm|max_vm|max_temp)"
+        ))),
+    }
+}
+
 /// Options controlling [`run_fea_gci`] and [`run_fea_gci_on_surface`].
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct FeaGciOptions {

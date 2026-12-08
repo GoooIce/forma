@@ -11,6 +11,9 @@ use crate::pipeline::{ArtifactKind, ArtifactRecord};
 use crate::post::{fmt_compact_num, RunSummary};
 use crate::solver::solve_screening;
 use crate::vec3::{norm3, scale3};
+use forma_cae::script_rewrite::{
+    inject_geometry_scalar, is_valid_forma_ident, script_contains_identifier,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -808,144 +811,6 @@ fn apply_hook_override(
 
     hook.params.insert(param_name.to_string(), value);
     Ok(SweepParamTarget::PhysicsHook)
-}
-
-fn is_valid_forma_ident(name: &str) -> bool {
-    let mut bytes = name.bytes();
-    let Some(first) = bytes.next() else {
-        return false;
-    };
-    (first.is_ascii_alphabetic() || first == b'_')
-        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
-}
-
-fn is_top_level_assignment_for(line: &str, var: &str) -> bool {
-    let trimmed = line.trim_start();
-    let Some(rest) = trimmed.strip_prefix(var) else {
-        return false;
-    };
-    if let Some(next_ch) = rest.chars().next() {
-        if next_ch.is_ascii_alphanumeric() || next_ch == '_' {
-            return false;
-        }
-    }
-    let after_ws = rest.trim_start();
-    after_ws.starts_with('=') && !after_ws.starts_with("==")
-}
-
-fn script_contains_identifier(script: &str, ident: &str) -> bool {
-    let bytes = script.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
-    while i < len {
-        let b = bytes[i];
-        if b == b'#' {
-            while i < len && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if b == b'"' {
-            i += 1;
-            while i < len && bytes[i] != b'"' {
-                i += 1;
-            }
-            if i < len {
-                i += 1;
-            }
-            continue;
-        }
-        if b.is_ascii_alphabetic() || b == b'_' {
-            let start = i;
-            i += 1;
-            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
-            }
-            if &script[start..i] == ident {
-                return true;
-            }
-            continue;
-        }
-        i += 1;
-    }
-    false
-}
-
-fn split_code_and_comment(line: &str) -> (&str, &str) {
-    let mut in_string = false;
-    for (idx, ch) in line.char_indices() {
-        if ch == '"' {
-            in_string = !in_string;
-        } else if ch == '#' && !in_string {
-            return (&line[..idx], &line[idx..]);
-        }
-    }
-    (line, "")
-}
-
-fn split_statements_outside_strings(code: &str) -> Vec<&str> {
-    let mut stmts = Vec::new();
-    let mut in_string = false;
-    let mut start = 0usize;
-    for (idx, ch) in code.char_indices() {
-        if ch == '"' {
-            in_string = !in_string;
-        } else if ch == ';' && !in_string {
-            stmts.push(&code[start..idx]);
-            start = idx + 1;
-        }
-    }
-    stmts.push(&code[start..]);
-    stmts
-}
-
-fn inject_geometry_scalar(script: &str, var: &str, value: f64) -> String {
-    let mut replaced = false;
-    let mut out = String::with_capacity(script.len() + var.len() + 24);
-    for line in script.split_inclusive('\n') {
-        let (body, ending) = if let Some(stripped) = line.strip_suffix("\r\n") {
-            (stripped, "\r\n")
-        } else if let Some(stripped) = line.strip_suffix('\n') {
-            (stripped, "\n")
-        } else {
-            (line, "")
-        };
-        let (code, comment) = split_code_and_comment(body);
-        let stmts = split_statements_outside_strings(code);
-        let mut line_replaced = false;
-        let mut rebuilt = String::new();
-        for (idx, stmt) in stmts.iter().enumerate() {
-            if idx > 0 {
-                rebuilt.push(';');
-            }
-            if is_top_level_assignment_for(stmt, var) {
-                let lead_len = stmt.len() - stmt.trim_start().len();
-                let trail_len = stmt.len() - stmt.trim_end().len();
-                let leading = &stmt[..lead_len];
-                let trailing = &stmt[stmt.len() - trail_len..];
-                let _ = write!(rebuilt, "{leading}{var} = {value}{trailing}");
-                line_replaced = true;
-                replaced = true;
-            } else {
-                rebuilt.push_str(stmt);
-            }
-        }
-        if line_replaced {
-            out.push_str(&rebuilt);
-            out.push_str(comment);
-            out.push_str(ending);
-        } else {
-            out.push_str(line);
-        }
-    }
-    if replaced {
-        out
-    } else {
-        let mut prepended = String::with_capacity(script.len() + var.len() + 24);
-        let _ = writeln!(prepended, "{var} = {value}");
-        prepended.push_str(script);
-        prepended
-    }
 }
 
 fn apply_geometry_scalar_override(

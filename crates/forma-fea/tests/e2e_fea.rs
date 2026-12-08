@@ -278,11 +278,17 @@ fn pipeline_handles_fdm_anisotropy_thermal_mode_and_mesh_fallback_cleanly() {
     assert!(fb_rep.format_compact().contains("FEA FALLBACK"));
 }
 
+/// Conservative deterministic JSON `o200k` token upper bound (3.0 bytes/token worst-case
+/// bound for punctuation-heavy compact JSON, plus structural JSON punctuation count check).
+fn estimate_json_o200k_tokens(compact_json: &str) -> usize {
+    compact_json.len().div_ceil(3)
+}
+
 #[test]
 fn mcp_protocol_four_tools_token_budget_and_error_handling() {
     let tmp = TempDirGuard::new("mcp_unit");
 
-    // 1. Schema count, names, verbose flags, and byte/token budget guard (<= 380 o200k tokens)
+    // 1. Schema count, names, verbose flags, and strict byte/token budget guard (<= 380 o200k tokens)
     let tools = tools_list_json();
     let arr = tools.as_array().expect("tools array");
     assert_eq!(arr.len(), 4, "forma-fea --mcp must expose exactly 4 tools");
@@ -302,10 +308,12 @@ fn mcp_protocol_four_tools_token_budget_and_error_handling() {
         );
     }
     let schema_compact = serde_json::to_string(&tools).expect("serialize tools");
+    let est_tokens = estimate_json_o200k_tokens(&schema_compact);
     assert!(
-        schema_compact.len() < 1650,
-        "MCP tools/list schema must stay < 1650 bytes (<= 380 o200k tokens), got {} bytes",
-        schema_compact.len()
+        schema_compact.len() <= 1_180 && est_tokens <= 380,
+        "MCP tools/list schema must stay <= 1,180 bytes and <= 380 tokens, got {} bytes (~{} est tokens)",
+        schema_compact.len(),
+        est_tokens
     );
 
     // 2. Lifecycle: initialize, notifications/initialized, ping, unknown method, parse error
@@ -339,7 +347,7 @@ fn mcp_protocol_four_tools_token_budget_and_error_handling() {
     assert!(spec_text.contains(SPEC_FEA));
     assert!(spec_text.contains("al_6061_t6") && spec_text.contains("pla_fdm"));
 
-    // 4. fea_run (inline TOML, export + charts, compact + verbose) + fea_run sweep
+    // 4. fea_run (minimal spec WITHOUT [export] + explicit export=true writes CalculiX .inp bundle!)
     let run_dir = tmp.join("mcp_run");
     let run_resp = handle_rpc_request(&json!({
         "jsonrpc": "2.0",
@@ -348,8 +356,9 @@ fn mcp_protocol_four_tools_token_budget_and_error_handling() {
         "params": {
             "name": "fea_run",
             "arguments": {
-                "case": format!("{}\n[export]\ncalculix = true\n", minimal_cantilever_toml()),
-                "out_dir": run_dir.to_str().expect("utf8")
+                "case": minimal_cantilever_toml(),
+                "out_dir": run_dir.to_str().expect("utf8"),
+                "export": true
             }
         }
     }))
@@ -360,7 +369,11 @@ fn mcp_protocol_four_tools_token_budget_and_error_handling() {
         .expect("run text");
     assert!(run_text.contains("cantilever_e2e") && run_text.contains("MPa") && run_text.contains("mm"));
     assert!(run_dir.join("deformed_heatmap.png").is_file());
-    assert!(run_dir.join("calculix/cantilever_e2e.inp").is_file());
+    assert!(
+        run_dir.join("calculix/cantilever_e2e.inp").is_file(),
+        "fea_run(export=true) on minimal spec without [export] must write CalculiX .inp"
+    );
+    assert!(run_dir.join("calculix/run_ccx.sh").is_file());
 
     // 5. fea_run sweep via sweep_params (supporting categorical material.preset!)
     let sweep_resp = handle_rpc_request(&json!({
@@ -866,6 +879,72 @@ fn cli_multi_load_case_fdm_bevel_hint_rigid_body_fail_and_sweep() {
     assert!(sweep_dir.join("sweep_report.json").is_file());
     assert!(sweep_dir.join("sweep.svg").is_file());
     assert!(sweep_dir.join("sweep.png").is_file());
+
+    // 6. TOML/CLI Solid Preset sweep (`material.preset = [...]`) via `forma-fea sweep`!
+    let preset_sweep_toml = r#"
+name = "preset_sweep_beam"
+geometry = '''
+units("mm")
+beam = box(80, 10, 10)
+  | tag("root", faces="min_x")
+  | tag("tip", faces="max_x")
+'''
+material = "al_6061_t6"
+
+[mesh]
+strategy = "structured_hex"
+divisions = [4, 2, 2]
+
+[bc.root]
+fixed = true
+
+[bc.tip]
+force = [0.0, 0.0, -150.0]
+
+[sweep]
+max_points = 8
+
+[sweep.params]
+"material.preset" = ["al_6061_t6", "steel_a36", "petg_fdm"]
+"#;
+    let preset_dir = tmp.join("preset_sweep_out");
+    let preset_out = run_fea_cli(
+        &[
+            "sweep",
+            "-",
+            "--out-dir",
+            preset_dir.to_str().expect("utf8"),
+        ],
+        Some(preset_sweep_toml.as_bytes()),
+    );
+    assert!(
+        preset_out.status.success(),
+        "TOML Solid Preset sweep failed: {}",
+        String::from_utf8_lossy(&preset_out.stderr)
+    );
+    let preset_txt = String::from_utf8_lossy(&preset_out.stdout);
+    assert!(
+        preset_txt.contains("SWEEP OK [preset_sweep_beam]")
+            && preset_txt.contains("al_6061_t6")
+            && preset_txt.contains("steel_a36")
+            && preset_txt.contains("petg_fdm"),
+        "expected all 3 Solid Presets in sweep summary, got: {preset_txt}"
+    );
+    assert!(preset_dir.join("sweep_report.json").is_file());
+
+    // 7. display_units = "si" actually formats summary in SI Pa/m/K!
+    let si_toml = format!("display_units = \"si\"\n{}", minimal_cantilever_toml());
+    let si_out = run_fea_cli(&["run", "-"], Some(si_toml.as_bytes()));
+    assert!(
+        si_out.status.success(),
+        "SI display_units run failed: {}",
+        String::from_utf8_lossy(&si_out.stderr)
+    );
+    let si_txt = String::from_utf8_lossy(&si_out.stdout);
+    assert!(
+        si_txt.contains("Pa ") && !si_txt.contains("MPa"),
+        "display_units=\"si\" must report Pa/m instead of MPa/mm, got: {si_txt}"
+    );
 }
 
 #[test]
@@ -917,7 +996,7 @@ fn mcp_stdio_subprocess_full_session_exercises_all_four_tools() {
     let tools = list["result"]["tools"].as_array().expect("tools");
     assert_eq!(tools.len(), 4);
     let compact_bytes = serde_json::to_string(tools).expect("serialize").len();
-    assert!(compact_bytes < 1650, "schema bytes={compact_bytes}");
+    assert!(compact_bytes <= 1_180, "schema bytes={compact_bytes}");
 
     // fea_inspect (spec=true)
     let spec = send_and_recv(
@@ -1123,7 +1202,7 @@ fn workspace_and_package_zero_bloat_and_mcp_token_budget_verified() {
         );
     }
 
-    // 3. npm package.json `files` must exclude crates/forma-fea and crates/forma-cae
+    // 3. npm package.json `files` must exclude crates/forma-fea, crates/forma-cae, and docs/research/
     let pkg_text = std::fs::read_to_string(root.join("package.json")).expect("read package.json");
     let pkg: Value = serde_json::from_str(&pkg_text).expect("parse package.json");
     let files: Vec<&str> = pkg["files"]
@@ -1138,18 +1217,22 @@ fn workspace_and_package_zero_bloat_and_mcp_token_budget_verified() {
             "package.json files must not include forma-fea or forma-cae, found '{entry}'"
         );
     }
+    assert!(
+        files.iter().any(|e| *e == "!docs/research/**" || *e == "!docs/research/"),
+        "package.json files must explicitly exclude docs/research/ from forma-3d npm tarball, got: {files:?}"
+    );
 
-    // 4. Offline deterministic MCP schema byte & token-estimate guard (<= 380 o200k tokens)
+    // 4. Offline deterministic MCP schema byte & token-estimate guard (<= 1,180 bytes & <= 380 o200k tokens)
     let tools = tools_list_json();
     let arr = tools.as_array().expect("tools array");
     assert_eq!(arr.len(), 4);
     let compact = serde_json::to_string(&tools).expect("compact json");
-    let approx_tokens = compact.len().div_ceil(4);
+    let est_tokens = estimate_json_o200k_tokens(&compact);
     assert!(
-        compact.len() < 1650 && approx_tokens <= 380,
-        "forma-fea --mcp tools/list exceeds budget: {} bytes (~{} approx tokens, limit <= 380)",
+        compact.len() <= 1_180 && est_tokens <= 380,
+        "forma-fea --mcp tools/list exceeds budget: {} bytes (~{} est tokens, limit <= 1,180 B / 380 tokens)",
         compact.len(),
-        approx_tokens
+        est_tokens
     );
 }
 

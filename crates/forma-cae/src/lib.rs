@@ -14,6 +14,7 @@ pub mod mesher;
 pub mod mms;
 pub mod patches;
 pub mod schema;
+pub mod script_rewrite;
 pub mod slice;
 pub mod sparse;
 pub mod surface_index;
@@ -55,6 +56,10 @@ pub use patches::{
     BoundSurfacePatch, PatchQuery,
 };
 pub use schema::{ChartFormat, GeometrySpec, LengthUnit, ScriptDialect, SlicePlane};
+pub use script_rewrite::{
+    inject_geometry_scalar, is_top_level_assignment_for, is_valid_forma_ident,
+    script_contains_identifier,
+};
 pub use slice::{
     convex_hull_ccw, plane_axes, point_in_convex_ccw, polygon_area_2d, push_unique_2d,
     render_slice_grid_2d_png, render_slice_grid_2d_svg, resolve_grid_dims, SliceGrid2D,

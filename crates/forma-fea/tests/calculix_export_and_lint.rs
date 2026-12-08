@@ -207,33 +207,40 @@ body_force = ["0.0", "0.0", "-1e4 * (1.0 + x)"]
 
     assert_eq!(exp.summary.n_steps, 2);
     assert!(!exp.summary.uses_fortran_subroutines);
-    assert!(inp.contains("*DSLOAD"));
+    // Spatially varying per-element face pressures MUST go under *DLOAD (NOT *DSLOAD)!
+    assert_eq!(exp.summary.n_dsload_entries, 0);
+    assert!(!inp.contains("*DSLOAD"));
+    assert!(inp.contains("*DLOAD"));
     assert!(inp.contains("GRAV"));
     // Step 2 must clear step 1 loads via OP=NEW so load cases do not accumulate!
     assert!(inp.contains("OP=NEW"));
-    assert!(exp.summary.n_dsload_entries >= 8);
     assert!(exp.summary.n_cload_entries > 0);
-    assert!(exp.summary.n_dload_entries > 1);
+    assert!(exp.summary.n_dload_entries >= 9); // >= 8 spatial P<face> facets + GRAV + body_force
 
-    // Verify per-facet pressures vary spatially across top facets (not collapsed to one constant).
+    // Verify per-facet pressures vary spatially across top facets under *DLOAD (not collapsed to one constant).
     let mut facet_pressures = Vec::new();
-    let mut in_dsload = false;
+    let mut in_dload = false;
     for line in inp.lines() {
         let t = line.trim();
         if t.starts_with("**") || t.is_empty() {
             continue;
         }
         if t.starts_with('*') {
-            in_dsload = t.to_ascii_uppercase().starts_with("*DSLOAD");
+            in_dload = t.to_ascii_uppercase().starts_with("*DLOAD");
             continue;
         }
-        if in_dsload {
+        if in_dload {
             let cols: Vec<&str> = t.split(',').map(str::trim).collect();
             if cols.len() == 3 && cols[1].starts_with('P') {
+                assert!(
+                    cols[0].parse::<usize>().is_ok(),
+                    "spatial *DLOAD pressure must target 1-based element ID, got '{t}'"
+                );
                 facet_pressures.push(cols[2].parse::<f64>().expect("pressure float"));
             }
         }
     }
+    assert!(facet_pressures.len() >= 8);
     let min_p = facet_pressures.iter().copied().fold(f64::INFINITY, f64::min);
     let max_p = facet_pressures
         .iter()
@@ -243,8 +250,14 @@ body_force = ["0.0", "0.0", "-1e4 * (1.0 + x)"]
         max_p > min_p * 1.1,
         "spatial pressure hook should vary across facets: min={min_p}, max={max_p}"
     );
+    let multi_lint = lint_calculix_inp(inp);
+    assert!(
+        multi_lint.passed,
+        "multi-load-case spatial *DLOAD deck must pass lint: {:?}",
+        multi_lint.issues
+    );
 
-    // 2. Thermo-elastic coupled export (steady-state heat transfer + static thermal stress)
+    // 2. Thermo-elastic coupled export uses native *UNCOUPLED TEMPERATURE-DISPLACEMENT, STEADY STATE
     let te_toml = r#"
 name = "thermo_elastic_bar"
 geometry = '''
@@ -280,14 +293,28 @@ heat_flux = "1000.0 + 2000.0 * x"
     assert!(te_inp.contains("*CONDUCTIVITY"));
     assert!(te_inp.contains("*EXPANSION, ZERO="));
     assert!(te_inp.contains("*INITIAL CONDITIONS, TYPE=TEMPERATURE"));
-    assert!(te_inp.contains("*HEAT TRANSFER, STEADY STATE"));
-    assert!(te_inp.contains("*STATIC"));
+    assert!(te_inp.contains("*UNCOUPLED TEMPERATURE-DISPLACEMENT, STEADY STATE"));
+    assert!(!te_inp.contains("*HEAT TRANSFER"));
+    assert!(!te_inp.contains("*STATIC"));
+    assert!(te_inp.contains("U, NT"));
+    assert!(te_inp.contains("S, E, HFL"));
     assert!(te_inp.contains("PATCH_HOT, 11, 11,"));
+    assert!(te_inp.contains("PATCH_HOT, 1, 3, 0.0"));
     assert!(te_inp.contains("*FILM"));
     assert!(te_inp.contains("SURF_COLD, F,"));
     assert!(te_inp.contains("*DFLUX"));
     assert!(te_inp.contains(", BF,"));
-    assert_eq!(te_exp.summary.n_steps, 2);
+    assert_eq!(te_exp.summary.n_steps, 1);
+    let te_lint = lint_calculix_inp(te_inp);
+    assert!(
+        te_lint.passed && te_lint.warning_count == 0,
+        "coupled thermo-elastic deck must pass lint cleanly: {:?}",
+        te_lint.issues
+    );
+    assert_eq!(
+        te_lint.summary.step_kinds,
+        vec!["UNCOUPLED TEMPERATURE-DISPLACEMENT".to_string()]
+    );
 
     // 3. Oblique roller uses *TRANSFORM + local DOF 1 *BOUNDARY and writes clean bundle to disk
     let roller_toml = r#"
@@ -800,5 +827,238 @@ S_BAD, PNEW, 100.0
     let file_rep = lint_calculix_inp_file(&tmp).expect("lint file");
     assert_eq!(file_rep.error_count, rep.error_count);
     let _ = std::fs::remove_file(&tmp);
+}
+
+#[test]
+fn lint_inp_rejects_element_id_under_dsload_and_accepts_spatial_dload() {
+    let base_hex = r#"
+*HEADING
+Pressure card test
+*NODE, NSET=NALL
+1, 0.0, 0.0, 0.0
+2, 0.1, 0.0, 0.0
+3, 0.1, 0.1, 0.0
+4, 0.0, 0.1, 0.0
+5, 0.0, 0.0, 0.1
+6, 0.1, 0.0, 0.1
+7, 0.1, 0.1, 0.1
+8, 0.0, 0.1, 0.1
+*ELEMENT, TYPE=C3D8, ELSET=EALL
+1, 1, 2, 3, 4, 5, 6, 7, 8
+*NSET, NSET=BASE
+1, 2, 3, 4
+*SURFACE, NAME=SURF_TOP, TYPE=ELEMENT
+1, S2
+*MATERIAL, NAME=STEEL
+*ELASTIC
+2.0e11, 0.3
+*SOLID SECTION, ELSET=EALL, MATERIAL=STEEL
+"#;
+
+    // 1. Invalid: element ID + P2 under *DSLOAD MUST be rejected!
+    let bad_dsload_elem = format!(
+        "{base_hex}\n*STEP\n*STATIC\n*BOUNDARY\nBASE, 1, 3, 0.0\n*DSLOAD\n1, P2, 1.0e5\n*END STEP\n"
+    );
+    let r_bad = lint_calculix_inp(&bad_dsload_elem);
+    assert!(!r_bad.passed, "element ID under *DSLOAD must fail lint");
+    assert!(
+        r_bad
+            .issues
+            .iter()
+            .any(|i| i.rule_id == "INP-LOAD-DSLOAD-ELEMENT-ID"),
+        "expected INP-LOAD-DSLOAD-ELEMENT-ID, got {:?}",
+        r_bad.issues
+    );
+
+    // 2. Invalid: *SURFACE with face-numbered label P2 under *DSLOAD MUST be rejected!
+    let bad_dsload_label = format!(
+        "{base_hex}\n*STEP\n*STATIC\n*BOUNDARY\nBASE, 1, 3, 0.0\n*DSLOAD\nSURF_TOP, P2, 1.0e5\n*END STEP\n"
+    );
+    let r_bad_lbl = lint_calculix_inp(&bad_dsload_label);
+    assert!(!r_bad_lbl.passed);
+    assert!(
+        r_bad_lbl
+            .issues
+            .iter()
+            .any(|i| i.rule_id == "INP-LOAD-DSLOAD-FACE-LABEL"),
+        "expected INP-LOAD-DSLOAD-FACE-LABEL, got {:?}",
+        r_bad_lbl.issues
+    );
+
+    // 3. Valid: element ID + P2 under *DLOAD AND uniform SURF_TOP, P under *DSLOAD pass cleanly!
+    let valid_both = format!(
+        "{base_hex}\n*STEP\n*STATIC\n*BOUNDARY\nBASE, 1, 3, 0.0\n*DSLOAD\nSURF_TOP, P, 1.0e5\n*DLOAD\n1, P2, 2.0e5\n*END STEP\n"
+    );
+    let r_ok = lint_calculix_inp(&valid_both);
+    assert!(
+        r_ok.passed && r_ok.warning_count == 0,
+        "valid *DSLOAD surface + *DLOAD element face must pass cleanly: {:?}",
+        r_ok.issues
+    );
+}
+
+#[test]
+fn export_and_lint_multi_load_case_coupled_thermo_elastic_and_constraint_checks() {
+    let mlc_te_toml = r#"
+name = "multi_lc_thermo_elastic"
+geometry = '''
+box(0.1, 0.02, 0.02)
+  | tag("root", faces="min_x")
+  | tag("tip", faces="max_x")
+'''
+material = "al_6061_t6"
+
+[mesh]
+strategy = "structured_hex"
+order = "linear"
+divisions = [3, 1, 1]
+
+[bc.root]
+fixed = true
+temperature = 350.0
+
+[load_case.mild.bc.tip]
+h = 30.0
+t_inf = 300.0
+
+[load_case.hot.bc.tip]
+temperature = 420.0
+pressure = 1.0e6
+"#;
+    let (spec, mesh) = build_spec_and_mesh(mlc_te_toml);
+    let exp = export_calculix_inp(&spec, &mesh).expect("export multi-LC thermo-elastic");
+    assert_eq!(exp.summary.n_steps, 2);
+    assert_eq!(
+        exp.inp_content
+            .matches("*UNCOUPLED TEMPERATURE-DISPLACEMENT, STEADY STATE")
+            .count(),
+        2
+    );
+    assert!(exp.inp_content.contains("*BOUNDARY, OP=NEW"));
+    assert!(exp.inp_content.contains("*FILM, OP=NEW"));
+    assert!(exp.inp_content.contains("U, NT"));
+    assert!(exp.inp_content.contains("S, E, HFL"));
+
+    let lint = lint_calculix_inp(&exp.inp_content);
+    assert!(
+        lint.passed && lint.warning_count == 0,
+        "multi-LC coupled thermo-elastic deck must pass cleanly: {:?}",
+        lint.issues
+    );
+
+    // Verify lint_inp checks BOTH structural RBMs AND thermal constraints in *UNCOUPLED TEMPERATURE-DISPLACEMENT!
+    let base_te = r#"
+*HEADING
+Uncoupled check
+*NODE, NSET=NALL
+1, 0.0, 0.0, 0.0
+2, 0.1, 0.0, 0.0
+3, 0.1, 0.1, 0.0
+4, 0.0, 0.1, 0.0
+5, 0.0, 0.0, 0.1
+6, 0.1, 0.0, 0.1
+7, 0.1, 0.1, 0.1
+8, 0.0, 0.1, 0.1
+*ELEMENT, TYPE=C3D8, ELSET=EALL
+1, 1, 2, 3, 4, 5, 6, 7, 8
+*NSET, NSET=BASE
+1, 2, 3, 4
+*MATERIAL, NAME=AL
+*ELASTIC
+6.9e10, 0.33
+*CONDUCTIVITY
+167.0
+*EXPANSION, ZERO=293.15
+2.36e-5
+*SOLID SECTION, ELSET=EALL, MATERIAL=AL
+*INITIAL CONDITIONS, TYPE=TEMPERATURE
+NALL, 293.15
+"#;
+    // Missing thermal constraint (only mechanical BASE, 1, 3, 0.0) -> must fail INP-BC-UNCONSTRAINED-THERMAL!
+    let missing_therm = format!(
+        "{base_te}\n*STEP\n*UNCOUPLED TEMPERATURE-DISPLACEMENT, STEADY STATE\n1.0, 1.0\n*BOUNDARY\nBASE, 1, 3, 0.0\n*END STEP\n"
+    );
+    let r_mt = lint_calculix_inp(&missing_therm);
+    assert!(!r_mt.passed);
+    assert!(r_mt
+        .issues
+        .iter()
+        .any(|i| i.rule_id == "INP-BC-UNCONSTRAINED-THERMAL"));
+
+    // Missing structural constraint (only thermal BASE, 11, 11, 350.0) -> must fail INP-BC-RIGID-BODY-MODE!
+    let missing_mech = format!(
+        "{base_te}\n*STEP\n*UNCOUPLED TEMPERATURE-DISPLACEMENT, STEADY STATE\n1.0, 1.0\n*BOUNDARY\nBASE, 11, 11, 350.0\n*END STEP\n"
+    );
+    let r_mm = lint_calculix_inp(&missing_mech);
+    assert!(!r_mm.passed);
+    assert!(r_mm
+        .issues
+        .iter()
+        .any(|i| i.rule_id == "INP-BC-RIGID-BODY-MODE"));
+}
+
+#[test]
+fn export_shared_oblique_roller_nodes_preserve_both_normal_constraints() {
+    // Two intersecting oblique rollers (min_x and min_y share an edge) + Cartesian min_z roller.
+    // Shared edge between min_x and min_y gets a rank-2 orthonormal *TRANSFORM locking local DOFs 1..2;
+    // corner shared by all 3 non-coplanar rollers gets locked in all 3 DOFs (ROLLER_LOCKED, 1, 3, 0.0)!
+    let toml = r#"
+name = "dual_oblique_rollers"
+geometry = '''
+box(0.1, 0.1, 0.1)
+  | tag("oblique_a", faces="min_x")
+  | tag("oblique_b", faces="min_y")
+  | tag("sym_z", faces="min_z")
+  | tag("top", faces="max_z")
+'''
+material = "steel_a36"
+
+[mesh]
+strategy = "structured_hex"
+order = "linear"
+divisions = [2, 2, 2]
+
+[bc.oblique_a]
+roller = [0.8, 0.6, 0.0]
+
+[bc.oblique_b]
+roller = [0.0, 0.8, 0.6]
+
+[bc.sym_z]
+roller = true
+
+[bc.top]
+pressure = 1.0e5
+"#;
+    let (spec, mesh) = build_spec_and_mesh(toml);
+    let exp = export_calculix_inp(&spec, &mesh).expect("export dual oblique rollers");
+    let inp = &exp.inp_content;
+
+    // Must emit distinct transform sets: single-patch oblique_a, single-patch oblique_b,
+    // AND shared rank-2 transform set locking BOTH normals (1, 2, 0.0) without dropping either!
+    assert!(
+        exp.summary.n_transform_sets >= 3,
+        "expected >= 3 transform sets (patch A, patch B, shared edge), got {}:\n{inp}",
+        exp.summary.n_transform_sets
+    );
+    assert!(
+        inp.contains("TR_SHARED_"),
+        "shared oblique roller edge must get a dedicated TR_SHARED_* transform:\n{inp}"
+    );
+    assert!(
+        inp.contains(", 1, 2, 0.0"),
+        "shared rank-2 oblique roller nodes must lock local DOFs 1..2:\n{inp}"
+    );
+    assert!(
+        inp.contains("ROLLER_LOCKED, 1, 3, 0.0"),
+        "corner shared by 3 linearly independent rollers must lock all 3 DOFs:\n{inp}"
+    );
+
+    let lint = lint_calculix_inp(inp);
+    assert!(
+        lint.passed && lint.warning_count == 0,
+        "dual oblique roller deck must pass lint cleanly with 0 unconstrained RBMs: {:?}",
+        lint.issues
+    );
 }
 

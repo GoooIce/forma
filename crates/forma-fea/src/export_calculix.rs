@@ -2,8 +2,10 @@
 //!
 //! Exports clean, deterministic SI-unit `.inp` decks directly from `(&CaseSpec, &ElementMesh)`
 //! for `C3D10`, `C3D8`, `C3D20`, and `C3D4` meshes across structural, steady-state thermal,
-//! one-way thermo-elastic, and multi-`Load Case` analyses. Any spatially varying `Physics Hook`
-//! is discretized directly into static `*DSLOAD`, consistent nodal `*CLOAD`, `*DLOAD`, `*DFLUX`,
+//! coupled steady-state thermo-elastic (`*UNCOUPLED TEMPERATURE-DISPLACEMENT, STEADY STATE`),
+//! prescribed-temperature thermo-elastic, and multi-`Load Case` analyses. Any spatially varying
+//! `Physics Hook` is discretized directly into static `*DLOAD` (per-element face pressures &
+//! body loads), `*DSLOAD` (uniform surface pressures), consistent nodal `*CLOAD`, `*DFLUX`,
 //! `*FILM`, `*BOUNDARY`, or `*TEMPERATURE` cards—never generating Fortran user subroutines.
 
 use crate::case_spec::{
@@ -97,6 +99,241 @@ struct ObliqueTransform {
     nodes_1based: Vec<usize>,
     axis1: [f64; 3],
     axis2: [f64; 3],
+    locked_dofs: usize,
+}
+
+#[derive(Default)]
+struct RollerPlan {
+    transforms: Vec<ObliqueTransform>,
+    transformed_nodes: BTreeSet<usize>,
+    fully_fixed_roller_nodes_1based: Vec<usize>,
+    cartesian_roller_subsets: BTreeMap<String, (String, Vec<usize>)>,
+}
+
+struct StepEmitCtx<'a> {
+    spec: &'a CaseSpec,
+    mesh: &'a ElementMesh,
+    patch_names: &'a BTreeMap<String, PatchSetNames>,
+    roller_plan: &'a RollerPlan,
+}
+
+struct StepEmitState<'a> {
+    inp: &'a mut String,
+    stats: &'a mut StepEmitStats,
+    prev: &'a mut PriorStepLoadState,
+}
+
+fn quantize_unit_vec(v: [f64; 3]) -> [i64; 3] {
+    [
+        (v[0] * 1.0e6).round() as i64,
+        (v[1] * 1.0e6).round() as i64,
+        (v[2] * 1.0e6).round() as i64,
+    ]
+}
+
+fn build_roller_plan(
+    spec: &CaseSpec,
+    mesh: &ElementMesh,
+    patch_names: &BTreeMap<String, PatchSetNames>,
+) -> Result<RollerPlan> {
+    let mut fixed_nodes: BTreeSet<usize> = BTreeSet::new();
+    let mut roller_patches: Vec<(&str, [f64; 3], Option<usize>, &MeshPatchGroup)> = Vec::new();
+    let mut oblique_nodes: BTreeSet<usize> = BTreeSet::new();
+
+    for p_spec in &spec.patches {
+        let Some(ref constraint) = p_spec.constraint else {
+            continue;
+        };
+        let mesh_patch = mesh.patch_by_name(&p_spec.name).ok_or_else(|| {
+            FeaError::Export(format!("missing mesh patch '{}'", p_spec.name))
+        })?;
+        match constraint {
+            MechanicalBc::Fixed => {
+                fixed_nodes.extend(mesh_patch.node_indices.iter().copied());
+            }
+            MechanicalBc::Roller { normal } => {
+                let unit_n = resolve_roller_normal(*normal, mesh_patch)?;
+                let cart_dof = aligned_cartesian_dof(unit_n);
+                if cart_dof.is_none() {
+                    oblique_nodes.extend(mesh_patch.node_indices.iter().copied());
+                }
+                roller_patches.push((p_spec.name.as_str(), unit_n, cart_dof, mesh_patch));
+            }
+            _ => {}
+        }
+    }
+
+    if oblique_nodes.is_empty() {
+        return Ok(RollerPlan::default());
+    }
+
+    // Build reverse lookup for nodes on Displacement patches to validate/combine with oblique rollers.
+    let mut disp_patches: Vec<(&str, &MechanicalBc, BTreeSet<usize>)> = Vec::new();
+    for p_spec in &spec.patches {
+        if let Some(bc @ MechanicalBc::Displacement { .. }) = &p_spec.constraint {
+            let mesh_patch = mesh.patch_by_name(&p_spec.name).ok_or_else(|| {
+                FeaError::Export(format!("missing mesh patch '{}'", p_spec.name))
+            })?;
+            let nodes: BTreeSet<usize> = mesh_patch.node_indices.iter().copied().collect();
+            disp_patches.push((p_spec.name.as_str(), bc, nodes));
+        }
+    }
+
+    let roller_node_sets: Vec<BTreeSet<usize>> = roller_patches
+        .iter()
+        .map(|(_, _, _, mp)| mp.node_indices.iter().copied().collect())
+        .collect();
+
+    type TransformGroupKey = ([i64; 3], [i64; 3], usize);
+    struct TransformGroupAccum {
+        axis1: [f64; 3],
+        axis2: [f64; 3],
+        locked_dofs: usize,
+        nodes_1based: Vec<usize>,
+        oblique_patches: BTreeSet<String>,
+    }
+
+    let mut groups: BTreeMap<TransformGroupKey, TransformGroupAccum> = BTreeMap::new();
+    let mut transformed_nodes: BTreeSet<usize> = BTreeSet::new();
+    let mut fully_fixed_roller_nodes_1based: Vec<usize> = Vec::new();
+
+    for &ni in &oblique_nodes {
+        if fixed_nodes.contains(&ni) {
+            continue;
+        }
+        let mut incident_normals: Vec<[f64; 3]> = Vec::new();
+        let mut incident_oblique_patches: BTreeSet<String> = BTreeSet::new();
+        for ((pname, unit_n, cart_dof, _), node_set) in
+            roller_patches.iter().zip(roller_node_sets.iter())
+        {
+            if node_set.contains(&ni) {
+                incident_normals.push(*unit_n);
+                if cart_dof.is_none() {
+                    incident_oblique_patches.insert((*pname).to_string());
+                }
+            }
+        }
+        for (pname, bc, node_set) in &disp_patches {
+            if !node_set.contains(&ni) {
+                continue;
+            }
+            if let MechanicalBc::Displacement { x, y, z } = bc {
+                let axes = [([1.0, 0.0, 0.0], x), ([0.0, 1.0, 0.0], y), ([0.0, 0.0, 1.0], z)];
+                for (axis_vec, opt_expr) in axes {
+                    let Some(expr) = opt_expr else {
+                        continue;
+                    };
+                    if expr.as_constant() == Some(0.0) {
+                        incident_normals.push(axis_vec);
+                    } else {
+                        return Err(FeaError::Export(format!(
+                            "node {} shares an oblique roller with non-zero or spatial displacement on patch '{pname}'; CalculiX *TRANSFORM cannot combine global non-zero displacement on an oblique-roller node",
+                            ni + 1
+                        )));
+                    }
+                }
+            }
+        }
+
+        // Gram-Schmidt orthonormalization of all incident constraint normals on node `ni`.
+        let mut basis: Vec<[f64; 3]> = Vec::new();
+        for n in incident_normals {
+            let mut v = n;
+            for b in &basis {
+                v = sub3(v, scale3(*b, dot3(v, *b)));
+            }
+            let len = norm3(v);
+            if len > 1e-6 {
+                basis.push(scale3(v, 1.0 / len));
+            }
+        }
+
+        if basis.len() >= 3 {
+            fully_fixed_roller_nodes_1based.push(ni + 1);
+            continue;
+        }
+        if basis.is_empty() {
+            continue;
+        }
+        let axis1 = basis[0];
+        let axis2 = if basis.len() == 2 {
+            basis[1]
+        } else {
+            orthogonal_unit_vector(axis1)
+        };
+        let locked_dofs = basis.len();
+        let key = (quantize_unit_vec(axis1), quantize_unit_vec(axis2), locked_dofs);
+        let entry = groups.entry(key).or_insert_with(|| TransformGroupAccum {
+            axis1,
+            axis2,
+            locked_dofs,
+            nodes_1based: Vec::new(),
+            oblique_patches: BTreeSet::new(),
+        });
+        entry.nodes_1based.push(ni + 1);
+        entry.oblique_patches.extend(incident_oblique_patches);
+        transformed_nodes.insert(ni);
+    }
+
+    let mut used_tr_names: BTreeSet<String> = BTreeSet::new();
+    let mut shared_counter = 1usize;
+    let mut transforms = Vec::with_capacity(groups.len());
+    for accum in groups.into_values() {
+        let base_name = if accum.locked_dofs == 1 && accum.oblique_patches.len() == 1 {
+            let pname = accum.oblique_patches.iter().next().map(String::as_str).unwrap_or("OBL");
+            let set_stem = patch_names
+                .get(pname)
+                .and_then(|pn| pn.nset.strip_prefix("PATCH_"))
+                .unwrap_or(pname);
+            format!("TR_{set_stem}")
+        } else {
+            let name = format!("TR_SHARED_{shared_counter}");
+            shared_counter += 1;
+            name
+        };
+        let mut unique = base_name.clone();
+        let mut suffix = 2usize;
+        while !used_tr_names.insert(unique.clone()) {
+            unique = format!("{base_name}_{suffix}");
+            suffix += 1;
+        }
+        transforms.push(ObliqueTransform {
+            nset_name: unique,
+            nodes_1based: accum.nodes_1based,
+            axis1: accum.axis1,
+            axis2: accum.axis2,
+            locked_dofs: accum.locked_dofs,
+        });
+    }
+
+    let mut cartesian_roller_subsets = BTreeMap::new();
+    for (pname, _unit_n, cart_dof, mesh_patch) in &roller_patches {
+        if cart_dof.is_none() {
+            continue;
+        }
+        if mesh_patch
+            .node_indices
+            .iter()
+            .any(|ni| transformed_nodes.contains(ni))
+        {
+            let untransformed: Vec<usize> = mesh_patch
+                .node_indices
+                .iter()
+                .copied()
+                .filter(|ni| !transformed_nodes.contains(ni))
+                .map(|ni| ni + 1)
+                .collect();
+            let sub_name = format!("{}_CART", patch_names[*pname].nset);
+            cartesian_roller_subsets.insert((*pname).to_string(), (sub_name, untransformed));
+        }
+    }
+
+    Ok(RollerPlan {
+        transforms,
+        transformed_nodes,
+        fully_fixed_roller_nodes_1based,
+        cartesian_roller_subsets,
+    })
 }
 
 /// Export a self-contained, deterministic SI-unit CalculiX (`.inp`) deck in memory
@@ -139,43 +376,8 @@ pub fn export_calculix_inp(spec: &CaseSpec, mesh: &ElementMesh) -> Result<Calcul
         }
     }
 
-    // Pre-scan mechanical constraints for oblique rollers that need `*TRANSFORM, TYPE=R`.
-    let mut oblique_transforms: BTreeMap<String, ObliqueTransform> = BTreeMap::new();
-    let mut transformed_nodes: BTreeSet<usize> = BTreeSet::new();
-    for p_spec in &spec.patches {
-        if let Some(MechanicalBc::Roller { normal }) = &p_spec.constraint {
-            let mesh_patch = mesh.patch_by_name(&p_spec.name).ok_or_else(|| {
-                FeaError::Export(format!("missing mesh patch '{}'", p_spec.name))
-            })?;
-            let unit_n = resolve_roller_normal(*normal, mesh_patch)?;
-            if aligned_cartesian_dof(unit_n).is_none() {
-                let nodes_1based: Vec<usize> = mesh_patch
-                    .node_indices
-                    .iter()
-                    .copied()
-                    .filter(|ni| transformed_nodes.insert(*ni))
-                    .map(|ni| ni + 1)
-                    .collect();
-                if nodes_1based.is_empty() {
-                    continue;
-                }
-                let axis2 = orthogonal_unit_vector(unit_n);
-                let set_stem = patch_names[&p_spec.name]
-                    .nset
-                    .strip_prefix("PATCH_")
-                    .unwrap_or(&p_spec.name);
-                oblique_transforms.insert(
-                    p_spec.name.clone(),
-                    ObliqueTransform {
-                        nset_name: format!("TR_{set_stem}"),
-                        nodes_1based,
-                        axis1: unit_n,
-                        axis2,
-                    },
-                );
-            }
-        }
-    }
+    // Pre-scan mechanical constraints for oblique rollers (including shared/intersecting edges).
+    let roller_plan = build_roller_plan(spec, mesh, &patch_names)?;
 
     let mut inp = String::with_capacity(mesh.n_nodes() * 48 + mesh.n_elements() * 64 + 2048);
 
@@ -269,8 +471,8 @@ pub fn export_calculix_inp(spec: &CaseSpec, mesh: &ElementMesh) -> Result<Calcul
         let _ = writeln!(inp);
     }
 
-    // 5. Local coordinate transforms for oblique rollers
-    for tr in oblique_transforms.values() {
+    // 5. Local coordinate transforms for oblique rollers (including shared-node rank-2/3 frames)
+    for tr in &roller_plan.transforms {
         let _ = writeln!(inp, "*NSET, NSET={}", tr.nset_name);
         write_id_list_wrapped(&mut inp, &tr.nodes_1based, 16);
         let _ = writeln!(inp, "*TRANSFORM, NSET={}, TYPE=R", tr.nset_name);
@@ -285,6 +487,18 @@ pub fn export_calculix_inp(spec: &CaseSpec, mesh: &ElementMesh) -> Result<Calcul
             fmt_f64(tr.axis2[2])
         );
         let _ = writeln!(inp);
+    }
+    if !roller_plan.fully_fixed_roller_nodes_1based.is_empty() {
+        let _ = writeln!(inp, "*NSET, NSET=ROLLER_LOCKED");
+        write_id_list_wrapped(&mut inp, &roller_plan.fully_fixed_roller_nodes_1based, 16);
+        let _ = writeln!(inp);
+    }
+    for (sub_nset, nodes) in roller_plan.cartesian_roller_subsets.values() {
+        if !nodes.is_empty() {
+            let _ = writeln!(inp, "*NSET, NSET={sub_nset}");
+            write_id_list_wrapped(&mut inp, nodes, 16);
+            let _ = writeln!(inp);
+        }
     }
 
     // 6. Material & Solid Section
@@ -328,33 +542,25 @@ pub fn export_calculix_inp(spec: &CaseSpec, mesh: &ElementMesh) -> Result<Calcul
     // 8. Analysis Steps (*STEP ... *END STEP)
     let mut stats = StepEmitStats::default();
     let mut prev_state = PriorStepLoadState::default();
+    let ctx = StepEmitCtx {
+        spec,
+        mesh,
+        patch_names: &patch_names,
+        roller_plan: &roller_plan,
+    };
+    let mut state = StepEmitState {
+        inp: &mut inp,
+        stats: &mut stats,
+        prev: &mut prev_state,
+    };
 
     for lc in &spec.load_cases {
         match spec.mode {
             AnalysisMode::Structural => {
-                emit_static_step(
-                    &mut inp,
-                    spec,
-                    mesh,
-                    lc,
-                    &patch_names,
-                    &oblique_transforms,
-                    None,
-                    false,
-                    &mut stats,
-                    &mut prev_state,
-                )?;
+                emit_static_step(&ctx, lc, None, &mut state)?;
             }
             AnalysisMode::Thermal => {
-                emit_thermal_step(
-                    &mut inp,
-                    spec,
-                    mesh,
-                    lc,
-                    &patch_names,
-                    &mut stats,
-                    &mut prev_state,
-                )?;
+                emit_thermal_step(&ctx, lc, &mut state)?;
             }
             AnalysisMode::ThermoElastic => {
                 let eff_thermal_bcs = effective_thermal_bcs(spec, lc);
@@ -364,30 +570,12 @@ pub fn export_calculix_inp(spec: &CaseSpec, mesh: &ElementMesh) -> Result<Calcul
                     .or(spec.thermal.volumetric_heat_source.as_ref());
                 let prescribed_temp = resolve_prescribed_temperature(spec, lc);
 
-                let need_conduction_step = !eff_thermal_bcs.is_empty() || eff_qdot.is_some();
-                if need_conduction_step {
-                    emit_thermal_step(
-                        &mut inp,
-                        spec,
-                        mesh,
-                        lc,
-                        &patch_names,
-                        &mut stats,
-                        &mut prev_state,
-                    )?;
+                let need_conduction = !eff_thermal_bcs.is_empty() || eff_qdot.is_some();
+                if need_conduction && prescribed_temp.is_none() {
+                    emit_thermo_elastic_step(&ctx, lc, &mut state)?;
+                } else {
+                    emit_static_step(&ctx, lc, prescribed_temp, &mut state)?;
                 }
-                emit_static_step(
-                    &mut inp,
-                    spec,
-                    mesh,
-                    lc,
-                    &patch_names,
-                    &oblique_transforms,
-                    prescribed_temp,
-                    need_conduction_step,
-                    &mut stats,
-                    &mut prev_state,
-                )?;
             }
         }
     }
@@ -412,7 +600,7 @@ pub fn export_calculix_inp(spec: &CaseSpec, mesh: &ElementMesh) -> Result<Calcul
         n_dload_entries: stats.n_dload_entries,
         n_dflux_entries: stats.n_dflux_entries,
         n_film_entries: stats.n_film_entries,
-        n_transform_sets: oblique_transforms.len(),
+        n_transform_sets: roller_plan.transforms.len(),
         uses_fortran_subroutines: false,
     };
 
@@ -500,48 +688,16 @@ fn effective_thermal_bcs<'a>(
     map
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "static step emission threads explicit read-only mesh/spec context and mutable step counters"
-)]
-fn emit_static_step(
-    inp: &mut String,
-    spec: &CaseSpec,
-    mesh: &ElementMesh,
-    lc: &LoadCaseSpec,
-    patch_names: &BTreeMap<String, PatchSetNames>,
-    oblique_transforms: &BTreeMap<String, ObliqueTransform>,
-    prescribed_temp: Option<PrescribedTempSpec<'_>>,
-    follows_heat_transfer: bool,
-    stats: &mut StepEmitStats,
-    prev: &mut PriorStepLoadState,
-) -> Result<()> {
-    stats.n_steps += 1;
-    let reset_op = if prev.any_mech_step { ", OP=NEW" } else { "" };
-
-    let _ = writeln!(inp, "*STEP");
-    let _ = writeln!(inp, "** Load Case: {} (Static Structural)", lc.name);
-    if let Some(ref desc) = lc.description {
-        let _ = writeln!(inp, "** Description: {desc}");
-    }
-    if follows_heat_transfer && prescribed_temp.is_none() {
-        let _ = writeln!(
-            inp,
-            "** One-way thermo-elastic step using steady-state nodal temperatures from preceding *HEAT TRANSFER step"
-        );
-    }
-    let _ = writeln!(inp, "*STATIC");
-
-    // 1. Mechanical *BOUNDARY constraints
+fn collect_mechanical_boundaries(ctx: &StepEmitCtx<'_>) -> Result<Vec<String>> {
     let mut bc_lines: Vec<String> = Vec::new();
-    for p_spec in &spec.patches {
+    for p_spec in &ctx.spec.patches {
         let Some(ref constraint) = p_spec.constraint else {
             continue;
         };
-        let mesh_patch = mesh.patch_by_name(&p_spec.name).ok_or_else(|| {
+        let mesh_patch = ctx.mesh.patch_by_name(&p_spec.name).ok_or_else(|| {
             FeaError::Export(format!("missing mesh patch '{}'", p_spec.name))
         })?;
-        let names = &patch_names[&p_spec.name];
+        let names = &ctx.patch_names[&p_spec.name];
         match constraint {
             MechanicalBc::Fixed => {
                 bc_lines.push(format!("{}, 1, 3, 0.0", names.nset));
@@ -549,23 +705,48 @@ fn emit_static_step(
             MechanicalBc::Roller { normal } => {
                 let unit_n = resolve_roller_normal(*normal, mesh_patch)?;
                 if let Some(dof) = aligned_cartesian_dof(unit_n) {
-                    bc_lines.push(format!("{}, {dof}, {dof}, 0.0", names.nset));
-                } else if let Some(tr) = oblique_transforms.get(&p_spec.name) {
-                    bc_lines.push(format!("{}, 1, 1, 0.0", tr.nset_name));
+                    if let Some((sub_nset, nodes)) =
+                        ctx.roller_plan.cartesian_roller_subsets.get(&p_spec.name)
+                    {
+                        if !nodes.is_empty() {
+                            bc_lines.push(format!("{sub_nset}, {dof}, {dof}, 0.0"));
+                        }
+                    } else {
+                        bc_lines.push(format!("{}, {dof}, {dof}, 0.0", names.nset));
+                    }
                 }
             }
             MechanicalBc::Displacement { x, y, z } => {
+                let any_transformed = mesh_patch
+                    .node_indices
+                    .iter()
+                    .any(|ni| ctx.roller_plan.transformed_nodes.contains(ni));
                 for (dof, opt_expr) in [(1usize, x), (2usize, y), (3usize, z)] {
                     let Some(expr) = opt_expr else {
                         continue;
                     };
                     if let Some(v) = expr.as_constant() {
-                        bc_lines.push(format!("{}, {dof}, {dof}, {}", names.nset, fmt_f64(v)));
+                        if !any_transformed {
+                            bc_lines.push(format!("{}, {dof}, {dof}, {}", names.nset, fmt_f64(v)));
+                        } else {
+                            for &ni in &mesh_patch.node_indices {
+                                if !ctx.roller_plan.transformed_nodes.contains(&ni) {
+                                    bc_lines.push(format!(
+                                        "{}, {dof}, {dof}, {}",
+                                        ni + 1,
+                                        fmt_f64(v)
+                                    ));
+                                }
+                            }
+                        }
                     } else {
                         let compiled = expr.compile()?;
                         for &ni in &mesh_patch.node_indices {
-                            let val = compiled.eval_at_checked(mesh.nodes[ni])?;
-                            bc_lines.push(format!("{}, {dof}, {dof}, {}", ni + 1, fmt_f64(val)));
+                            if !ctx.roller_plan.transformed_nodes.contains(&ni) {
+                                let val = compiled.eval_at_checked(ctx.mesh.nodes[ni])?;
+                                bc_lines
+                                    .push(format!("{}, {dof}, {dof}, {}", ni + 1, fmt_f64(val)));
+                            }
                         }
                     }
                 }
@@ -573,25 +754,41 @@ fn emit_static_step(
             _ => {}
         }
     }
-    if !bc_lines.is_empty() || prev.any_mech_step {
-        let _ = writeln!(inp, "*BOUNDARY{reset_op}");
-        for line in &bc_lines {
-            let _ = writeln!(inp, "{line}");
-        }
+    for tr in &ctx.roller_plan.transforms {
+        bc_lines.push(format!("{}, 1, {}, 0.0", tr.nset_name, tr.locked_dofs));
     }
+    if !ctx.roller_plan.fully_fixed_roller_nodes_1based.is_empty() {
+        bc_lines.push("ROLLER_LOCKED, 1, 3, 0.0".to_string());
+    }
+    Ok(bc_lines)
+}
 
-    // 2. Mechanical surface loads -> *DSLOAD (pressure) and consistent nodal *CLOAD (traction/force)
+struct MechanicalLoadCards {
+    dsload_lines: Vec<String>,
+    cload_lines: Vec<String>,
+    dload_lines: Vec<String>,
+}
+
+fn collect_mechanical_loads(
+    ctx: &StepEmitCtx<'_>,
+    lc: &LoadCaseSpec,
+) -> Result<MechanicalLoadCards> {
+    // Surface loads:
+    // - Uniform patch pressure -> *DSLOAD (`SURF_<patch>, P, <val>`)
+    // - Spatially varying per-element face pressure -> *DLOAD (`<elem_id>, P<face>, <val>`)
+    // - Traction & total force -> consistent nodal *CLOAD
     let mut dsload_lines: Vec<String> = Vec::new();
+    let mut dload_lines: Vec<String> = Vec::new();
     let mut nodal_forces: BTreeMap<usize, [f64; 3]> = BTreeMap::new();
 
     for (pname, load) in &lc.patch_loads {
-        let mesh_patch = mesh.patch_by_name(pname).ok_or_else(|| {
+        let mesh_patch = ctx.mesh.patch_by_name(pname).ok_or_else(|| {
             FeaError::Export(format!(
                 "Load Case '{}' references missing mesh patch '{pname}'",
                 lc.name
             ))
         })?;
-        let names = &patch_names[pname];
+        let names = &ctx.patch_names[pname];
         match load {
             MechanicalBc::Pressure { value } => {
                 if let Some(p_const) = value.as_constant() {
@@ -599,9 +796,9 @@ fn emit_static_step(
                 } else {
                     let compiled = value.compile()?;
                     for &fi in &mesh_patch.facet_indices {
-                        let facet = &mesh.boundary_facets[fi];
+                        let facet = &ctx.mesh.boundary_facets[fi];
                         let p_val = compiled.eval_at_checked(facet.centroid)?;
-                        dsload_lines.push(format!(
+                        dload_lines.push(format!(
                             "{}, P{}, {}",
                             facet.element + 1,
                             facet.local_face,
@@ -614,8 +811,8 @@ fn emit_static_step(
                 let compiled = value.compile()?;
                 for &fi in &mesh_patch.facet_indices {
                     integrate_facet_traction(
-                        &mesh.boundary_facets[fi],
-                        &mesh.nodes,
+                        &ctx.mesh.boundary_facets[fi],
+                        &ctx.mesh.nodes,
                         &compiled,
                         &mut nodal_forces,
                     )?;
@@ -627,11 +824,12 @@ fn emit_static_step(
                         "Boundary Patch '{pname}' has zero area; cannot distribute total force"
                     )));
                 }
-                let uniform_traction = CompiledVec3::Constant(scale3(*value, 1.0 / mesh_patch.area_m2));
+                let uniform_traction =
+                    CompiledVec3::Constant(scale3(*value, 1.0 / mesh_patch.area_m2));
                 for &fi in &mesh_patch.facet_indices {
                     integrate_facet_traction(
-                        &mesh.boundary_facets[fi],
-                        &mesh.nodes,
+                        &ctx.mesh.boundary_facets[fi],
+                        &ctx.mesh.nodes,
                         &uniform_traction,
                         &mut nodal_forces,
                     )?;
@@ -639,18 +837,6 @@ fn emit_static_step(
             }
             _ => {}
         }
-    }
-
-    if !dsload_lines.is_empty() {
-        let _ = writeln!(inp, "*DSLOAD{reset_op}");
-        for line in &dsload_lines {
-            let _ = writeln!(inp, "{line}");
-        }
-        stats.n_dsload_entries += dsload_lines.len();
-        prev.had_dsload = true;
-    } else if prev.had_dsload {
-        let _ = writeln!(inp, "*DSLOAD, OP=NEW");
-        prev.had_dsload = false;
     }
 
     let mut cload_lines: Vec<String> = Vec::new();
@@ -661,20 +847,8 @@ fn emit_static_step(
             }
         }
     }
-    if !cload_lines.is_empty() {
-        let _ = writeln!(inp, "*CLOAD{reset_op}");
-        for line in &cload_lines {
-            let _ = writeln!(inp, "{line}");
-        }
-        stats.n_cload_entries += cload_lines.len();
-        prev.had_cload = true;
-    } else if prev.had_cload {
-        let _ = writeln!(inp, "*CLOAD, OP=NEW");
-        prev.had_cload = false;
-    }
 
-    // 3. Body loads (*DLOAD: GRAV for gravity and density-normalized volumetric body_force)
-    let mut dload_lines: Vec<String> = Vec::new();
+    // Body loads (*DLOAD: GRAV for gravity and density-normalized volumetric body_force)
     if let Some(g) = lc.body_load.gravity {
         let mag = norm3(g);
         if mag > 1e-30 {
@@ -689,7 +863,7 @@ fn emit_static_step(
         }
     }
     if let Some(ref bf) = lc.body_load.body_force {
-        let rho = spec.material.density;
+        let rho = ctx.spec.material.density;
         if let Some(b_const) = bf.as_constant() {
             let mag = norm3(b_const);
             if mag > 1e-30 {
@@ -704,8 +878,8 @@ fn emit_static_step(
             }
         } else {
             let compiled = bf.compile()?;
-            for ei in 0..mesh.n_elements() {
-                let centroid = mesh.element_centroid(ei);
+            for ei in 0..ctx.mesh.n_elements() {
+                let centroid = ctx.mesh.element_centroid(ei);
                 let b_val = compiled.eval_at_checked(centroid)?;
                 let mag = norm3(b_val);
                 if mag > 1e-30 {
@@ -722,99 +896,75 @@ fn emit_static_step(
             }
         }
     }
-    if !dload_lines.is_empty() {
-        let _ = writeln!(inp, "*DLOAD{reset_op}");
-        for line in &dload_lines {
-            let _ = writeln!(inp, "{line}");
-        }
-        stats.n_dload_entries += dload_lines.len();
-        prev.had_dload = true;
-    } else if prev.had_dload {
-        let _ = writeln!(inp, "*DLOAD, OP=NEW");
-        prev.had_dload = false;
-    }
 
-    // 4. Prescribed temperature field for one-way thermo-elastic thermal stress (*TEMPERATURE)
-    if let Some(temp_spec) = prescribed_temp {
-        let t_ref = spec.effective_t_ref();
-        let temp_op = if prev.had_temp_card { ", OP=NEW" } else { "" };
-        let _ = writeln!(inp, "*TEMPERATURE{temp_op}");
-        match temp_spec {
-            PrescribedTempSpec::Absolute(expr) => {
-                if let Some(t_val) = expr.as_constant() {
-                    let _ = writeln!(inp, "NALL, {}", fmt_f64(t_val));
-                } else {
-                    let compiled = expr.compile()?;
-                    for (ni, &pos) in mesh.nodes.iter().enumerate() {
-                        let t_val = compiled.eval_at_checked(pos)?;
-                        let _ = writeln!(inp, "{}, {}", ni + 1, fmt_f64(t_val));
-                    }
-                }
-            }
-            PrescribedTempSpec::DeltaT(expr) => {
-                if let Some(dt_val) = expr.as_constant() {
-                    let _ = writeln!(inp, "NALL, {}", fmt_f64(t_ref + dt_val));
-                } else {
-                    let compiled = expr.compile()?;
-                    for (ni, &pos) in mesh.nodes.iter().enumerate() {
-                        let dt_val = compiled.eval_at_checked(pos)?;
-                        let _ = writeln!(inp, "{}, {}", ni + 1, fmt_f64(t_ref + dt_val));
-                    }
-                }
-            }
-        }
-        prev.had_temp_card = true;
-    } else if prev.had_temp_card && !follows_heat_transfer {
-        let _ = writeln!(inp, "*TEMPERATURE, OP=NEW");
-        let _ = writeln!(inp, "NALL, {}", fmt_f64(spec.effective_t_ref()));
-        prev.had_temp_card = false;
-    }
-
-    // 5. Output requests (.frd binary/ASCII + .dat tabular)
-    let _ = writeln!(inp, "*NODE FILE");
-    let _ = writeln!(inp, "U, RF");
-    let _ = writeln!(inp, "*EL FILE");
-    let _ = writeln!(inp, "S, E");
-    let _ = writeln!(inp, "*NODE PRINT, NSET=NALL");
-    let _ = writeln!(inp, "U, RF");
-    let _ = writeln!(inp, "*EL PRINT, ELSET=EALL");
-    let _ = writeln!(inp, "S");
-    let _ = writeln!(inp, "*END STEP");
-    let _ = writeln!(inp);
-
-    prev.any_mech_step = true;
-    Ok(())
+    Ok(MechanicalLoadCards {
+        dsload_lines,
+        cload_lines,
+        dload_lines,
+    })
 }
 
-fn emit_thermal_step(
-    inp: &mut String,
-    spec: &CaseSpec,
-    mesh: &ElementMesh,
-    lc: &LoadCaseSpec,
-    patch_names: &BTreeMap<String, PatchSetNames>,
-    stats: &mut StepEmitStats,
-    prev: &mut PriorStepLoadState,
-) -> Result<()> {
-    stats.n_steps += 1;
-    let reset_op = if prev.any_therm_step { ", OP=NEW" } else { "" };
+fn write_mechanical_load_cards(
+    loads: &MechanicalLoadCards,
+    reset_op: &str,
+    state: &mut StepEmitState<'_>,
+) {
+    if !loads.dsload_lines.is_empty() {
+        let _ = writeln!(state.inp, "*DSLOAD{reset_op}");
+        for line in &loads.dsload_lines {
+            let _ = writeln!(state.inp, "{line}");
+        }
+        state.stats.n_dsload_entries += loads.dsload_lines.len();
+        state.prev.had_dsload = true;
+    } else if state.prev.had_dsload {
+        let _ = writeln!(state.inp, "*DSLOAD, OP=NEW");
+        state.prev.had_dsload = false;
+    }
 
-    let _ = writeln!(inp, "*STEP");
-    let _ = writeln!(inp, "** Load Case: {} (Steady-State Heat Transfer)", lc.name);
-    let _ = writeln!(inp, "*HEAT TRANSFER, STEADY STATE");
-    let _ = writeln!(inp, "1.0, 1.0");
+    if !loads.cload_lines.is_empty() {
+        let _ = writeln!(state.inp, "*CLOAD{reset_op}");
+        for line in &loads.cload_lines {
+            let _ = writeln!(state.inp, "{line}");
+        }
+        state.stats.n_cload_entries += loads.cload_lines.len();
+        state.prev.had_cload = true;
+    } else if state.prev.had_cload {
+        let _ = writeln!(state.inp, "*CLOAD, OP=NEW");
+        state.prev.had_cload = false;
+    }
 
-    let eff_bcs = effective_thermal_bcs(spec, lc);
+    if !loads.dload_lines.is_empty() {
+        let _ = writeln!(state.inp, "*DLOAD{reset_op}");
+        for line in &loads.dload_lines {
+            let _ = writeln!(state.inp, "{line}");
+        }
+        state.stats.n_dload_entries += loads.dload_lines.len();
+        state.prev.had_dload = true;
+    } else if state.prev.had_dload {
+        let _ = writeln!(state.inp, "*DLOAD, OP=NEW");
+        state.prev.had_dload = false;
+    }
+}
+
+struct ThermalCards {
+    temp_bc_lines: Vec<String>,
+    dflux_lines: Vec<String>,
+    film_lines: Vec<String>,
+}
+
+fn collect_thermal_cards(ctx: &StepEmitCtx<'_>, lc: &LoadCaseSpec) -> Result<ThermalCards> {
+    let eff_bcs = effective_thermal_bcs(ctx.spec, lc);
     let mut temp_bc_lines: Vec<String> = Vec::new();
     let mut dflux_lines: Vec<String> = Vec::new();
     let mut film_lines: Vec<String> = Vec::new();
 
     for (pname, tbc) in eff_bcs {
-        let mesh_patch = mesh.patch_by_name(pname).ok_or_else(|| {
+        let mesh_patch = ctx.mesh.patch_by_name(pname).ok_or_else(|| {
             FeaError::Export(format!(
                 "thermal Boundary Patch '{pname}' is missing from ElementMesh"
             ))
         })?;
-        let names = &patch_names[pname];
+        let names = &ctx.patch_names[pname];
         match tbc {
             ThermalBc::Temperature { value } => {
                 if let Some(t_const) = value.as_constant() {
@@ -822,7 +972,7 @@ fn emit_thermal_step(
                 } else {
                     let compiled = value.compile()?;
                     for &ni in &mesh_patch.node_indices {
-                        let t_val = compiled.eval_at_checked(mesh.nodes[ni])?;
+                        let t_val = compiled.eval_at_checked(ctx.mesh.nodes[ni])?;
                         temp_bc_lines.push(format!("{}, 11, 11, {}", ni + 1, fmt_f64(t_val)));
                     }
                 }
@@ -833,7 +983,7 @@ fn emit_thermal_step(
                 } else {
                     let compiled = value.compile()?;
                     for &fi in &mesh_patch.facet_indices {
-                        let facet = &mesh.boundary_facets[fi];
+                        let facet = &ctx.mesh.boundary_facets[fi];
                         let q_val = compiled.eval_at_checked(facet.centroid)?;
                         dflux_lines.push(format!(
                             "{}, S{}, {}",
@@ -857,7 +1007,7 @@ fn emit_thermal_step(
                     let ch = h.compile()?;
                     let ct = t_inf.compile()?;
                     for &fi in &mesh_patch.facet_indices {
-                        let facet = &mesh.boundary_facets[fi];
+                        let facet = &ctx.mesh.boundary_facets[fi];
                         let h_val = ch.eval_at_checked(facet.centroid)?;
                         let t_val = ct.eval_at_checked(facet.centroid)?;
                         film_lines.push(format!(
@@ -877,14 +1027,14 @@ fn emit_thermal_step(
     if let Some(qdot) = lc
         .volumetric_heat_source
         .as_ref()
-        .or(spec.thermal.volumetric_heat_source.as_ref())
+        .or(ctx.spec.thermal.volumetric_heat_source.as_ref())
     {
         if let Some(q_const) = qdot.as_constant() {
             dflux_lines.push(format!("EALL, BF, {}", fmt_f64(q_const)));
         } else {
             let compiled = qdot.compile()?;
-            for ei in 0..mesh.n_elements() {
-                let centroid = mesh.element_centroid(ei);
+            for ei in 0..ctx.mesh.n_elements() {
+                let centroid = ctx.mesh.element_centroid(ei);
                 let q_val = compiled.eval_at_checked(centroid)?;
                 if q_val.abs() > 1e-30 {
                     dflux_lines.push(format!("{}, BF, {}", ei + 1, fmt_f64(q_val)));
@@ -893,51 +1043,219 @@ fn emit_thermal_step(
         }
     }
 
-    if !temp_bc_lines.is_empty() {
-        let _ = writeln!(inp, "*BOUNDARY{reset_op}");
-        for line in &temp_bc_lines {
-            let _ = writeln!(inp, "{line}");
+    Ok(ThermalCards {
+        temp_bc_lines,
+        dflux_lines,
+        film_lines,
+    })
+}
+
+fn write_thermal_load_cards(
+    cards: &ThermalCards,
+    reset_op: &str,
+    state: &mut StepEmitState<'_>,
+) {
+    if !cards.dflux_lines.is_empty() {
+        let _ = writeln!(state.inp, "*DFLUX{reset_op}");
+        for line in &cards.dflux_lines {
+            let _ = writeln!(state.inp, "{line}");
         }
-    } else if prev.any_therm_step {
-        let _ = writeln!(inp, "*BOUNDARY, OP=NEW");
+        state.stats.n_dflux_entries += cards.dflux_lines.len();
+        state.prev.had_dflux = true;
+    } else if state.prev.had_dflux {
+        let _ = writeln!(state.inp, "*DFLUX, OP=NEW");
+        state.prev.had_dflux = false;
     }
 
-    if !dflux_lines.is_empty() {
-        let _ = writeln!(inp, "*DFLUX{reset_op}");
-        for line in &dflux_lines {
-            let _ = writeln!(inp, "{line}");
+    if !cards.film_lines.is_empty() {
+        let _ = writeln!(state.inp, "*FILM{reset_op}");
+        for line in &cards.film_lines {
+            let _ = writeln!(state.inp, "{line}");
         }
-        stats.n_dflux_entries += dflux_lines.len();
-        prev.had_dflux = true;
-    } else if prev.had_dflux {
-        let _ = writeln!(inp, "*DFLUX, OP=NEW");
-        prev.had_dflux = false;
+        state.stats.n_film_entries += cards.film_lines.len();
+        state.prev.had_film = true;
+    } else if state.prev.had_film {
+        let _ = writeln!(state.inp, "*FILM, OP=NEW");
+        state.prev.had_film = false;
+    }
+}
+
+fn emit_static_step(
+    ctx: &StepEmitCtx<'_>,
+    lc: &LoadCaseSpec,
+    prescribed_temp: Option<PrescribedTempSpec<'_>>,
+    state: &mut StepEmitState<'_>,
+) -> Result<()> {
+    state.stats.n_steps += 1;
+    let any_prev = state.prev.any_mech_step || state.prev.any_therm_step;
+    let reset_op = if any_prev { ", OP=NEW" } else { "" };
+
+    let _ = writeln!(state.inp, "*STEP");
+    let _ = writeln!(state.inp, "** Load Case: {} (Static Structural)", lc.name);
+    if let Some(ref desc) = lc.description {
+        let _ = writeln!(state.inp, "** Description: {desc}");
+    }
+    let _ = writeln!(state.inp, "*STATIC");
+
+    let bc_lines = collect_mechanical_boundaries(ctx)?;
+    if !bc_lines.is_empty() || any_prev {
+        let _ = writeln!(state.inp, "*BOUNDARY{reset_op}");
+        for line in &bc_lines {
+            let _ = writeln!(state.inp, "{line}");
+        }
     }
 
-    if !film_lines.is_empty() {
-        let _ = writeln!(inp, "*FILM{reset_op}");
-        for line in &film_lines {
-            let _ = writeln!(inp, "{line}");
+    let loads = collect_mechanical_loads(ctx, lc)?;
+    write_mechanical_load_cards(&loads, reset_op, state);
+
+    // Prescribed temperature field for direct delta_t / temperature thermal stress (*TEMPERATURE)
+    if let Some(temp_spec) = prescribed_temp {
+        let t_ref = ctx.spec.effective_t_ref();
+        let temp_op = if state.prev.had_temp_card { ", OP=NEW" } else { "" };
+        let _ = writeln!(state.inp, "*TEMPERATURE{temp_op}");
+        match temp_spec {
+            PrescribedTempSpec::Absolute(expr) => {
+                if let Some(t_val) = expr.as_constant() {
+                    let _ = writeln!(state.inp, "NALL, {}", fmt_f64(t_val));
+                } else {
+                    let compiled = expr.compile()?;
+                    for (ni, &pos) in ctx.mesh.nodes.iter().enumerate() {
+                        let t_val = compiled.eval_at_checked(pos)?;
+                        let _ = writeln!(state.inp, "{}, {}", ni + 1, fmt_f64(t_val));
+                    }
+                }
+            }
+            PrescribedTempSpec::DeltaT(expr) => {
+                if let Some(dt_val) = expr.as_constant() {
+                    let _ = writeln!(state.inp, "NALL, {}", fmt_f64(t_ref + dt_val));
+                } else {
+                    let compiled = expr.compile()?;
+                    for (ni, &pos) in ctx.mesh.nodes.iter().enumerate() {
+                        let dt_val = compiled.eval_at_checked(pos)?;
+                        let _ = writeln!(state.inp, "{}, {}", ni + 1, fmt_f64(t_ref + dt_val));
+                    }
+                }
+            }
         }
-        stats.n_film_entries += film_lines.len();
-        prev.had_film = true;
-    } else if prev.had_film {
-        let _ = writeln!(inp, "*FILM, OP=NEW");
-        prev.had_film = false;
+        state.prev.had_temp_card = true;
+    } else if state.prev.had_temp_card {
+        let _ = writeln!(state.inp, "*TEMPERATURE, OP=NEW");
+        let _ = writeln!(state.inp, "NALL, {}", fmt_f64(ctx.spec.effective_t_ref()));
+        state.prev.had_temp_card = false;
     }
 
-    let _ = writeln!(inp, "*NODE FILE");
-    let _ = writeln!(inp, "NT");
-    let _ = writeln!(inp, "*EL FILE");
-    let _ = writeln!(inp, "HFL");
-    let _ = writeln!(inp, "*NODE PRINT, NSET=NALL");
-    let _ = writeln!(inp, "NT");
-    let _ = writeln!(inp, "*EL PRINT, ELSET=EALL");
-    let _ = writeln!(inp, "HFL");
-    let _ = writeln!(inp, "*END STEP");
-    let _ = writeln!(inp);
+    let _ = writeln!(state.inp, "*NODE FILE");
+    let _ = writeln!(state.inp, "U, RF");
+    let _ = writeln!(state.inp, "*EL FILE");
+    let _ = writeln!(state.inp, "S, E");
+    let _ = writeln!(state.inp, "*NODE PRINT, NSET=NALL");
+    let _ = writeln!(state.inp, "U, RF");
+    let _ = writeln!(state.inp, "*EL PRINT, ELSET=EALL");
+    let _ = writeln!(state.inp, "S");
+    let _ = writeln!(state.inp, "*END STEP");
+    let _ = writeln!(state.inp);
 
-    prev.any_therm_step = true;
+    state.prev.any_mech_step = true;
+    Ok(())
+}
+
+fn emit_thermal_step(
+    ctx: &StepEmitCtx<'_>,
+    lc: &LoadCaseSpec,
+    state: &mut StepEmitState<'_>,
+) -> Result<()> {
+    state.stats.n_steps += 1;
+    let reset_op = if state.prev.any_therm_step { ", OP=NEW" } else { "" };
+
+    let _ = writeln!(state.inp, "*STEP");
+    let _ = writeln!(
+        state.inp,
+        "** Load Case: {} (Steady-State Heat Transfer)",
+        lc.name
+    );
+    let _ = writeln!(state.inp, "*HEAT TRANSFER, STEADY STATE");
+    let _ = writeln!(state.inp, "1.0, 1.0");
+
+    let cards = collect_thermal_cards(ctx, lc)?;
+    if !cards.temp_bc_lines.is_empty() {
+        let _ = writeln!(state.inp, "*BOUNDARY{reset_op}");
+        for line in &cards.temp_bc_lines {
+            let _ = writeln!(state.inp, "{line}");
+        }
+    } else if state.prev.any_therm_step {
+        let _ = writeln!(state.inp, "*BOUNDARY, OP=NEW");
+    }
+
+    write_thermal_load_cards(&cards, reset_op, state);
+
+    let _ = writeln!(state.inp, "*NODE FILE");
+    let _ = writeln!(state.inp, "NT");
+    let _ = writeln!(state.inp, "*EL FILE");
+    let _ = writeln!(state.inp, "HFL");
+    let _ = writeln!(state.inp, "*NODE PRINT, NSET=NALL");
+    let _ = writeln!(state.inp, "NT");
+    let _ = writeln!(state.inp, "*EL PRINT, ELSET=EALL");
+    let _ = writeln!(state.inp, "HFL");
+    let _ = writeln!(state.inp, "*END STEP");
+    let _ = writeln!(state.inp);
+
+    state.prev.any_therm_step = true;
+    Ok(())
+}
+
+/// Emit a native CalculiX `*UNCOUPLED TEMPERATURE-DISPLACEMENT, STEADY STATE` step so
+/// steady-state nodal temperatures solved in the thermal pass automatically drive thermal
+/// strains against `*EXPANSION, ZERO=<t_ref>` in the structural pass.
+fn emit_thermo_elastic_step(
+    ctx: &StepEmitCtx<'_>,
+    lc: &LoadCaseSpec,
+    state: &mut StepEmitState<'_>,
+) -> Result<()> {
+    state.stats.n_steps += 1;
+    let any_prev = state.prev.any_mech_step || state.prev.any_therm_step;
+    let reset_op = if any_prev { ", OP=NEW" } else { "" };
+
+    let _ = writeln!(state.inp, "*STEP");
+    let _ = writeln!(
+        state.inp,
+        "** Load Case: {} (Steady-State Uncoupled Temperature-Displacement)",
+        lc.name
+    );
+    if let Some(ref desc) = lc.description {
+        let _ = writeln!(state.inp, "** Description: {desc}");
+    }
+    let _ = writeln!(state.inp, "*UNCOUPLED TEMPERATURE-DISPLACEMENT, STEADY STATE");
+    let _ = writeln!(state.inp, "1.0, 1.0");
+
+    // Combine mechanical constraints (DOFs 1..3) and thermal Dirichlet BCs (DOF 11) in one
+    // *BOUNDARY card so OP=NEW on multi-Load-Case decks never clears the other physics set.
+    let mut bc_lines = collect_mechanical_boundaries(ctx)?;
+    let thermal_cards = collect_thermal_cards(ctx, lc)?;
+    bc_lines.extend(thermal_cards.temp_bc_lines.iter().cloned());
+    if !bc_lines.is_empty() || any_prev {
+        let _ = writeln!(state.inp, "*BOUNDARY{reset_op}");
+        for line in &bc_lines {
+            let _ = writeln!(state.inp, "{line}");
+        }
+    }
+
+    let mech_loads = collect_mechanical_loads(ctx, lc)?;
+    write_mechanical_load_cards(&mech_loads, reset_op, state);
+    write_thermal_load_cards(&thermal_cards, reset_op, state);
+
+    let _ = writeln!(state.inp, "*NODE FILE");
+    let _ = writeln!(state.inp, "U, NT, RF");
+    let _ = writeln!(state.inp, "*EL FILE");
+    let _ = writeln!(state.inp, "S, E, HFL");
+    let _ = writeln!(state.inp, "*NODE PRINT, NSET=NALL");
+    let _ = writeln!(state.inp, "U, NT, RF");
+    let _ = writeln!(state.inp, "*EL PRINT, ELSET=EALL");
+    let _ = writeln!(state.inp, "S, HFL");
+    let _ = writeln!(state.inp, "*END STEP");
+    let _ = writeln!(state.inp);
+
+    state.prev.any_mech_step = true;
+    state.prev.any_therm_step = true;
     Ok(())
 }
 

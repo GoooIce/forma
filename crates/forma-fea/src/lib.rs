@@ -30,16 +30,17 @@ pub use compare::{
     compare_fea_files, compare_fea_runs, load_fea_metrics_file, parse_calculix_dat,
     parse_calculix_dat_file, parse_calculix_frd, parse_calculix_frd_file, percentile_of,
     render_compare_png, render_compare_svg, von_mises_stress, CalculixResult, FeaCompareReport,
-    FeaCompareTolerance, FeaMetricDelta, FeaMetricStatus, FeaRunMetrics,
+    FeaCompareTolerance, FeaMetricDelta, FeaMetricStatus, FeaRunMetrics, NodeFieldDelta,
+    PatchMetricDelta,
 };
 pub use export_calculix::{
     export_calculix_bundle, export_calculix_inp, CalculixBundle, CalculixExport,
     CalculixExportSummary,
 };
 pub use gci::{
-    compute_roache_gci, compute_roache_gci_named, run_fea_gci, run_fea_gci_on_surface,
-    FeaGciLevelSummary, FeaGciOptions, FeaGciReport, GciMetric, GciStatus, SingularityWarning,
-    MIN_GCI_REFINEMENT_RATIO, ROACHE_SAFETY_FACTOR,
+    compute_roache_gci, compute_roache_gci_named, parse_gci_target, run_fea_gci,
+    run_fea_gci_on_surface, FeaGciLevelSummary, FeaGciOptions, FeaGciReport, GciMetric, GciStatus,
+    SingularityWarning, MIN_GCI_REFINEMENT_RATIO, ROACHE_SAFETY_FACTOR,
 };
 pub use lint_inp::{
     lint_calculix_inp, lint_calculix_inp_file, InpDeckSummary, InpLintIssue, InpLintReport,
@@ -52,7 +53,8 @@ pub use case_spec::{
     DisplayConventions, ElementOrder, ExportConfig, FeaHookField, GciConfig, GciTarget,
     GeometrySpec, LengthUnit, LinearSolverMode, LoadCaseSpec, MaterialSpec, MechanicalBc,
     MeshConfig, MeshStrategy, PhysicsHookSpec, ScalarExpr, ScriptDialect, SlicePlane, SolverConfig,
-    SweepConfig, ThermalBc, ThermalConfig, Vec3Expr, ENGINEERING_DISPLAY_UNITS,
+    SweepConfig, SweepValue, ThermalBc, ThermalConfig, Vec3Expr, ENGINEERING_DISPLAY_UNITS,
+    SI_DISPLAY_UNITS,
 };
 pub use element_mesh::{
     build_fallback_bundle, build_structured_box_hex, build_structured_cylinder_hex,
@@ -94,7 +96,7 @@ pub use solver::{
 pub use spec_doc::SPEC_FEA;
 pub use sweep::{
     run_fea_sweep, FeaSweepArtifact, FeaSweepConfig, FeaSweepOptions, FeaSweepParamTarget,
-    FeaSweepPointResult, FeaSweepRankings, FeaSweepReport, SweepValue,
+    FeaSweepPointResult, FeaSweepRankings, FeaSweepReport,
 };
 pub use viz::{
     decode_png_rgba, render_deformed_heatmap_png, render_fea_slice_png, render_fea_slice_svg,
