@@ -570,14 +570,15 @@ pub fn render_deformed_heatmap_png(
     let (final_png, out_w, out_h) = if opts.show_legend {
         let (rw, rh, rgba) = decode_png_rgba(&raw_png)?;
         let composed = compose_heatmap_legend(
-            rw as usize,
-            rh as usize,
-            &rgba,
+            RasterFrame {
+                width: rw as usize,
+                height: rh as usize,
+                rgba: &rgba,
+            },
             opts,
             &lc.name,
             scale_factor,
-            v_lo,
-            v_hi,
+            (v_lo, v_hi),
         );
         let h_total = rh + (LEGEND_STRIP_HEIGHT as u32);
         (composed, rw, h_total)
@@ -599,20 +600,21 @@ pub fn render_deformed_heatmap_png(
     })
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Internal compositor groups decoded raster dimensions, pixels, options, and scale metadata"
-)]
+struct RasterFrame<'a> {
+    width: usize,
+    height: usize,
+    rgba: &'a [u8],
+}
+
 fn compose_heatmap_legend(
-    src_w: usize,
-    src_h: usize,
-    src_rgba: &[u8],
+    frame: RasterFrame<'_>,
     opts: &DeformedHeatmapOptions,
     load_case_name: &str,
     scale_factor: f64,
-    v_lo: f64,
-    v_hi: f64,
+    value_range: (f64, f64),
 ) -> Vec<u8> {
+    let (src_w, src_h, src_rgba) = (frame.width, frame.height, frame.rgba);
+    let (v_lo, v_hi) = value_range;
     let total_h = src_h + LEGEND_STRIP_HEIGHT;
     let mut canvas = RgbaCanvas::new(src_w, total_h, BG_COLOR);
 

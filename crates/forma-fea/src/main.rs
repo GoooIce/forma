@@ -4,8 +4,8 @@ use forma_fea::bridge::{execute_calculix_verify, BridgeMode, FeaVerifyRequest, S
 use forma_fea::case_spec::{CaseSpec, GciTarget};
 use forma_fea::compare::FeaCompareTolerance;
 use forma_fea::error::FeaError;
-use forma_fea::gci::MIN_GCI_REFINEMENT_RATIO;
-use forma_fea::lint_inp::{lint_calculix_inp, InpLintSeverity};
+use forma_fea::gci::{parse_gci_target, MIN_GCI_REFINEMENT_RATIO};
+use forma_fea::lint_inp::lint_calculix_inp;
 use forma_fea::mcp;
 use forma_fea::pipeline::{
     compare_inputs, export_case, inspect_case, run_case, FeaCompareOptions, FeaCompareSource,
@@ -154,16 +154,8 @@ fn load_case_arg(arg: &str, json: bool) -> Result<(CaseSpec, Option<PathBuf>), C
     Ok((spec, base_dir))
 }
 
-fn parse_gci_target(raw: &str) -> Result<GciTarget, CliErr> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "max_disp" | "disp" | "displacement" => Ok(GciTarget::MaxDisp),
-        "p99_vm" | "p99" | "p99_von_mises" => Ok(GciTarget::P99Vm),
-        "max_vm" | "vm" | "von_mises" => Ok(GciTarget::MaxVm),
-        "max_temp" | "temp" | "temperature" => Ok(GciTarget::MaxTemp),
-        other => Err(CliErr::usage(format!(
-            "unknown --gci-target '{other}' (expected max_disp|p99_vm|max_vm|max_temp)"
-        ))),
-    }
+fn parse_gci_target_cli(raw: &str) -> Result<GciTarget, CliErr> {
+    parse_gci_target(raw).map_err(|e| CliErr::usage(e.to_string()))
 }
 
 fn run_cmd_spec(args: &[String]) -> Result<ExitCode, CliErr> {
@@ -191,6 +183,7 @@ fn run_cmd_run(args: &[String]) -> Result<ExitCode, CliErr> {
     let mut out_dir: Option<PathBuf> = None;
     let mut solve = true;
     let mut export = true;
+    let mut export_flag_requested = false;
     let mut export_stl: Option<bool> = None;
     let mut export_calculix: Option<bool> = None;
     let mut export_gmsh_geo: Option<bool> = None;
@@ -216,7 +209,13 @@ fn run_cmd_run(args: &[String]) -> Result<ExitCode, CliErr> {
                 solve = false;
                 i += 1;
             }
-            "--export" | "--export-calculix" => {
+            "--export" => {
+                reject_inline(inline, flag)?;
+                export = true;
+                export_flag_requested = true;
+                i += 1;
+            }
+            "--export-calculix" => {
                 reject_inline(inline, flag)?;
                 export = true;
                 export_calculix = Some(true);
@@ -251,7 +250,7 @@ fn run_cmd_run(args: &[String]) -> Result<ExitCode, CliErr> {
             }
             "--gci-target" => {
                 let v = next_value(args, &mut i, inline, flag)?;
-                gci_target = Some(parse_gci_target(v)?);
+                gci_target = Some(parse_gci_target_cli(v)?);
                 gci = true;
             }
             "--gci-ratio" => {
@@ -329,6 +328,18 @@ fn run_cmd_run(args: &[String]) -> Result<ExitCode, CliErr> {
         .as_deref()
         .ok_or_else(|| CliErr::usage("`forma-fea run` requires <case.(toml|json)|inline|->"))?;
     let (spec, base_dir) = load_case_arg(case_str, as_json)?;
+
+    if export
+        && export_flag_requested
+        && export_calculix.is_none()
+        && export_stl.is_none()
+        && export_gmsh_geo.is_none()
+        && !spec.export.calculix
+        && !spec.export.stl
+        && !spec.export.gmsh_geo
+    {
+        export_calculix = Some(true);
+    }
 
     let opts = FeaRunOptions {
         base_dir,
@@ -635,10 +646,6 @@ fn run_cmd_lint_inp(args: &[String]) -> Result<ExitCode, CliErr> {
         println!("{text}");
     } else {
         println!("{}", report.format_compact());
-        if report.issues.is_empty() && report.passed {
-            // Compact summary already prints clean status; nothing extra needed.
-            let _ = InpLintSeverity::Warning;
-        }
     }
 
     if report.passed {

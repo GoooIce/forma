@@ -1,7 +1,8 @@
 //! Opt-in JSON-RPC 2.0 stdio MCP server for `forma-fea` (4 compact tools, `<= 380 o200k` tokens).
 
-use crate::case_spec::{pa_to_mpa, CaseSpec, GciTarget};
+use crate::case_spec::{pa_to_mpa, CaseSpec};
 use crate::compare::FeaCompareTolerance;
+use crate::gci::parse_gci_target;
 use crate::lint_inp::{lint_calculix_inp, InpLintReport, InpLintSeverity};
 use crate::pipeline::{
     compare_inputs, inspect_case, run_case, FeaCompareOptions, FeaCompareSource,
@@ -17,26 +18,21 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 
 /// Compact 4-tool JSON schema advertised by `forma-fea --mcp` (`tools/list`),
-/// strictly within `<= 380 o200k` tokens.
+/// strictly within `<= 1,180` bytes (`<= 380 o200k` tokens even under worst-case 3 B/token bound).
 pub fn tools_list_json() -> Value {
     json!([
         {
             "name": "fea_run",
-            "description": "Run Case Spec (TOML/JSON or path): mesh, solve, exports, charts, optional GCI or sweep.",
+            "description": "Run Case Spec (solve/export/gci/sweep).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "case": { "type": "string" },
                     "out_dir": { "type": "string" },
-                    "solve": { "type": "boolean" },
                     "export": { "type": "boolean" },
-                    "charts": { "type": "boolean" },
                     "gci": { "type": "boolean" },
-                    "gci_target": { "type": "string" },
-                    "gci_ratio": { "type": "number" },
                     "sweep": { "type": "boolean" },
                     "sweep_params": { "type": "object" },
-                    "max_points": { "type": "integer" },
                     "verbose": { "type": "boolean" }
                 },
                 "required": ["case"]
@@ -44,7 +40,7 @@ pub fn tools_list_json() -> Value {
         },
         {
             "name": "fea_inspect",
-            "description": "Validate Case Spec/mesh, or return SPEC_FEA + Solid Presets (spec=true).",
+            "description": "Inspect Case Spec/mesh or SPEC_FEA (spec=true).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -58,7 +54,7 @@ pub fn tools_list_json() -> Value {
         },
         {
             "name": "fea_compare",
-            "description": "Compare baseline vs variant FEA JSON/CSV or CalculiX .frd/.dat; optional chart.",
+            "description": "Compare FEA JSON/CSV/.frd/.dat.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -74,7 +70,7 @@ pub fn tools_list_json() -> Value {
         },
         {
             "name": "fea_lint_inp",
-            "description": "Audit CalculiX .inp (inline or path) offline for C3D10, rigid modes, and units.",
+            "description": "Lint CalculiX .inp.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -182,18 +178,6 @@ fn opt_usize_arg(args: &Value, key: &str) -> std::result::Result<Option<usize>, 
                 .map(Some)
                 .map_err(|_| format!("'{key}' value {n} is out of range"))
         }
-    }
-}
-
-fn parse_gci_target_str(raw: &str) -> std::result::Result<GciTarget, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "max_disp" | "disp" | "displacement" => Ok(GciTarget::MaxDisp),
-        "p99_vm" | "p99" | "p99_von_mises" => Ok(GciTarget::P99Vm),
-        "max_vm" | "vm" | "von_mises" => Ok(GciTarget::MaxVm),
-        "max_temp" | "temp" | "temperature" => Ok(GciTarget::MaxTemp),
-        other => Err(format!(
-            "unknown 'gci_target' '{other}' (expected max_disp|p99_vm|max_vm|max_temp)"
-        )),
     }
 }
 
@@ -374,10 +358,11 @@ fn handle_fea_run(args: &Value) -> (bool, String) {
         Ok(b) => b,
         Err(e) => return (true, format!("ERR: {e}")),
     };
-    let export = match opt_bool_arg(args, "export", true) {
+    let export_explicit = match opt_bool_explicit_arg(args, "export") {
         Ok(b) => b,
         Err(e) => return (true, format!("ERR: {e}")),
     };
+    let export = export_explicit.unwrap_or(true);
     let charts_explicit = match opt_bool_explicit_arg(args, "charts") {
         Ok(b) => b,
         Err(e) => return (true, format!("ERR: {e}")),
@@ -388,7 +373,7 @@ fn handle_fea_run(args: &Value) -> (bool, String) {
         Err(e) => return (true, format!("ERR: {e}")),
     };
     let gci_target = match opt_nonempty_str_arg(args, &["gci_target"], "gci_target") {
-        Ok(Some(s)) => match parse_gci_target_str(s) {
+        Ok(Some(s)) => match parse_gci_target(s) {
             Ok(t) => Some(t),
             Err(e) => return (true, format!("ERR: {e}")),
         },
@@ -472,11 +457,24 @@ fn handle_fea_run(args: &Value) -> (bool, String) {
         };
     }
 
+    // When caller explicitly requests `export: true` on a minimal Case Spec that omitted
+    // `[export]` (all export toggles default false), enable CalculiX `.inp` bundle export.
+    let export_calculix = if export_explicit == Some(true)
+        && !spec.export.calculix
+        && !spec.export.stl
+        && !spec.export.gmsh_geo
+    {
+        Some(true)
+    } else {
+        None
+    };
+
     let opts = FeaRunOptions {
         base_dir,
         solve,
         export,
         charts,
+        export_calculix,
         gci: run_gci_flag,
         gci_target,
         gci_ratio,

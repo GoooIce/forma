@@ -179,6 +179,7 @@ enum StepKind {
     Static,
     HeatTransfer,
     CoupledThermalStructural,
+    UncoupledThermalStructural,
     Other,
 }
 
@@ -188,16 +189,23 @@ impl StepKind {
             Self::Static => "STATIC",
             Self::HeatTransfer => "HEAT TRANSFER",
             Self::CoupledThermalStructural => "COUPLED TEMPERATURE-DISPLACEMENT",
+            Self::UncoupledThermalStructural => "UNCOUPLED TEMPERATURE-DISPLACEMENT",
             Self::Other => "OTHER",
         }
     }
 
     fn has_mechanical(self) -> bool {
-        matches!(self, Self::Static | Self::CoupledThermalStructural)
+        matches!(
+            self,
+            Self::Static | Self::CoupledThermalStructural | Self::UncoupledThermalStructural
+        )
     }
 
     fn has_thermal(self) -> bool {
-        matches!(self, Self::HeatTransfer | Self::CoupledThermalStructural)
+        matches!(
+            self,
+            Self::HeatTransfer | Self::CoupledThermalStructural | Self::UncoupledThermalStructural
+        )
     }
 }
 
@@ -315,17 +323,20 @@ pub fn lint_calculix_inp(source: &str) -> InpLintReport {
         } = state
         {
             if !pending_ids.is_empty() {
+                let mut tables = ElementTablesMut {
+                    elements,
+                    elem_id_to_idx,
+                    element_types,
+                    elsets,
+                    issues,
+                };
                 finalize_parsed_element(
                     *pending_line,
                     raw_type,
                     *kind,
                     elset.as_deref(),
                     std::mem::take(pending_ids),
-                    elements,
-                    elem_id_to_idx,
-                    element_types,
-                    elsets,
-                    issues,
+                    &mut tables,
                 );
             }
         }
@@ -560,7 +571,21 @@ pub fn lint_calculix_inp(source: &str) -> InpLintReport {
                 }
                 "*COUPLED TEMPERATURE-DISPLACEMENT" | "*UNCOUPLED TEMPERATURE-DISPLACEMENT" => {
                     if let Some(step) = steps.last_mut().filter(|_| in_step) {
-                        step.kind = Some(StepKind::CoupledThermalStructural);
+                        step.kind = Some(if kw == "*UNCOUPLED TEMPERATURE-DISPLACEMENT" {
+                            StepKind::UncoupledThermalStructural
+                        } else {
+                            StepKind::CoupledThermalStructural
+                        });
+                    } else {
+                        issues.push(InpLintIssue {
+                            rule_id: "INP-SYNTAX-STEP-OUTSIDE".into(),
+                            severity: InpLintSeverity::Error,
+                            line: line_no,
+                            message: format!("{kw} procedure must appear inside a *STEP block"),
+                            suggestion: format!(
+                                "wrap `{kw}, STEADY STATE` between `*STEP` and `*END STEP`"
+                            ),
+                        });
                     }
                     state = SectionState::Other;
                 }
@@ -732,17 +757,20 @@ pub fn lint_calculix_inp(source: &str) -> InpLintReport {
                     }
                 }
                 if !trailing_comma && parse_ok {
+                    let mut tables = ElementTablesMut {
+                        elements: &mut elements,
+                        elem_id_to_idx: &mut elem_id_to_idx,
+                        element_types: &mut element_types,
+                        elsets: &mut elsets,
+                        issues: &mut issues,
+                    };
                     finalize_parsed_element(
                         *pending_line,
                         raw_type,
                         *kind,
                         elset.as_deref(),
                         std::mem::take(pending_ids),
-                        &mut elements,
-                        &mut elem_id_to_idx,
-                        &mut element_types,
-                        &mut elsets,
-                        &mut issues,
+                        &mut tables,
                     );
                 }
             }
@@ -1040,10 +1068,10 @@ pub fn lint_calculix_inp(source: &str) -> InpLintReport {
                 severity: InpLintSeverity::Error,
                 line: step.line,
                 message: format!(
-                    "*STEP #{} has no recognized analysis procedure (*STATIC or *HEAT TRANSFER)",
+                    "*STEP #{} has no recognized analysis procedure (*STATIC, *HEAT TRANSFER, or *UNCOUPLED TEMPERATURE-DISPLACEMENT)",
                     si + 1
                 ),
-                suggestion: "add `*STATIC` or `*HEAT TRANSFER, STEADY STATE` inside the step".into(),
+                suggestion: "add `*STATIC`, `*HEAT TRANSFER, STEADY STATE`, or `*UNCOUPLED TEMPERATURE-DISPLACEMENT, STEADY STATE` inside the step".into(),
             });
         }
     }
@@ -1346,9 +1374,19 @@ pub fn lint_calculix_inp(source: &str) -> InpLintReport {
             any_thermal_step = true;
             seen_heat_transfer = true;
         }
-        if kind == StepKind::CoupledThermalStructural {
+        if matches!(
+            kind,
+            StepKind::CoupledThermalStructural | StepKind::UncoupledThermalStructural
+        ) {
             any_thermo_elastic = true;
         }
+
+        let deck_refs = DeckRefTables {
+            elements: &elements,
+            elem_id_to_idx: &elem_id_to_idx,
+            elsets: &elsets,
+            surfaces: &surfaces,
+        };
 
         // Validate boundary and load references inside this step.
         for row in &step.boundaries {
@@ -1358,31 +1396,11 @@ pub fn lint_calculix_inp(source: &str) -> InpLintReport {
             validate_node_or_nset_ref(target, line, "*CLOAD", &node_id_to_idx, &nsets, &mut issues);
         }
         for &(line, ref target, ref label) in &step.dsload_entries {
-            validate_surface_or_elem_load(
-                target,
-                label,
-                line,
-                "*DSLOAD",
-                &elements,
-                &elem_id_to_idx,
-                &elsets,
-                &surfaces,
-                &mut issues,
-            );
+            validate_dsload_entry(target, label, line, &surfaces, &mut issues);
         }
         for &(line, ref target, ref label) in &step.dload_entries {
             if label != "GRAV" && label != "CENTRIF" && label != "NEWTON" {
-                validate_surface_or_elem_load(
-                    target,
-                    label,
-                    line,
-                    "*DLOAD",
-                    &elements,
-                    &elem_id_to_idx,
-                    &elsets,
-                    &surfaces,
-                    &mut issues,
-                );
+                validate_surface_or_elem_load(target, label, line, "*DLOAD", &deck_refs, &mut issues);
             } else {
                 validate_elem_or_elset_ref(target, line, "*DLOAD", &elem_id_to_idx, &elsets, &mut issues);
             }
@@ -1391,17 +1409,7 @@ pub fn lint_calculix_inp(source: &str) -> InpLintReport {
             if label == "BF" {
                 validate_elem_or_elset_ref(target, line, "*DFLUX", &elem_id_to_idx, &elsets, &mut issues);
             } else {
-                validate_surface_or_elem_load(
-                    target,
-                    label,
-                    line,
-                    "*DFLUX",
-                    &elements,
-                    &elem_id_to_idx,
-                    &elsets,
-                    &surfaces,
-                    &mut issues,
-                );
+                validate_surface_or_elem_load(target, label, line, "*DFLUX", &deck_refs, &mut issues);
             }
         }
         for film in &step.film_entries {
@@ -1410,10 +1418,7 @@ pub fn lint_calculix_inp(source: &str) -> InpLintReport {
                 &film.label,
                 film.line,
                 "*FILM",
-                &elements,
-                &elem_id_to_idx,
-                &elsets,
-                &surfaces,
+                &deck_refs,
                 &mut issues,
             );
             if let Some(h_val) = film.h {
@@ -1694,24 +1699,24 @@ pub fn lint_calculix_inp(source: &str) -> InpLintReport {
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal parser helper avoids temporary bundle struct allocation"
-)]
+struct ElementTablesMut<'a> {
+    elements: &'a mut Vec<ParsedElement>,
+    elem_id_to_idx: &'a mut HashMap<usize, usize>,
+    element_types: &'a mut BTreeMap<String, usize>,
+    elsets: &'a mut BTreeMap<String, BTreeSet<usize>>,
+    issues: &'a mut Vec<InpLintIssue>,
+}
+
 fn finalize_parsed_element(
     line_no: usize,
     raw_type: &str,
     kind: Option<ElementKind>,
     elset: Option<&str>,
     ids: Vec<usize>,
-    elements: &mut Vec<ParsedElement>,
-    elem_id_to_idx: &mut HashMap<usize, usize>,
-    element_types: &mut BTreeMap<String, usize>,
-    elsets: &mut BTreeMap<String, BTreeSet<usize>>,
-    issues: &mut Vec<InpLintIssue>,
+    tables: &mut ElementTablesMut<'_>,
 ) {
     if ids.len() < 2 {
-        issues.push(InpLintIssue {
+        tables.issues.push(InpLintIssue {
             rule_id: "INP-SYNTAX-ELEMENT".into(),
             severity: InpLintSeverity::Error,
             line: line_no,
@@ -1722,7 +1727,7 @@ fn finalize_parsed_element(
     }
     let eid = ids[0];
     if eid == 0 {
-        issues.push(InpLintIssue {
+        tables.issues.push(InpLintIssue {
             rule_id: "INP-SYNTAX-ELEMENT".into(),
             severity: InpLintSeverity::Error,
             line: line_no,
@@ -1731,8 +1736,8 @@ fn finalize_parsed_element(
         });
         return;
     }
-    if elem_id_to_idx.contains_key(&eid) {
-        issues.push(InpLintIssue {
+    if tables.elem_id_to_idx.contains_key(&eid) {
+        tables.issues.push(InpLintIssue {
             rule_id: "INP-MESH-DUPLICATE-ELEMENT".into(),
             severity: InpLintSeverity::Error,
             line: line_no,
@@ -1741,13 +1746,13 @@ fn finalize_parsed_element(
         });
         return;
     }
-    let eidx = elements.len();
-    elem_id_to_idx.insert(eid, eidx);
-    *element_types.entry(raw_type.to_string()).or_insert(0) += 1;
+    let eidx = tables.elements.len();
+    tables.elem_id_to_idx.insert(eid, eidx);
+    *tables.element_types.entry(raw_type.to_string()).or_insert(0) += 1;
     if let Some(es) = elset {
-        elsets.entry(es.to_string()).or_default().insert(eid);
+        tables.elsets.entry(es.to_string()).or_default().insert(eid);
     }
-    elements.push(ParsedElement {
+    tables.elements.push(ParsedElement {
         id: eid,
         line: line_no,
         raw_type: raw_type.to_string(),
@@ -1983,23 +1988,71 @@ fn validate_elem_or_elset_ref(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "reference checker threads parsed lookup tables without heap-allocated wrapper"
-)]
+struct DeckRefTables<'a> {
+    elements: &'a [ParsedElement],
+    elem_id_to_idx: &'a HashMap<usize, usize>,
+    elsets: &'a BTreeMap<String, BTreeSet<usize>>,
+    surfaces: &'a BTreeMap<String, (bool, Vec<ParsedSurfaceEntry>)>,
+}
+
+/// Validate a `*DSLOAD` data line. In CalculiX (`ccx`), `*DSLOAD` ONLY accepts `*SURFACE` names
+/// (`<surface_name>, P, <val>`); per-element face pressures (`<elem_id>, P<face>, <val>`) MUST
+/// be placed under `*DLOAD`.
+fn validate_dsload_entry(
+    target: &str,
+    label: &str,
+    line: usize,
+    surfaces: &BTreeMap<String, (bool, Vec<ParsedSurfaceEntry>)>,
+    issues: &mut Vec<InpLintIssue>,
+) {
+    if let Ok(eid) = target.parse::<usize>() {
+        issues.push(InpLintIssue {
+            rule_id: "INP-LOAD-DSLOAD-ELEMENT-ID".into(),
+            severity: InpLintSeverity::Error,
+            line,
+            message: format!(
+                "*DSLOAD requires a *SURFACE name, not element ID {eid} (found `{eid}, {label}`)"
+            ),
+            suggestion: format!(
+                "move per-element face pressure `{eid}, {label}, <val>` under `*DLOAD`, or reference a `*SURFACE` name with label `P` under `*DSLOAD`"
+            ),
+        });
+        return;
+    }
+    if !surfaces.contains_key(target) {
+        issues.push(InpLintIssue {
+            rule_id: "INP-REF-MISSING-SET".into(),
+            severity: InpLintSeverity::Error,
+            line,
+            message: format!("*DSLOAD references undefined *SURFACE '{target}'"),
+            suggestion: format!("define `*SURFACE, NAME={target}, TYPE=ELEMENT` before using it in `*DSLOAD`"),
+        });
+        return;
+    }
+    let bytes = label.as_bytes();
+    if bytes.len() >= 2 && bytes[0] == b'P' && label[1..].parse::<usize>().is_ok() {
+        issues.push(InpLintIssue {
+            rule_id: "INP-LOAD-DSLOAD-FACE-LABEL".into(),
+            severity: InpLintSeverity::Error,
+            line,
+            message: format!(
+                "*DSLOAD surface '{target}' uses element-face label '{label}' instead of surface pressure label 'P'"
+            ),
+            suggestion: "use `<surface_name>, P, <val>` under `*DSLOAD`, or `<elem_id>, P<face>, <val>` under `*DLOAD`".into(),
+        });
+    }
+}
+
 fn validate_surface_or_elem_load(
     target: &str,
     label: &str,
     line: usize,
     card: &str,
-    elements: &[ParsedElement],
-    elem_id_to_idx: &HashMap<usize, usize>,
-    elsets: &BTreeMap<String, BTreeSet<usize>>,
-    surfaces: &BTreeMap<String, (bool, Vec<ParsedSurfaceEntry>)>,
+    refs: &DeckRefTables<'_>,
     issues: &mut Vec<InpLintIssue>,
 ) {
     if let Ok(eid) = target.parse::<usize>() {
-        let Some(&eidx) = elem_id_to_idx.get(&eid) else {
+        let Some(&eidx) = refs.elem_id_to_idx.get(&eid) else {
             issues.push(InpLintIssue {
                 rule_id: "INP-REF-MISSING-ELEMENT".into(),
                 severity: InpLintSeverity::Error,
@@ -2011,12 +2064,12 @@ fn validate_surface_or_elem_load(
         };
         validate_face_label(
             label,
-            elements[eidx].kind,
+            refs.elements[eidx].kind,
             line,
             &format!("{card} element {eid}"),
             issues,
         );
-    } else if !surfaces.contains_key(target) && !elsets.contains_key(target) {
+    } else if !refs.surfaces.contains_key(target) && !refs.elsets.contains_key(target) {
         issues.push(InpLintIssue {
             rule_id: "INP-REF-MISSING-SET".into(),
             severity: InpLintSeverity::Error,
@@ -2081,7 +2134,7 @@ fn emit_fortran_warning(line: usize, what: &str, issues: &mut Vec<InpLintIssue>)
         message: format!(
             "{what} invokes a CalculiX Fortran user subroutine (requires custom `gfortran` rebuild of `ccx`)"
         ),
-        suggestion: "discretize spatial loads into static per-facet `*DSLOAD`/`*DFLUX`/`*FILM` or consistent nodal `*CLOAD` cards".into(),
+        suggestion: "discretize spatial loads into static per-element `*DLOAD`/`*DFLUX`/`*FILM`, uniform `*DSLOAD`, or consistent nodal `*CLOAD` cards".into(),
     });
 }
 

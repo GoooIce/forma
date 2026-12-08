@@ -214,7 +214,7 @@ pub struct FeaSolveResult {
     pub n_dofs_thermal: usize,
     pub total_volume_m3: f64,
     pub mass_kg: f64,
-    #[serde(default = "default_display_units", skip_deserializing)]
+    #[serde(default = "default_display_units")]
     pub display_units: DisplayConventions,
     pub structural_factorization_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -248,15 +248,27 @@ impl FeaSolveResult {
             );
         }
         if matches!(self.mode, AnalysisMode::Structural | AnalysisMode::ThermoElastic) {
-            let _ = writeln!(
-                &mut out,
-                "Envelope (governing='{}'): max_disp={:.4} mm, max_vm={:.2} MPa, p99_vm={:.2} MPa, max_strain={:.3}%",
-                self.envelope.governing_load_case,
-                meters_to_mm(self.envelope.max_disp_m),
-                pa_to_mpa(self.envelope.max_von_mises_pa),
-                pa_to_mpa(self.envelope.p99_von_mises_pa),
-                self.envelope.max_principal_strain * 100.0
-            );
+            if self.display_units.is_si() {
+                let _ = writeln!(
+                    &mut out,
+                    "Envelope (governing='{}'): max_disp={:.6e} m, max_vm={:.4e} Pa, p99_vm={:.4e} Pa, max_strain={:.3}%",
+                    self.envelope.governing_load_case,
+                    self.envelope.max_disp_m,
+                    self.envelope.max_von_mises_pa,
+                    self.envelope.p99_von_mises_pa,
+                    self.envelope.max_principal_strain * 100.0
+                );
+            } else {
+                let _ = writeln!(
+                    &mut out,
+                    "Envelope (governing='{}'): max_disp={:.4} mm, max_vm={:.2} MPa, p99_vm={:.2} MPa, max_strain={:.3}%",
+                    self.envelope.governing_load_case,
+                    meters_to_mm(self.envelope.max_disp_m),
+                    pa_to_mpa(self.envelope.max_von_mises_pa),
+                    pa_to_mpa(self.envelope.p99_von_mises_pa),
+                    self.envelope.max_principal_strain * 100.0
+                );
+            }
             if let Some(sf_z) = self.envelope.min_safety_factor_z {
                 let _ = writeln!(
                     &mut out,
@@ -2273,23 +2285,32 @@ fn volume_weighted_quantile(samples: &mut [(f64, f64)], q: f64) -> f64 {
     samples.last().map(|(s, _)| *s).unwrap_or(0.0)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal post-processor aggregates solver outputs without extra wrapper allocations"
-)]
+struct PostprocessInput<'a> {
+    k_global: &'a SparseSymMatrix,
+    constraints: &'a CompiledConstraints,
+    u_global: &'a [f64],
+    f_total_global: &'a [f64],
+    total_external_force_n: [f64; 3],
+    node_temp_k: Option<&'a [f64]>,
+    t_ref: f64,
+}
+
 fn postprocess_structural(
     spec: &CaseSpec,
     mesh: &ElementMesh,
-    k_global: &SparseSymMatrix,
-    constraints: &CompiledConstraints,
-    u_global: &[f64],
-    f_total_global: &[f64],
-    total_external_force_n: [f64; 3],
-    node_temp_k: Option<&[f64]>,
-    t_ref: f64,
+    input: PostprocessInput<'_>,
     lc_name: &str,
     linear_solve: LinearSolveReport,
 ) -> Result<(StructuralFieldResult, Vec<DiagnosticWarning>)> {
+    let PostprocessInput {
+        k_global,
+        constraints,
+        u_global,
+        f_total_global,
+        total_external_force_n,
+        node_temp_k,
+        t_ref,
+    } = input;
     let n_nodes = mesh.n_nodes();
     let n_elems = mesh.n_elements();
     let mat = &spec.material;
@@ -2453,6 +2474,10 @@ fn postprocess_structural(
             let vm = von_mises_stress(stress);
             gp_vm_samples.push((vm, dv));
             max_gp_vm = max_gp_vm.max(vm);
+            if is_fdm {
+                max_interlayer =
+                    max_interlayer.max(interlayer_equiv_stress(stress, print_axis_idx));
+            }
 
             // Elastic strain energy: 0.5 * (eps - eps_th)^T * sigma * dV
             let se = (strain[0] - eps_th) * stress[0]
@@ -2586,13 +2611,15 @@ fn postprocess_structural(
     let warnings = collect_structural_warnings(
         spec,
         lc_name,
-        max_von_mises_pa,
-        p99_von_mises_pa,
-        singularity_ratio,
-        max_principal_strain,
-        safety_factor_xy,
-        safety_factor_z,
-        max_interlayer_stress_pa,
+        StructuralDiagnosticMetrics {
+            max_vm: max_von_mises_pa,
+            p99_vm: p99_von_mises_pa,
+            singularity_ratio,
+            max_principal_strain,
+            sf_xy: safety_factor_xy,
+            sf_z: safety_factor_z,
+            max_interlayer: max_interlayer_stress_pa,
+        },
     );
 
     let result = StructuralFieldResult {
@@ -2628,13 +2655,7 @@ fn postprocess_structural(
     Ok((result, warnings))
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal diagnostic collector evaluates all honesty thresholds together"
-)]
-fn collect_structural_warnings(
-    spec: &CaseSpec,
-    lc_name: &str,
+struct StructuralDiagnosticMetrics {
     max_vm: f64,
     p99_vm: f64,
     singularity_ratio: f64,
@@ -2642,7 +2663,22 @@ fn collect_structural_warnings(
     sf_xy: f64,
     sf_z: Option<f64>,
     max_interlayer: Option<f64>,
+}
+
+fn collect_structural_warnings(
+    spec: &CaseSpec,
+    lc_name: &str,
+    metrics: StructuralDiagnosticMetrics,
 ) -> Vec<DiagnosticWarning> {
+    let StructuralDiagnosticMetrics {
+        max_vm,
+        p99_vm,
+        singularity_ratio,
+        max_principal_strain,
+        sf_xy,
+        sf_z,
+        max_interlayer,
+    } = metrics;
     let mut warnings = Vec::new();
     let mat = &spec.material;
 
@@ -2679,20 +2715,47 @@ fn collect_structural_warnings(
         });
     }
 
-    let yield_limit = mat.yield_strength_xy * spec.solver.yield_warning_ratio;
+    let xy_yield_exceeded = max_vm > mat.yield_strength_xy * spec.solver.yield_warning_ratio;
     let interlayer_yield_exceeded = max_interlayer
         .is_some_and(|s| s > mat.effective_yield_z() * spec.solver.yield_warning_ratio);
-    if max_vm > yield_limit || interlayer_yield_exceeded {
-        warnings.push(DiagnosticWarning {
-            kind: DiagnosticKind::YieldExceeded,
-            load_case: Some(lc_name.to_string()),
-            message: format!(
+    if xy_yield_exceeded || interlayer_yield_exceeded {
+        let message = match (xy_yield_exceeded, interlayer_yield_exceeded) {
+            (true, true) => {
+                let il_mpa = max_interlayer.unwrap_or(max_vm) * 1e-6;
+                format!(
+                    "peak von Mises stress ({:.2} MPa) exceeds in-plane yield limit ({:.2} MPa) and interlayer stress ({il_mpa:.2} MPa along print_axis='{}') exceeds yield_z ({:.2} MPa); linear small-strain elasticity is no longer valid beyond yield",
+                    max_vm * 1e-6,
+                    mat.yield_strength_xy * 1e-6,
+                    mat.print_axis.as_str(),
+                    mat.effective_yield_z() * 1e-6,
+                )
+            }
+            (false, true) => {
+                let il_mpa = max_interlayer.unwrap_or(0.0) * 1e-6;
+                let sf_z_val = sf_z.unwrap_or(0.0);
+                format!(
+                    "peak FDM interlayer stress ({il_mpa:.2} MPa along print_axis='{}') exceeds interlayer yield_z limit ({:.2} MPa, SF_z={sf_z_val:.2}; in-plane SF_xy={sf_xy:.2}); linear small-strain elasticity is no longer valid beyond interlayer delamination/yield",
+                    mat.print_axis.as_str(),
+                    mat.effective_yield_z() * 1e-6,
+                )
+            }
+            (true, false) => format!(
                 "peak stress ({:.2} MPa) exceeds linear-elastic yield limit ({:.2} MPa); linear small-strain elasticity is no longer valid beyond yield",
                 max_vm * 1e-6,
                 mat.yield_strength_xy * 1e-6
             ),
-            recommendation: "verify elastoplastic yielding in the CalculiX Reference Solver (`*PLASTIC`) or thicken high-stress sections"
-                .to_string(),
+            (false, false) => unreachable!(),
+        };
+        let recommendation = if !xy_yield_exceeded && interlayer_yield_exceeded {
+            "re-orient print_axis so primary tension runs in-plane, thicken high-stress layers, or verify failure in the CalculiX Reference Solver".to_string()
+        } else {
+            "verify elastoplastic yielding in the CalculiX Reference Solver (`*PLASTIC`) or thicken high-stress sections".to_string()
+        };
+        warnings.push(DiagnosticWarning {
+            kind: DiagnosticKind::YieldExceeded,
+            load_case: Some(lc_name.to_string()),
+            message,
+            recommendation,
         });
     }
 
@@ -2933,7 +2996,9 @@ pub fn solve_case_on_mesh_with_callbacks(
             match spec.mode {
                 AnalysisMode::Structural => (None, None),
                 AnalysisMode::Thermal => {
-                    let k_base = k_cond_base.as_ref().expect("thermal matrix built");
+                    let k_base = k_cond_base.as_ref().ok_or_else(|| {
+                        FeaError::Solver("thermal conductivity matrix not assembled".into())
+                    })?;
                     let th = solve_thermal_load_case(spec, mesh, k_base, lc, callbacks)?;
                     (Some(th), None)
                 }
@@ -2949,7 +3014,9 @@ pub fn solve_case_on_mesh_with_callbacks(
                         }
                         (None, Some(prescribed_t))
                     } else {
-                        let k_base = k_cond_base.as_ref().expect("thermal matrix built");
+                        let k_base = k_cond_base.as_ref().ok_or_else(|| {
+                            FeaError::Solver("thermal conductivity matrix not assembled".into())
+                        })?;
                         let th = solve_thermal_load_case(spec, mesh, k_base, lc, callbacks)?;
                         let temps = th.node_temp_k.clone();
                         (Some(th), Some(temps))
@@ -3010,13 +3077,15 @@ pub fn solve_case_on_mesh_with_callbacks(
             let (st, w) = postprocess_structural(
                 spec,
                 mesh,
-                &ss.k_global,
-                &ss.constraints,
-                &u_global,
-                &f_total,
-                total_ext,
-                coupled_node_temp.as_deref(),
-                t_ref,
+                PostprocessInput {
+                    k_global: &ss.k_global,
+                    constraints: &ss.constraints,
+                    u_global: &u_global,
+                    f_total_global: &f_total,
+                    total_external_force_n: total_ext,
+                    node_temp_k: coupled_node_temp.as_deref(),
+                    t_ref,
+                },
                 &lc.name,
                 linear_report,
             )?;
@@ -3049,7 +3118,7 @@ pub fn solve_case_on_mesh_with_callbacks(
         n_dofs_thermal: mesh.n_dofs_thermal(),
         total_volume_m3: mesh.total_volume_m3,
         mass_kg: mesh.total_volume_m3 * spec.material.density,
-        display_units: ENGINEERING_DISPLAY_UNITS,
+        display_units: spec.display_units,
         structural_factorization_count,
         structural_backend,
         load_cases: load_case_results,

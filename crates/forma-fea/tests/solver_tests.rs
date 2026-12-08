@@ -1199,10 +1199,71 @@ force = [{force_x}, 0.0, 0.0]
         res_x.warnings.iter().any(|w| w.kind == DiagnosticKind::FdmAnisotropy),
         "FDM preset must always emit FdmAnisotropy warning"
     );
-    // Because 30 MPa > yield_z (22 MPa), YieldExceeded must also trigger!
+    // Because 30 MPa > yield_z (22 MPa) while 30 MPa < yield_xy (45 MPa), YieldExceeded MUST
+    // explicitly report interlayer yield_z exceedance along print_axis='x' (not falsely compare against 45 MPa)!
+    let yield_warn = res_x
+        .warnings
+        .iter()
+        .find(|w| w.kind == DiagnosticKind::YieldExceeded)
+        .expect("exceeding interlayer yield_z must emit YieldExceeded warning");
     assert!(
-        res_x.warnings.iter().any(|w| w.kind == DiagnosticKind::YieldExceeded),
-        "exceeding interlayer yield_z must emit YieldExceeded warning"
+        yield_warn.message.contains("interlayer")
+            && yield_warn.message.contains("print_axis='x'")
+            && yield_warn.message.contains("22.00 MPa"),
+        "interlayer-only YieldExceeded must cite yield_z along print_axis, got: {}",
+        yield_warn.message
+    );
+    assert!(
+        !yield_warn.message.contains("45.00 MPa"),
+        "interlayer-only YieldExceeded must not falsely say stress exceeds 45 MPa yield_xy: {}",
+        yield_warn.message
+    );
+    // Verify Gauss-point interlayer stress is never underestimated relative to sample_gauss_points.
+    let fdm_bend_spec = CaseSpec::from_toml_str(
+        r#"
+name = "fdm_gp_bend"
+geometry = '''
+units("mm")
+beam = box(60, 12, 10)
+  | tag("root", faces="min_x")
+  | tag("tip", faces="max_x")
+'''
+material = { preset = "pla_fdm", print_axis = "x" }
+[mesh]
+strategy = "structured_hex"
+order = "quadratic"
+divisions = [3, 1, 1]
+[bc.root]
+fixed = true
+[bc.tip]
+force = [0.0, 0.0, -120.0]
+"#,
+    )
+    .unwrap();
+    let (mesh_fdm, _, res_fdm_bend) = solve_case(&fdm_bend_spec, None).unwrap();
+    let st_bend = res_fdm_bend.load_cases[0].structural.as_ref().unwrap();
+    let gp_samples = sample_gauss_points(
+        &mesh_fdm,
+        &fdm_bend_spec.material,
+        Some(&st_bend.node_disp_m),
+        None,
+        293.15,
+    );
+    let max_gp_il = gp_samples
+        .iter()
+        .map(|s| {
+            let st = s.stress;
+            let sn = st[0].max(0.0); // print_axis = X -> sigma_xx + shear tau_xy, tau_zx
+            let tau_sq = st[3] * st[3] + st[5] * st[5];
+            (sn * sn + 3.0 * tau_sq).sqrt()
+        })
+        .fold(0.0_f64, f64::max);
+    let reported_il = st_bend
+        .max_interlayer_stress_pa
+        .expect("FDM must report max_interlayer_stress_pa");
+    assert!(
+        reported_il + 1e-6 >= max_gp_il,
+        "max_interlayer_stress_pa ({reported_il}) must be >= max Gauss-point interlayer stress ({max_gp_il})"
     );
     assert!(
         !res_x.warnings.iter().any(|w| w.kind == DiagnosticKind::LargeStrain),

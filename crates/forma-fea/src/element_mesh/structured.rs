@@ -13,7 +13,7 @@ use crate::error::{FeaError, Result};
 use forma_cae::mesher::ThroughThicknessReport;
 use forma_cae::patches::BoundSurface;
 use forma_cae::surface_index::SurfaceIndex;
-use forma_cae::vec3::{add3, norm3, scale3, sub3};
+use forma_cae::vec3::{add3, scale3};
 use std::collections::{BTreeSet, HashMap};
 use std::f64::consts::{FRAC_PI_4, PI, TAU};
 
@@ -983,6 +983,5 @@ fn build_ogrid_2d(radius: f64, n_c: usize, n_r: usize) -> (Vec<[f64; 2]>, Vec<[u
         pts.copy_from_slice(&next_pts);
     }
 
-    let _ = (add3, norm3, sub3);
     (pts, quads)
 }
