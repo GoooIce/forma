@@ -16,6 +16,8 @@ pub mod patches;
 pub mod presets;
 pub mod solver;
 pub mod spec_doc;
+pub mod sweep;
+pub mod viz;
 
 pub use bridge::{
     execute_calculix_verify, is_tool_available, plan_calculix_verify, BridgeMode, CommandStep,
@@ -81,3 +83,13 @@ pub use solver::{
     ThermalFieldResult,
 };
 pub use spec_doc::SPEC_FEA;
+pub use sweep::{
+    run_fea_sweep, FeaSweepArtifact, FeaSweepConfig, FeaSweepOptions, FeaSweepParamTarget,
+    FeaSweepPointResult, FeaSweepRankings, FeaSweepReport, SweepValue,
+};
+pub use viz::{
+    decode_png_rgba, render_deformed_heatmap_png, render_fea_slice_png, render_fea_slice_svg,
+    render_gci_chart_png, render_gci_chart_svg, render_sweep_chart_png, render_sweep_chart_svg,
+    sample_fea_slice, DeformedHeatmapOptions, DeformedHeatmapOutput, FeaFieldKind, FeaSliceOptions,
+    GciChartSeries,
+};
