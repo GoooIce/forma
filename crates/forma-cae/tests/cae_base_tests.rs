@@ -279,6 +279,22 @@ part = box(20, 10, 4)
     assert!((hit.dist - 0.004).abs() < 1e-5, "got dist={}", hit.dist);
     assert!((hit.normal[2] + 1.0).abs() < 1e-9);
 
+    // BVH closest_point and closest_point_on_patch match exact box faces.
+    let (cp_top, d_top, p_top) = idx.closest_point([0.0, 0.0, 0.005]).expect("closest_point");
+    assert!((cp_top[2] - 0.002).abs() < 1e-9);
+    assert!((d_top - 0.003).abs() < 1e-9);
+    assert_eq!(surf.patches[p_top].name, "top");
+    let base_idx = surf
+        .patches
+        .iter()
+        .position(|p| p.name == "base")
+        .expect("base patch");
+    let (cp_base, d_base) = idx
+        .closest_point_on_patch([0.0, 0.0, 0.005], base_idx)
+        .expect("closest_point_on_patch");
+    assert!((cp_base[2] + 0.002).abs() < 1e-9);
+    assert!((d_base - 0.007).abs() < 1e-9);
+
     // Overlapping patches fail with CaeError::PatchOverlap.
     let (mesh2, unit2) = eval_geometry_source(&geom, LengthUnit::Meter, None).expect("eval2");
     let dup_queries = vec![
