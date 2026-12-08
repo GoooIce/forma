@@ -6,8 +6,10 @@
 pub mod case_spec;
 pub mod element_mesh;
 pub mod error;
+pub mod linear_solver;
 pub mod patches;
 pub mod presets;
+pub mod solver;
 pub mod spec_doc;
 
 pub use case_spec::{
@@ -36,4 +38,16 @@ pub use patches::{
     BoundSurface, BoundSurfacePatch, PatchQuery, DEFAULT_FREE_PATCH_NAME,
 };
 pub use presets::{list_solid_presets, solid_preset, solid_preset_names, PrintAxis, SolidPreset};
+pub use linear_solver::{
+    preview_rcm_skyline, reverse_cuthill_mckee, solve_block_ssor_pcg, solve_thermal_sgs_pcg,
+    FactorizedSystem, LinearBackendUsed, LinearSolveReport, SparseSymMatrix,
+    AUTO_MAX_SKYLINE_ENTRIES,
+};
+pub use solver::{
+    principal_strains, principal_stresses, sample_gauss_points, solve_case, solve_case_on_mesh,
+    solve_case_on_mesh_with_callbacks, von_mises_stress, DiagnosticKind, DiagnosticWarning,
+    FeaSolveResult, GaussPointSample, LoadCaseResult, PatchHeatFlow, PatchReaction,
+    PrescribedDispCallback, PrescribedTempCallback, SolveEnvelope, SourceCallbacks,
+    StructuralFieldResult, ThermalFieldResult,
+};
 pub use spec_doc::SPEC_FEA;
