@@ -93,15 +93,11 @@ fn harmonic_mean(a: f64, b: f64, g: f64) -> f64 {
     }
 }
 
-#[inline]
-fn dot_slice(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b.iter()).map(|(&x, &y)| x * y).sum()
-}
-
-#[inline]
-fn norm2_slice(a: &[f64]) -> f64 {
-    dot_slice(a, a).sqrt()
-}
+use forma_cae::sparse::{
+    solve_sgs_bicgstab, solve_sgs_pcg, CsrPattern as BaseCsrPattern, LinearSolveConfig,
+    LinearWorkspace,
+};
+use std::ops::Deref;
 
 /// Invert a symmetric positive semi-definite 3x3 matrix with tiny ridge regularization
 /// when rank-deficient (e.g., 1-cell-thick mesh slabs).
@@ -159,16 +155,22 @@ fn matvec3(m: [[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
 }
 
 // ============================================================================
-// Precomputed CSR sparsity pattern and iterative linear solvers
+// Precomputed FVM CSR face-offset wrapper built on `forma_cae::sparse`
 // ============================================================================
 
 struct CsrPattern {
-    n: usize,
-    row_ptr: Vec<usize>,
-    col_idx: Vec<usize>,
-    diag_pos: Vec<usize>,
+    base: BaseCsrPattern,
     face_on_pos: Vec<usize>,
     face_no_pos: Vec<usize>,
+}
+
+impl Deref for CsrPattern {
+    type Target = BaseCsrPattern;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.base
+    }
 }
 
 impl CsrPattern {
@@ -183,31 +185,11 @@ impl CsrPattern {
             rows[nb].push(o);
         }
 
-        let mut row_ptr = Vec::with_capacity(n + 1);
-        let mut col_idx = Vec::new();
-        let mut diag_pos = vec![0usize; n];
-        row_ptr.push(0);
-        for (c, row) in rows.iter_mut().enumerate() {
-            row.sort_unstable();
-            row.dedup();
-            for &col in row.iter() {
-                if col == c {
-                    diag_pos[c] = col_idx.len();
-                }
-                col_idx.push(col);
-            }
-            row_ptr.push(col_idx.len());
-        }
+        let base = BaseCsrPattern::from_adjacency(n, &mut rows);
 
         let find_entry = |r: usize, c: usize| -> Result<usize> {
-            let start = row_ptr[r];
-            let end = row_ptr[r + 1];
-            col_idx[start..end]
-                .binary_search(&c)
-                .map(|off| start + off)
-                .map_err(|_| {
-                    CfdError::Solver(format!("missing CSR sparsity entry ({r}, {c})"))
-                })
+            base.entry_pos(r, c)
+                .ok_or_else(|| CfdError::Solver(format!("missing CSR sparsity entry ({r}, {c})")))
         };
 
         let mut face_on_pos = Vec::with_capacity(n_int);
@@ -220,142 +202,11 @@ impl CsrPattern {
         }
 
         Ok(Self {
-            n,
-            row_ptr,
-            col_idx,
-            diag_pos,
+            base,
             face_on_pos,
             face_no_pos,
         })
     }
-
-    #[inline]
-    fn nnz(&self) -> usize {
-        self.col_idx.len()
-    }
-
-    fn matvec(&self, vals: &[f64], x: &[f64], y: &mut [f64]) {
-        for (i, yi) in y.iter_mut().enumerate().take(self.n) {
-            let mut sum = 0.0;
-            for k in self.row_ptr[i]..self.row_ptr[i + 1] {
-                sum += vals[k] * x[self.col_idx[k]];
-            }
-            *yi = sum;
-        }
-    }
-
-    /// Apply Symmetric Gauss-Seidel preconditioner `z = M^{-1} r` where
-    /// `M = (D + L) D^{-1} (D + U)` (exact SPD preconditioner when `A` is SPD).
-    fn apply_sgs(&self, vals: &[f64], r: &[f64], z: &mut [f64]) {
-        let n = self.n;
-        // Forward sweep: (D + L) y = r
-        for i in 0..n {
-            let start = self.row_ptr[i];
-            let dpos = self.diag_pos[i];
-            let diag = vals[dpos];
-            let mut sum = 0.0;
-            for k in start..dpos {
-                sum += vals[k] * z[self.col_idx[k]];
-            }
-            z[i] = if diag.abs() > 1e-30 {
-                (r[i] - sum) / diag
-            } else {
-                0.0
-            };
-        }
-        // Backward sweep: (D + U) z = D y
-        for i in (0..n).rev() {
-            let dpos = self.diag_pos[i];
-            let end = self.row_ptr[i + 1];
-            let diag = vals[dpos];
-            if diag.abs() <= 1e-30 {
-                continue;
-            }
-            let mut sum = 0.0;
-            for k in (dpos + 1)..end {
-                sum += vals[k] * z[self.col_idx[k]];
-            }
-            z[i] -= sum / diag;
-        }
-    }
-
-    /// Perform `sweeps` forward-backward Gauss-Seidel sweeps directly on `A x = b`.
-    fn gauss_seidel_sweeps(&self, vals: &[f64], b: &[f64], x: &mut [f64], sweeps: usize) {
-        let n = self.n;
-        for _ in 0..sweeps {
-            for i in 0..n {
-                let start = self.row_ptr[i];
-                let dpos = self.diag_pos[i];
-                let end = self.row_ptr[i + 1];
-                let diag = vals[dpos];
-                if diag.abs() <= 1e-30 {
-                    continue;
-                }
-                let mut sum = 0.0;
-                for k in start..dpos {
-                    sum += vals[k] * x[self.col_idx[k]];
-                }
-                for k in (dpos + 1)..end {
-                    sum += vals[k] * x[self.col_idx[k]];
-                }
-                x[i] = (b[i] - sum) / diag;
-            }
-            for i in (0..n).rev() {
-                let start = self.row_ptr[i];
-                let dpos = self.diag_pos[i];
-                let end = self.row_ptr[i + 1];
-                let diag = vals[dpos];
-                if diag.abs() <= 1e-30 {
-                    continue;
-                }
-                let mut sum = 0.0;
-                for k in start..dpos {
-                    sum += vals[k] * x[self.col_idx[k]];
-                }
-                for k in (dpos + 1)..end {
-                    sum += vals[k] * x[self.col_idx[k]];
-                }
-                x[i] = (b[i] - sum) / diag;
-            }
-        }
-    }
-}
-
-/// Reusable scratch buffers for zero-allocation-per-iteration linear solves.
-struct LinearWorkspace {
-    r: Vec<f64>,
-    r_hat: Vec<f64>,
-    p: Vec<f64>,
-    v: Vec<f64>,
-    s: Vec<f64>,
-    t: Vec<f64>,
-    y: Vec<f64>,
-    z: Vec<f64>,
-    x_backup: Vec<f64>,
-}
-
-impl LinearWorkspace {
-    fn new(n: usize) -> Self {
-        Self {
-            r: vec![0.0; n],
-            r_hat: vec![0.0; n],
-            p: vec![0.0; n],
-            v: vec![0.0; n],
-            s: vec![0.0; n],
-            t: vec![0.0; n],
-            y: vec![0.0; n],
-            z: vec![0.0; n],
-            x_backup: vec![0.0; n],
-        }
-    }
-}
-
-/// Tolerance and iteration budget for one sparse linear solve.
-#[derive(Debug, Clone, Copy)]
-struct LinearSolveConfig {
-    max_iters: usize,
-    rel_tol: f64,
-    abs_tol: f64,
 }
 
 /// Borrowed view of current cell-centered primary fields for hook evaluation.
@@ -365,200 +216,6 @@ struct FieldState<'a> {
     w: &'a [f64],
     p: &'a [f64],
     temp: &'a [f64],
-}
-
-/// Solve SPD linear system `A x = b` via Symmetric Gauss-Seidel Preconditioned Conjugate Gradient.
-fn solve_sgs_pcg(
-    pat: &CsrPattern,
-    vals: &[f64],
-    b: &[f64],
-    x: &mut [f64],
-    ws: &mut LinearWorkspace,
-    cfg: LinearSolveConfig,
-) {
-    let n = pat.n;
-    pat.matvec(vals, x, &mut ws.v);
-    for ((ri, &bi), &vi) in ws.r[..n].iter_mut().zip(&b[..n]).zip(&ws.v[..n]) {
-        *ri = bi - vi;
-    }
-    let r0_norm = norm2_slice(&ws.r);
-    if !r0_norm.is_finite() || r0_norm <= cfg.abs_tol {
-        return;
-    }
-    let target = (r0_norm * cfg.rel_tol).max(cfg.abs_tol);
-
-    pat.apply_sgs(vals, &ws.r, &mut ws.z);
-    ws.p.copy_from_slice(&ws.z);
-    let mut rz_old = dot_slice(&ws.r, &ws.z);
-    if !rz_old.is_finite() || rz_old <= 1e-300 {
-        pat.gauss_seidel_sweeps(vals, b, x, 20);
-        return;
-    }
-
-    for _ in 0..cfg.max_iters {
-        pat.matvec(vals, &ws.p, &mut ws.v);
-        let p_ap = dot_slice(&ws.p, &ws.v);
-        if !p_ap.is_finite() || p_ap <= 1e-300 {
-            break;
-        }
-        let alpha = rz_old / p_ap;
-        for ((xi, ri), (&pi, &vi)) in x[..n]
-            .iter_mut()
-            .zip(&mut ws.r[..n])
-            .zip(ws.p[..n].iter().zip(&ws.v[..n]))
-        {
-            *xi += alpha * pi;
-            *ri -= alpha * vi;
-        }
-        let r_norm = norm2_slice(&ws.r);
-        if !r_norm.is_finite() || r_norm <= target {
-            break;
-        }
-        pat.apply_sgs(vals, &ws.r, &mut ws.z);
-        let rz_new = dot_slice(&ws.r, &ws.z);
-        if !rz_new.is_finite() || rz_new <= 1e-300 {
-            break;
-        }
-        let beta = rz_new / rz_old;
-        for (pi, &zi) in ws.p[..n].iter_mut().zip(&ws.z[..n]) {
-            *pi = zi + beta * *pi;
-        }
-        rz_old = rz_new;
-    }
-}
-
-/// Solve non-symmetric diagonally dominant system `A x = b` via Right-Preconditioned
-/// SGS-BiCGSTAB with guaranteed Gauss-Seidel fallback on breakdown.
-fn solve_sgs_bicgstab(
-    pat: &CsrPattern,
-    vals: &[f64],
-    b: &[f64],
-    x: &mut [f64],
-    ws: &mut LinearWorkspace,
-    cfg: LinearSolveConfig,
-) {
-    let n = pat.n;
-    ws.x_backup.copy_from_slice(x);
-    pat.matvec(vals, x, &mut ws.v);
-    for ((ri, &bi), &vi) in ws.r[..n].iter_mut().zip(&b[..n]).zip(&ws.v[..n]) {
-        *ri = bi - vi;
-    }
-    let r0_norm = norm2_slice(&ws.r);
-    if !r0_norm.is_finite() || r0_norm <= cfg.abs_tol {
-        return;
-    }
-    let target = (r0_norm * cfg.rel_tol).max(cfg.abs_tol);
-
-    ws.r_hat.copy_from_slice(&ws.r);
-    ws.p.fill(0.0);
-    ws.v.fill(0.0);
-
-    let mut rho_old = 1.0_f64;
-    let mut alpha = 1.0_f64;
-    let mut omega = 1.0_f64;
-    let mut broke_down = false;
-
-    for iter in 0..cfg.max_iters {
-        let rho = dot_slice(&ws.r_hat, &ws.r);
-        if !rho.is_finite() || rho.abs() <= 1e-300 {
-            broke_down = true;
-            break;
-        }
-        if iter == 0 {
-            ws.p.copy_from_slice(&ws.r);
-        } else {
-            if omega.abs() <= 1e-300 {
-                broke_down = true;
-                break;
-            }
-            let beta = (rho / rho_old) * (alpha / omega);
-            if !beta.is_finite() {
-                broke_down = true;
-                break;
-            }
-            for ((pi, &ri), &vi) in ws.p[..n].iter_mut().zip(&ws.r[..n]).zip(&ws.v[..n]) {
-                *pi = ri + beta * (*pi - omega * vi);
-            }
-        }
-
-        pat.apply_sgs(vals, &ws.p, &mut ws.y);
-        pat.matvec(vals, &ws.y, &mut ws.v);
-
-        let rv = dot_slice(&ws.r_hat, &ws.v);
-        if !rv.is_finite() || rv.abs() <= 1e-300 {
-            broke_down = true;
-            break;
-        }
-        alpha = rho / rv;
-
-        for ((si, &ri), &vi) in ws.s[..n].iter_mut().zip(&ws.r[..n]).zip(&ws.v[..n]) {
-            *si = ri - alpha * vi;
-        }
-        let s_norm = norm2_slice(&ws.s);
-        if !s_norm.is_finite() {
-            broke_down = true;
-            break;
-        }
-        if s_norm <= target {
-            for (xi, &yi) in x[..n].iter_mut().zip(&ws.y[..n]) {
-                *xi += alpha * yi;
-            }
-            return;
-        }
-
-        pat.apply_sgs(vals, &ws.s, &mut ws.z);
-        pat.matvec(vals, &ws.z, &mut ws.t);
-
-        let tt = dot_slice(&ws.t, &ws.t);
-        if !tt.is_finite() || tt <= 1e-300 {
-            for (xi, &yi) in x[..n].iter_mut().zip(&ws.y[..n]) {
-                *xi += alpha * yi;
-            }
-            broke_down = true;
-            break;
-        }
-        omega = dot_slice(&ws.t, &ws.s) / tt;
-        if !omega.is_finite() {
-            broke_down = true;
-            break;
-        }
-        for (((xi, ri), (&yi, &zi)), (&si, &ti)) in x[..n]
-            .iter_mut()
-            .zip(&mut ws.r[..n])
-            .zip(ws.y[..n].iter().zip(&ws.z[..n]))
-            .zip(ws.s[..n].iter().zip(&ws.t[..n]))
-        {
-            *xi += alpha * yi + omega * zi;
-            *ri = si - omega * ti;
-        }
-        let r_norm = norm2_slice(&ws.r);
-        if !r_norm.is_finite() {
-            broke_down = true;
-            break;
-        }
-        if r_norm <= target {
-            return;
-        }
-        rho_old = rho;
-    }
-
-    if broke_down {
-        pat.matvec(vals, x, &mut ws.v);
-        let mut cur_r2 = 0.0;
-        let mut finite = true;
-        for (&bi, &vi) in b[..n].iter().zip(&ws.v[..n]) {
-            let ri = bi - vi;
-            if !ri.is_finite() {
-                finite = false;
-                break;
-            }
-            cur_r2 += ri * ri;
-        }
-        if !finite || cur_r2.sqrt() > r0_norm {
-            x.copy_from_slice(&ws.x_backup);
-        }
-        pat.gauss_seidel_sweeps(vals, b, x, 16);
-    }
 }
 
 // ============================================================================

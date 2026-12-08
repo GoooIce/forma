@@ -580,42 +580,7 @@ fn short_metric_name(name: &str) -> &str {
 }
 
 pub(crate) fn fmt_compact_num(v: f64) -> String {
-    if !v.is_finite() {
-        return format!("{v}");
-    }
-    let av = v.abs();
-    if av == 0.0 {
-        return "0".into();
-    }
-    if !(1e-3..1e5).contains(&av) {
-        return format!("{v:.2e}");
-    }
-    let s = if av >= 100.0 {
-        format!("{v:.2}")
-    } else if av >= 1.0 {
-        format!("{v:.3}")
-    } else if av >= 1e-2 {
-        format!("{v:.4}")
-    } else {
-        format!("{v:.5}")
-    };
-    trim_trailing_zeros(s)
-}
-
-fn trim_trailing_zeros(mut s: String) -> String {
-    if s.contains('.') && !s.contains('e') && !s.contains('E') {
-        while s.ends_with('0') {
-            s.pop();
-        }
-        if s.ends_with('.') {
-            s.pop();
-        }
-    }
-    if s == "-0" {
-        "0".into()
-    } else {
-        s
-    }
+    forma_cae::util::fmt_compact_num(v)
 }
 
 /// Normalized 1D profile, monitor, or multi-column table series from either the Screening Solver

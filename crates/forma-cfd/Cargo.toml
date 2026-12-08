@@ -11,6 +11,7 @@ name = "forma-cfd"
 path = "src/main.rs"
 
 [dependencies]
+forma-cae = { path = "../forma-cae" }
 forma-core = { path = "../forma-core" }
 forma-lang = { path = "../forma-lang" }
 serde = { version = "1.0", features = ["derive"] }

@@ -54,5 +54,34 @@ pub enum CfdError {
     Bridge(String),
 }
 
+impl From<forma_cae::CaeError> for CfdError {
+    fn from(err: forma_cae::CaeError) -> Self {
+        match err {
+            forma_cae::CaeError::Io(e) => Self::Io(e),
+            forma_cae::CaeError::TomlParse { line, message } => Self::TomlParse { line, message },
+            forma_cae::CaeError::JsonParse(e) => Self::JsonParse(e),
+            forma_cae::CaeError::InvalidSpec(s) => Self::InvalidCaseSpec(s),
+            forma_cae::CaeError::GeometryEval(s) => Self::GeometryEval(s),
+            forma_cae::CaeError::PatchBinding(s) => Self::PatchBinding(s),
+            forma_cae::CaeError::PatchOverlap {
+                face_index,
+                first_patch,
+                second_patch,
+            } => Self::PatchOverlap {
+                face_index,
+                first_patch,
+                second_patch,
+            },
+            forma_cae::CaeError::InvalidMesh(s) => Self::InvalidMesh(s),
+            forma_cae::CaeError::MeshTopology(s) => Self::MeshTopology(s),
+            forma_cae::CaeError::Export(s) => Self::Export(s),
+            forma_cae::CaeError::Expr(s) => Self::PhysicsHook(s),
+            forma_cae::CaeError::Solver(s) => Self::Solver(s),
+            forma_cae::CaeError::PostProcess(s) => Self::PostProcess(s),
+            forma_cae::CaeError::Bridge(s) => Self::Bridge(s),
+        }
+    }
+}
+
 /// Crate-wide Result alias.
 pub type Result<T> = std::result::Result<T, CfdError>;
