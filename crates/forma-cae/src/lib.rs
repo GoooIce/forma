@@ -65,7 +65,8 @@ pub use sparse::{
     LinearSolveStats, LinearWorkspace,
 };
 pub use surface_index::{
-    find_interior_point, point_triangle_dist_sq, SurfaceIndex, SurfaceRayHit, SurfaceTri,
+    find_interior_point, point_triangle_closest, point_triangle_dist_sq, SurfaceIndex,
+    SurfaceRayHit, SurfaceTri,
 };
 pub use toml_lite::{from_toml_str, parse_toml};
 pub use util::{fmt_compact_num, sanitize_slug};

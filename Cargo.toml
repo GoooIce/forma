@@ -10,6 +10,7 @@ members = [
     "crates/forma-print",
     "crates/forma-cae",
     "crates/forma-cfd",
+    "crates/forma-fea",
 ]
 default-members = [
     "crates/forma-core",

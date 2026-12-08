@@ -1,0 +1,18 @@
+[package]
+name = "forma-fea"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Opt-in pure-Rust FEA Optional Addon for Forma: minimal Case Spec, engineering metal & FDM Solid Presets, quadratic C3D10 & canonical C3D8/C3D20 Element Mesh, pure-Rust Screening Solver, and CalculiX Reference Solver bridge"
+
+[dependencies]
+forma-cae = { path = "../forma-cae" }
+forma-core = { path = "../forma-core" }
+forma-lang = { path = "../forma-lang" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+
+[lints]
+workspace = true

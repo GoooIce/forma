@@ -45,6 +45,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "forma-fea"
+version = "0.4.6"
+dependencies = [
+ "forma-cae",
+ "forma-core",
+ "forma-lang",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "forma-lang"
 version = "0.4.6"
 dependencies = [

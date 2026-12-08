@@ -248,6 +248,93 @@ impl SurfaceIndex {
         omega_sum / (4.0 * std::f64::consts::PI)
     }
 
+    /// Return the closest point on the triangulated surface to `q`, together with Euclidean
+    /// distance and owning `Boundary Patch` index.
+    pub fn closest_point(&self, q: [f64; 3]) -> Option<([f64; 3], f64, usize)> {
+        self.closest_point_filtered(q, None)
+    }
+
+    /// Return the closest point on the subset of surface triangles belonging to `patch_idx`.
+    pub fn closest_point_on_patch(&self, q: [f64; 3], patch_idx: usize) -> Option<([f64; 3], f64)> {
+        let (pt, dist, _) = self.closest_point_filtered(q, Some(patch_idx))?;
+        Some((pt, dist))
+    }
+
+    fn closest_point_filtered(
+        &self,
+        q: [f64; 3],
+        required_patch: Option<usize>,
+    ) -> Option<([f64; 3], f64, usize)> {
+        if self.nodes.is_empty() {
+            return None;
+        }
+        let mut best_sq = f64::INFINITY;
+        let mut best_pt = q;
+        let mut best_patch = 0usize;
+        let mut found = false;
+
+        let mut stack = [0usize; 128];
+        let mut sp = 0usize;
+        stack[sp] = 0;
+        sp += 1;
+
+        while sp > 0 {
+            sp -= 1;
+            let node = self.nodes[stack[sp]];
+            if aabb_dist_sq(q, node.bbox_min, node.bbox_max) >= best_sq {
+                continue;
+            }
+            if node.is_leaf {
+                let start = node.left as usize;
+                let end = start + node.right as usize;
+                for &ti in &self.tri_order[start..end] {
+                    let tri = &self.tris[ti];
+                    if let Some(req) = required_patch {
+                        if tri.patch_idx != req {
+                            continue;
+                        }
+                    }
+                    let (pt, d2) = point_triangle_closest(q, tri.a, tri.b, tri.c);
+                    if d2 < best_sq {
+                        best_sq = d2;
+                        best_pt = pt;
+                        best_patch = tri.patch_idx;
+                        found = true;
+                    }
+                }
+            } else {
+                let l = node.left as usize;
+                let r = node.right as usize;
+                let dl = aabb_dist_sq(q, self.nodes[l].bbox_min, self.nodes[l].bbox_max);
+                let dr = aabb_dist_sq(q, self.nodes[r].bbox_min, self.nodes[r].bbox_max);
+                if dl <= dr {
+                    if dr < best_sq && sp < stack.len() {
+                        stack[sp] = r;
+                        sp += 1;
+                    }
+                    if dl < best_sq && sp < stack.len() {
+                        stack[sp] = l;
+                        sp += 1;
+                    }
+                } else {
+                    if dl < best_sq && sp < stack.len() {
+                        stack[sp] = l;
+                        sp += 1;
+                    }
+                    if dr < best_sq && sp < stack.len() {
+                        stack[sp] = r;
+                        sp += 1;
+                    }
+                }
+            }
+        }
+        if found {
+            Some((best_pt, best_sq.sqrt(), best_patch))
+        } else {
+            None
+        }
+    }
+
     /// Minimum Euclidean distance from `q` to the triangulated boundary surface.
     pub fn min_distance(&self, q: [f64; 3]) -> f64 {
         if self.nodes.is_empty() {
@@ -449,8 +536,8 @@ pub fn find_interior_point(surf: &SurfaceIndex) -> [f64; 3] {
     best_pt
 }
 
-/// Exact closest-point squared distance from `p` to 3D triangle `(a, b, c)` (Ericson, RTCD 5.1.5).
-pub fn point_triangle_dist_sq(p: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> f64 {
+/// Exact closest point and squared distance from `p` to 3D triangle `(a, b, c)` (Ericson, RTCD 5.1.5).
+pub fn point_triangle_closest(p: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> ([f64; 3], f64) {
     let ab = sub3(b, a);
     let ac = sub3(c, a);
     let ap = sub3(p, a);
@@ -458,14 +545,14 @@ pub fn point_triangle_dist_sq(p: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3]
     let d1 = dot3(ab, ap);
     let d2 = dot3(ac, ap);
     if d1 <= 0.0 && d2 <= 0.0 {
-        return dot3(ap, ap);
+        return (a, dot3(ap, ap));
     }
 
     let bp = sub3(p, b);
     let d3 = dot3(ab, bp);
     let d4 = dot3(ac, bp);
     if d3 >= 0.0 && d4 <= d3 {
-        return dot3(bp, bp);
+        return (b, dot3(bp, bp));
     }
 
     let vc = d1 * d4 - d3 * d2;
@@ -473,14 +560,14 @@ pub fn point_triangle_dist_sq(p: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3]
         let v = d1 / (d1 - d3);
         let proj = add3(a, scale3(ab, v));
         let d = sub3(p, proj);
-        return dot3(d, d);
+        return (proj, dot3(d, d));
     }
 
     let cp = sub3(p, c);
     let d5 = dot3(ab, cp);
     let d6 = dot3(ac, cp);
     if d6 >= 0.0 && d5 <= d6 {
-        return dot3(cp, cp);
+        return (c, dot3(cp, cp));
     }
 
     let vb = d5 * d2 - d1 * d6;
@@ -488,7 +575,7 @@ pub fn point_triangle_dist_sq(p: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3]
         let w = d2 / (d2 - d6);
         let proj = add3(a, scale3(ac, w));
         let d = sub3(p, proj);
-        return dot3(d, d);
+        return (proj, dot3(d, d));
     }
 
     let va = d3 * d6 - d5 * d4;
@@ -496,7 +583,7 @@ pub fn point_triangle_dist_sq(p: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3]
         let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
         let proj = add3(b, scale3(sub3(c, b), w));
         let d = sub3(p, proj);
-        return dot3(d, d);
+        return (proj, dot3(d, d));
     }
 
     let denom = 1.0 / (va + vb + vc);
@@ -504,7 +591,12 @@ pub fn point_triangle_dist_sq(p: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3]
     let w = vc * denom;
     let proj = add3(a, add3(scale3(ab, v), scale3(ac, w)));
     let d = sub3(p, proj);
-    dot3(d, d)
+    (proj, dot3(d, d))
+}
+
+/// Exact closest-point squared distance from `p` to 3D triangle `(a, b, c)` (Ericson, RTCD 5.1.5).
+pub fn point_triangle_dist_sq(p: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> f64 {
+    point_triangle_closest(p, a, b, c).1
 }
 
 #[inline]
