@@ -4,7 +4,7 @@
 
 use crate::case_spec::{MeshConfig, PatchKind};
 use crate::error::Result;
-use crate::mesher::structured::SurfaceIndex;
+use crate::mesher::structured::surface_index_from_bound;
 use crate::patches::BoundGeometry;
 use crate::vec3::{add3, dot3, norm3, scale3, sub3};
 use crate::volume_mesh::VolumeMesh;
@@ -312,47 +312,8 @@ pub fn build_fallback_bundle(
 }
 
 fn find_interior_point(bound: &BoundGeometry) -> [f64; 3] {
-    let surf = SurfaceIndex::from_bound(bound);
-    let bmin = surf.bbox_min;
-    let bmax = surf.bbox_max;
-    let center = [
-        0.5 * (bmin[0] + bmax[0]),
-        0.5 * (bmin[1] + bmax[1]),
-        0.5 * (bmin[2] + bmax[2]),
-    ];
-
-    let mut best_pt = center;
-    let mut best_dist = if surf.winding_number(center) > 0.5 {
-        surf.min_distance(center)
-    } else {
-        -1.0
-    };
-
-    // Sample a 7x7x7 interior lattice to locate the deepest interior point even on
-    // non-convex bends, manifolds, or T-junctions where the bbox center may lie outside.
-    let n = 7usize;
-    for k in 1..=n {
-        let fz = (k as f64) / ((n + 1) as f64);
-        let z = bmin[2] + fz * (bmax[2] - bmin[2]);
-        for j in 1..=n {
-            let fy = (j as f64) / ((n + 1) as f64);
-            let y = bmin[1] + fy * (bmax[1] - bmin[1]);
-            for i in 1..=n {
-                let fx = (i as f64) / ((n + 1) as f64);
-                let x = bmin[0] + fx * (bmax[0] - bmin[0]);
-                let cand = [x, y, z];
-                if surf.winding_number(cand) > 0.5 {
-                    let d = surf.min_distance(cand);
-                    if d > best_dist {
-                        best_dist = d;
-                        best_pt = cand;
-                    }
-                }
-            }
-        }
-    }
-
-    best_pt
+    let surf = surface_index_from_bound(bound);
+    forma_cae::surface_index::find_interior_point(&surf)
 }
 
 fn render_fluent_meshing_journal(
