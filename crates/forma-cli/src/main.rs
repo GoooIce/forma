@@ -97,7 +97,7 @@ fn dispatch_addon(subcmd: &str, rest: &[String]) -> ! {
             }
         }
     }
-    if matches!(subcmd, "cfd" | "print") {
+    if matches!(subcmd, "cfd" | "print" | "fea") {
         eprintln!(
             "ERR: optional addon 'forma-{subcmd}' not found beside `forma` or on PATH.\n\
              Build it from the workspace with `cargo build --release -p forma-{subcmd}` \

@@ -158,8 +158,8 @@ fn single_tetrahedron_computes_exact_volume_and_centroid() {
     .expect("valid tet mesh");
 
     assert!((mesh.cell_volumes[0] - (1.0 / 6.0)).abs() < 1e-12);
-    for k in 0..3 {
-        assert!((mesh.cell_centroids[0][k] - 0.25).abs() < 1e-12);
+    for &coord in &mesh.cell_centroids[0] {
+        assert!((coord - 0.25).abs() < 1e-12);
     }
     assert_eq!(CellKind::Tet.fluent_cell_type(), 2);
     assert_eq!(CellKind::Hex.fluent_cell_type(), 4);

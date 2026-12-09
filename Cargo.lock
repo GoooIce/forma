@@ -3,9 +3,21 @@
 version = 4
 
 [[package]]
+name = "forma-cae"
+version = "0.4.6"
+dependencies = [
+ "forma-core",
+ "forma-lang",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "forma-cfd"
 version = "0.4.6"
 dependencies = [
+ "forma-cae",
  "forma-core",
  "forma-lang",
  "serde",
@@ -29,6 +41,18 @@ dependencies = [
  "serde",
  "serde_json",
  "smallvec",
+ "thiserror",
+]
+
+[[package]]
+name = "forma-fea"
+version = "0.4.6"
+dependencies = [
+ "forma-cae",
+ "forma-core",
+ "forma-lang",
+ "serde",
+ "serde_json",
  "thiserror",
 ]
 

@@ -507,7 +507,10 @@ def run_validation(
         stage4_errs.append("Cargo.toml default-members must exclude forma-print and research")
 
     pkg_json = json.loads((REPO_ROOT / "package.json").read_text(encoding="utf-8"))
-    if any("research" in str(entry) for entry in pkg_json.get("files", [])):
+    if any(
+        "research" in str(entry) and not str(entry).lstrip().startswith("!")
+        for entry in pkg_json.get("files", [])
+    ):
         stage4_errs.append("package.json files must exclude research/")
 
     gitignore_lines = {ln.strip() for ln in (REPO_ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()}

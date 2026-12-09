@@ -5,8 +5,9 @@
 use crate::case_spec::MeshConfig;
 use crate::error::{CfdError, Result};
 use crate::patches::BoundGeometry;
-use crate::vec3::{add3, cross3, dot3, norm3, scale3, sub3};
+use crate::vec3::{add3, cross3, norm3, scale3, sub3};
 use crate::volume_mesh::{CellKind, MeshPatch, VolumeMesh};
+use forma_cae::surface_index::SurfaceIndex;
 use std::collections::{BTreeSet, HashMap};
 use std::f64::consts::{FRAC_PI_4, PI, TAU};
 
@@ -30,121 +31,9 @@ pub struct CanonicalPipe {
     pub length: f64,
 }
 
-/// Pre-triangulated surface face carrying its `Boundary Patch` index for boundary projection.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct SurfaceTri {
-    pub a: [f64; 3],
-    pub b: [f64; 3],
-    pub c: [f64; 3],
-    pub normal: [f64; 3],
-    pub patch_idx: usize,
-}
-
-/// Spatial surface triangle index for fast nearest-normal-aligned `Boundary Patch` mapping
-/// and exact generalized winding-number queries.
-#[derive(Debug, Clone)]
-pub(crate) struct SurfaceIndex {
-    pub tris: Vec<SurfaceTri>,
-    pub bbox_min: [f64; 3],
-    pub bbox_max: [f64; 3],
-}
-
-impl SurfaceIndex {
-    pub(crate) fn from_bound(bound: &BoundGeometry) -> Self {
-        let mut tris = Vec::with_capacity(bound.mesh.faces.len() * 2);
-        for fi in 0..bound.mesh.faces.len() {
-            let patch_idx = bound.face_patch[fi];
-            let fn_v = bound.mesh.face_normal(fi);
-            let fallback_n = [fn_v.x, fn_v.y, fn_v.z];
-            for [i0, i1, i2] in bound.mesh.triangulate_face(fi) {
-                let va = bound.mesh.verts[i0];
-                let vb = bound.mesh.verts[i1];
-                let vc = bound.mesh.verts[i2];
-                let a = [va.x, va.y, va.z];
-                let b = [vb.x, vb.y, vb.z];
-                let c = [vc.x, vc.y, vc.z];
-                let n = cross3(sub3(b, a), sub3(c, a));
-                let len = norm3(n);
-                let normal = if len > 1e-18 {
-                    scale3(n, 1.0 / len)
-                } else {
-                    fallback_n
-                };
-                tris.push(SurfaceTri {
-                    a,
-                    b,
-                    c,
-                    normal,
-                    patch_idx,
-                });
-            }
-        }
-        let bb = bound.mesh.aabb();
-        Self {
-            tris,
-            bbox_min: [bb.min.x, bb.min.y, bb.min.z],
-            bbox_max: [bb.max.x, bb.max.y, bb.max.z],
-        }
-    }
-
-    /// Classify a boundary face by finding the nearest surface triangle with aligned normal.
-    pub(crate) fn classify_patch(&self, point: [f64; 3], outward_normal: [f64; 3]) -> usize {
-        let mut best_aligned_dist = f64::INFINITY;
-        let mut best_aligned_patch: Option<usize> = None;
-        let mut best_any_dist = f64::INFINITY;
-        let mut best_any_dot = f64::NEG_INFINITY;
-        let mut best_any_patch = 0usize;
-
-        for tri in &self.tris {
-            let d2 = point_triangle_dist_sq(point, tri.a, tri.b, tri.c);
-            let align = dot3(tri.normal, outward_normal);
-            if align > 0.35 && d2 < best_aligned_dist {
-                best_aligned_dist = d2;
-                best_aligned_patch = Some(tri.patch_idx);
-            }
-            if d2 < best_any_dist - 1e-18 || ((d2 - best_any_dist).abs() <= 1e-18 && align > best_any_dot)
-            {
-                best_any_dist = d2;
-                best_any_dot = align;
-                best_any_patch = tri.patch_idx;
-            }
-        }
-
-        best_aligned_patch.unwrap_or(best_any_patch)
-    }
-
-    /// Exact Van Oosterom & Strackee solid-angle generalized winding number W(q) / (4*pi).
-    /// Returns ~1.0 strictly inside a closed outward-oriented surface and ~0.0 outside.
-    pub(crate) fn winding_number(&self, q: [f64; 3]) -> f64 {
-        let mut omega_sum = 0.0_f64;
-        for tri in &self.tris {
-            let a = sub3(tri.a, q);
-            let b = sub3(tri.b, q);
-            let c = sub3(tri.c, q);
-            let la = norm3(a);
-            let lb = norm3(b);
-            let lc = norm3(c);
-            if la <= 1e-15 || lb <= 1e-15 || lc <= 1e-15 {
-                return 0.5;
-            }
-            let num = dot3(a, cross3(b, c));
-            let den = la * lb * lc + dot3(a, b) * lc + dot3(b, c) * la + dot3(c, a) * lb;
-            omega_sum += 2.0 * num.atan2(den);
-        }
-        omega_sum / (4.0 * std::f64::consts::PI)
-    }
-
-    /// Minimum Euclidean distance from `q` to the triangulated boundary surface.
-    pub(crate) fn min_distance(&self, q: [f64; 3]) -> f64 {
-        let mut best = f64::INFINITY;
-        for tri in &self.tris {
-            let d2 = point_triangle_dist_sq(q, tri.a, tri.b, tri.c);
-            if d2 < best {
-                best = d2;
-            }
-        }
-        best.sqrt()
-    }
+/// Build a [`SurfaceIndex`] from a CFD [`BoundGeometry`].
+pub(crate) fn surface_index_from_bound(bound: &BoundGeometry) -> SurfaceIndex {
+    SurfaceIndex::from_mesh(&bound.mesh, &bound.face_patch)
 }
 
 /// Detect whether `bound` is a canonical axis-aligned rectangular box duct.
@@ -296,7 +185,7 @@ pub fn mesh_structured_duct(bound: &BoundGeometry, cfg: &MeshConfig) -> Result<V
     }
 
     // Collect boundary faces and bin them by exact BoundGeometry patch projection.
-    let surf = SurfaceIndex::from_bound(bound);
+    let surf = surface_index_from_bound(bound);
     let mut patch_buckets: Vec<Vec<(Vec<usize>, usize)>> = vec![Vec::new(); bound.patches.len()];
 
     let mut push_bface = |verts: Vec<usize>, oc: usize, normal: [f64; 3]| {
@@ -842,7 +731,7 @@ fn extrude_2d_quads_to_hex(
     }
 
     // 2. Boundary faces binned by exact BoundGeometry patch projection.
-    let surf = SurfaceIndex::from_bound(bound);
+    let surf = surface_index_from_bound(bound);
     let mut patch_buckets: Vec<Vec<(Vec<usize>, usize)>> = vec![Vec::new(); bound.patches.len()];
 
     let mut w_pos = [0.0; 3];
@@ -954,62 +843,4 @@ fn resolve_duct_divisions(size: [f64; 3], cfg: &MeshConfig) -> Result<[usize; 3]
     }
 
     Ok(divs)
-}
-
-/// Exact closest-point squared distance from `p` to 3D triangle `(a, b, c)` (Ericson, RTCD 5.1.5).
-pub(crate) fn point_triangle_dist_sq(p: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> f64 {
-    let ab = sub3(b, a);
-    let ac = sub3(c, a);
-    let ap = sub3(p, a);
-
-    let d1 = dot3(ab, ap);
-    let d2 = dot3(ac, ap);
-    if d1 <= 0.0 && d2 <= 0.0 {
-        return dot3(ap, ap);
-    }
-
-    let bp = sub3(p, b);
-    let d3 = dot3(ab, bp);
-    let d4 = dot3(ac, bp);
-    if d3 >= 0.0 && d4 <= d3 {
-        return dot3(bp, bp);
-    }
-
-    let vc = d1 * d4 - d3 * d2;
-    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
-        let v = d1 / (d1 - d3);
-        let proj = add3(a, scale3(ab, v));
-        let d = sub3(p, proj);
-        return dot3(d, d);
-    }
-
-    let cp = sub3(p, c);
-    let d5 = dot3(ab, cp);
-    let d6 = dot3(ac, cp);
-    if d6 >= 0.0 && d5 <= d6 {
-        return dot3(cp, cp);
-    }
-
-    let vb = d5 * d2 - d1 * d6;
-    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
-        let w = d2 / (d2 - d6);
-        let proj = add3(a, scale3(ac, w));
-        let d = sub3(p, proj);
-        return dot3(d, d);
-    }
-
-    let va = d3 * d6 - d5 * d4;
-    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
-        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
-        let proj = add3(b, scale3(sub3(c, b), w));
-        let d = sub3(p, proj);
-        return dot3(d, d);
-    }
-
-    let denom = 1.0 / (va + vb + vc);
-    let v = vb * denom;
-    let w = vc * denom;
-    let proj = add3(a, add3(scale3(ab, v), scale3(ac, w)));
-    let d = sub3(p, proj);
-    dot3(d, d)
 }

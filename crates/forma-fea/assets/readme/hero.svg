@@ -1,0 +1,210 @@
+<svg xmlns="http://www.w3.org/2000/svg"
+     width="1200" height="380" viewBox="0 0 1200 380"
+     role="img" aria-labelledby="hero-title hero-desc">
+  <title id="hero-title">forma-fea — Pure-Rust Structural and Solid-Thermal FEA Optional Addon for Forma</title>
+  <desc id="hero-desc">Hero visual for forma-fea showing a deformed quadratic C3D10 finite-element cantilever specimen with von Mises stress contours, mid-edge nodes, and measured offline V&amp;V metrics.</desc>
+
+  <defs>
+    <linearGradient id="bg-grad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#090b10"/>
+      <stop offset="100%" stop-color="#111622"/>
+    </linearGradient>
+    <linearGradient id="accent-bar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#f97316"/>
+      <stop offset="55%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <!-- Bending stress gradient along cantilever length (hot root -> cool free tip) -->
+    <linearGradient id="beam-stress" x1="0" y1="0" x2="1" y2="0.18">
+      <stop offset="0%" stop-color="#dc2626"/>
+      <stop offset="22%" stop-color="#f97316"/>
+      <stop offset="48%" stop-color="#eab308"/>
+      <stop offset="72%" stop-color="#14b8a6"/>
+      <stop offset="100%" stop-color="#1e3a8a"/>
+    </linearGradient>
+    <!-- Neutral axis cool core overlay -->
+    <linearGradient id="neutral-axis" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0f172a" stop-opacity="0.0"/>
+      <stop offset="35%" stop-color="#1e3a8a" stop-opacity="0.62"/>
+      <stop offset="50%" stop-color="#0f172a" stop-opacity="0.78"/>
+      <stop offset="65%" stop-color="#1e3a8a" stop-opacity="0.62"/>
+      <stop offset="100%" stop-color="#0f172a" stop-opacity="0.0"/>
+    </linearGradient>
+    <linearGradient id="vm-bar" x1="0" y1="1" x2="0" y2="0">
+      <stop offset="0%" stop-color="#1e1b4b"/>
+      <stop offset="25%" stop-color="#2563eb"/>
+      <stop offset="50%" stop-color="#14b8a6"/>
+      <stop offset="75%" stop-color="#f59e0b"/>
+      <stop offset="100%" stop-color="#dc2626"/>
+    </linearGradient>
+    <clipPath id="beam-clip">
+      <path d="M 32,96 Q 170,98 308,154 L 300,206 Q 166,154 32,152 Z"/>
+    </clipPath>
+  </defs>
+
+  <!-- Canvas background (consistent across GitHub light and dark themes) -->
+  <rect width="1200" height="380" rx="22" fill="url(#bg-grad)"/>
+  <rect x="1" y="1" width="1198" height="378" rx="21" fill="none" stroke="#222d40" stroke-width="2"/>
+  <rect x="52" y="0" width="228" height="4" rx="2" fill="url(#accent-bar)"/>
+
+  <!-- Left: Identity, Plain-Language Value, and Measured Proof Pills -->
+  <g id="title-block" transform="translate(52 46)">
+    <text x="0" y="18"
+          font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+          font-size="18" font-weight="600" letter-spacing="1.5" fill="#fb923c">
+      FORMA OPTIONAL ADDON · PURE RUST · ZERO C/C++ FFI
+    </text>
+
+    <text x="0" y="90"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
+          font-size="64" font-weight="800" letter-spacing="-1.5" fill="#f3f6fb">
+      forma-fea
+    </text>
+
+    <text x="0" y="138"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
+          font-size="22" font-weight="500" fill="#cbd5e1">
+      One Case Spec to C3D10 Element Mesh, Screening Solver,
+    </text>
+    <text x="0" y="168"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
+          font-size="22" font-weight="500" fill="#cbd5e1">
+      Roache GCI, Parametric Sweeps, CalculiX .inp &amp; 4-view PNGs.
+    </text>
+
+    <!-- 3 Measured Proof Pills -->
+    <g transform="translate(0 202)">
+      <rect x="0" y="0" width="204" height="62" rx="12" fill="#101726" stroke="#26344d" stroke-width="1.5"/>
+      <text x="16" y="28"
+            font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+            font-size="22" font-weight="700" fill="#fb923c">1.07% err</text>
+      <text x="16" y="50"
+            font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+            font-size="18" fill="#94a3b8">Timoshenko V&amp;V</text>
+
+      <rect x="218" y="0" width="202" height="62" rx="12" fill="#101726" stroke="#26344d" stroke-width="1.5"/>
+      <text x="234" y="28"
+            font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+            font-size="22" font-weight="700" fill="#38bdf8">0.29% GCI</text>
+      <text x="234" y="50"
+            font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+            font-size="18" fill="#94a3b8">3-level Roache</text>
+
+      <rect x="434" y="0" width="194" height="62" rx="12" fill="#101726" stroke="#26344d" stroke-width="1.5"/>
+      <text x="450" y="28"
+            font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+            font-size="22" font-weight="700" fill="#34d399">0 B Core</text>
+      <text x="450" y="50"
+            font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+            font-size="18" fill="#94a3b8">4 MCP tools</text>
+    </g>
+
+    <text x="0" y="300"
+          font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+          font-size="18" fill="#8c9bb3">
+      CLI: forma fea run case.toml   ·   MCP: forma-fea --mcp
+    </text>
+  </g>
+
+  <!-- Right: Project-Native FEA Specimen (Quadratic C3D10 Deformed Cantilever + von Mises Field) -->
+  <g id="fea-specimen" transform="translate(716 36)">
+    <rect x="0" y="0" width="432" height="308" rx="16" fill="#0e141f" stroke="#26344d" stroke-width="1.5"/>
+
+    <!-- Panel header -->
+    <text x="20" y="30"
+          font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+          font-size="18" font-weight="600" fill="#94a3b8">
+      C3D10 QUADRATIC FEM · BENDING
+    </text>
+    <circle cx="406" cy="24" r="5" fill="#fb923c"/>
+    <line x1="20" y1="44" x2="412" y2="44" stroke="#1e293b" stroke-width="1.2"/>
+
+    <!-- Fixed wall clamp hatch (left boundary: ux=uy=uz=0) -->
+    <g id="fixed-clamp">
+      <line x1="32" y1="74" x2="32" y2="176" stroke="#cbd5e1" stroke-width="3"/>
+      <line x1="20" y1="86" x2="32" y2="74" stroke="#64748b" stroke-width="1.6"/>
+      <line x1="20" y1="102" x2="32" y2="90" stroke="#64748b" stroke-width="1.6"/>
+      <line x1="20" y1="118" x2="32" y2="106" stroke="#64748b" stroke-width="1.6"/>
+      <line x1="20" y1="134" x2="32" y2="122" stroke="#64748b" stroke-width="1.6"/>
+      <line x1="20" y1="150" x2="32" y2="138" stroke="#64748b" stroke-width="1.6"/>
+      <line x1="20" y1="166" x2="32" y2="154" stroke="#64748b" stroke-width="1.6"/>
+      <line x1="20" y1="180" x2="32" y2="168" stroke="#64748b" stroke-width="1.6"/>
+    </g>
+
+    <!-- Undeformed reference outline (dashed) -->
+    <rect x="32" y="96" width="276" height="56" fill="none" stroke="#475569" stroke-dasharray="5 5" stroke-width="1.4"/>
+
+    <!-- Deformed cantilever body with von Mises stress + neutral-axis band -->
+    <g clip-path="url(#beam-clip)">
+      <path d="M 32,96 Q 170,98 308,154 L 300,206 Q 166,154 32,152 Z" fill="url(#beam-stress)"/>
+      <path d="M 32,96 Q 170,98 308,154 L 300,206 Q 166,154 32,152 Z" fill="url(#neutral-axis)"/>
+    </g>
+
+    <!-- Quadratic C3D10 finite-element triangulation mesh lines -->
+    <g fill="none" stroke="#090b10" stroke-opacity="0.65" stroke-width="1.4">
+      <!-- Outer deformed beam border -->
+      <path d="M 32,96 Q 170,98 308,154 L 300,206 Q 166,154 32,152 Z" stroke="#e2e8f0" stroke-opacity="0.9" stroke-width="1.8"/>
+      <!-- Vertical station ribs -->
+      <line x1="101" y1="104" x2="99" y2="159"/>
+      <line x1="170" y1="115" x2="166" y2="170"/>
+      <line x1="239" y1="132" x2="233" y2="186"/>
+      <!-- Midline + element diagonals -->
+      <path d="M 32,124 Q 168,127 304,180" stroke-opacity="0.48"/>
+      <line x1="32" y1="96" x2="99" y2="159"/>
+      <line x1="101" y1="104" x2="166" y2="170"/>
+      <line x1="170" y1="115" x2="233" y2="186"/>
+      <line x1="239" y1="132" x2="300" y2="206"/>
+    </g>
+
+    <!-- Highlighted C3D10 corner vertices (white rings) + mid-edge quadratic nodes (amber/cyan dots) -->
+    <g id="c3d10-nodes">
+      <!-- Corner vertices on first two bays -->
+      <circle cx="32" cy="96" r="4" fill="#090b10" stroke="#f8fafc" stroke-width="1.8"/>
+      <circle cx="101" cy="104" r="4" fill="#090b10" stroke="#f8fafc" stroke-width="1.8"/>
+      <circle cx="170" cy="115" r="4" fill="#090b10" stroke="#f8fafc" stroke-width="1.8"/>
+      <circle cx="239" cy="132" r="4" fill="#090b10" stroke="#f8fafc" stroke-width="1.8"/>
+      <circle cx="308" cy="154" r="4" fill="#090b10" stroke="#f8fafc" stroke-width="1.8"/>
+      <circle cx="32" cy="152" r="4" fill="#090b10" stroke="#f8fafc" stroke-width="1.8"/>
+      <circle cx="99" cy="159" r="4" fill="#090b10" stroke="#f8fafc" stroke-width="1.8"/>
+      <circle cx="166" cy="170" r="4" fill="#090b10" stroke="#f8fafc" stroke-width="1.8"/>
+      <circle cx="233" cy="186" r="4" fill="#090b10" stroke="#f8fafc" stroke-width="1.8"/>
+      <circle cx="300" cy="206" r="4" fill="#090b10" stroke="#f8fafc" stroke-width="1.8"/>
+      <!-- Mid-edge quadratic nodes (signature C3D10 motif) -->
+      <circle cx="66" cy="99" r="3.2" fill="#fde047"/>
+      <circle cx="135" cy="109" r="3.2" fill="#fde047"/>
+      <circle cx="204" cy="123" r="3.2" fill="#38bdf8"/>
+      <circle cx="273" cy="142" r="3.2" fill="#38bdf8"/>
+      <circle cx="65" cy="155" r="3.2" fill="#fde047"/>
+      <circle cx="132" cy="164" r="3.2" fill="#fde047"/>
+      <circle cx="199" cy="178" r="3.2" fill="#38bdf8"/>
+      <circle cx="266" cy="196" r="3.2" fill="#38bdf8"/>
+      <circle cx="65" cy="127" r="3.2" fill="#fb923c"/>
+      <circle cx="133" cy="137" r="3.2" fill="#fb923c"/>
+    </g>
+
+    <!-- Tip load vector arrow F = -250 N -->
+    <g id="tip-load">
+      <line x1="308" y1="88" x2="308" y2="138" stroke="#fb923c" stroke-width="3"/>
+      <polygon points="301,134 315,134 308,148" fill="#fb923c"/>
+      <text x="242" y="80" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="18" font-weight="700" fill="#fb923c">F = -250 N</text>
+    </g>
+
+    <!-- Legend micro-note for C3D10 mid-edge nodes -->
+    <circle cx="32" cy="228" r="3.2" fill="#fde047"/>
+    <text x="44" y="234" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="16" fill="#94a3b8">mid-edge nodes · 6.97x def</text>
+
+    <!-- Vertical von Mises Colorbar -->
+    <rect x="346" y="72" width="14" height="156" rx="3" fill="url(#vm-bar)" stroke="#334155" stroke-width="1"/>
+    <text x="366" y="86" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="16" fill="#f8fafc">154</text>
+    <text x="366" y="156" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="16" fill="#94a3b8">MPa</text>
+    <text x="366" y="226" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="16" fill="#94a3b8">0</text>
+
+    <!-- Bottom live telemetry strip -->
+    <rect x="16" y="254" width="400" height="38" rx="8" fill="#080c14" stroke="#1e293b" stroke-width="1.2"/>
+    <text x="26" y="279"
+          font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+          font-size="18" fill="#cbd5e1">
+      LE10 1.98% · MMS p=3.0 · .inp 0E/0W
+    </text>
+  </g>
+</svg>

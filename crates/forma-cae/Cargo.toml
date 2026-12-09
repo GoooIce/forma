@@ -1,0 +1,17 @@
+[package]
+name = "forma-cae"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Internal pure-Rust shared CAE foundation for Forma physics Optional Addons (forma-cfd, forma-fea): zero-dependency TOML, Boundary Patch binding, surface pre-subdivision & tetrahedralization, sparse Krylov solvers, Physics Hook expression IR, headless SVG/PNG rendering, Roache GCI/MMS kernels, and verification bridge primitives"
+
+[dependencies]
+forma-core = { path = "../forma-core" }
+forma-lang = { path = "../forma-lang" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+
+[lints]
+workspace = true

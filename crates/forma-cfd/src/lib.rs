@@ -115,17 +115,5 @@ pub use volume_mesh::{CellKind, MeshPatch, MeshValidationReport, VolumeMesh};
 
 /// Sanitize a case, chart, or material name into a portable ASCII filename/identifier slug.
 pub(crate) fn sanitize_slug(name: &str) -> String {
-    let mut slug = String::with_capacity(name.len());
-    for ch in name.chars() {
-        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
-            slug.push(ch);
-        } else {
-            slug.push('_');
-        }
-    }
-    if slug.is_empty() {
-        "cfd_case".to_string()
-    } else {
-        slug
-    }
+    forma_cae::util::sanitize_slug(name, "cfd_case")
 }
