@@ -995,8 +995,7 @@ fn compute_inlet_hydraulic_diameter(mesh: &VolumeMesh) -> (f64, f64, f64) {
         }
         inlet_area += patch.area;
         let end = patch.start_face + patch.n_faces;
-        for f in patch.start_face..end {
-            let verts = &mesh.faces[f];
+        for verts in &mesh.faces[patch.start_face..end] {
             let k = verts.len();
             for i in 0..k {
                 let a = verts[i];

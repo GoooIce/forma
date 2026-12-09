@@ -1350,8 +1350,10 @@ fn build_reduced_system(
     for (i, nb_row) in node_blocks.iter_mut().enumerate() {
         // Collect unique neighbor nodes j from row 3*i.
         let mut nbr_nodes: Vec<usize> = Vec::new();
-        for idx in k_global.pat.row_ptr[3 * i]..k_global.pat.row_ptr[3 * i + 1] {
-            let nj = k_global.pat.col_idx[idx] / 3;
+        let row_start = k_global.pat.row_ptr[3 * i];
+        let row_end = k_global.pat.row_ptr[3 * i + 1];
+        for &col in &k_global.pat.col_idx[row_start..row_end] {
+            let nj = col / 3;
             if nbr_nodes.last().copied() != Some(nj) {
                 nbr_nodes.push(nj);
             }
