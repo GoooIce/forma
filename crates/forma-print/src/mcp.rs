@@ -1,7 +1,8 @@
-//! Opt-in JSON-RPC 2.0 stdio MCP server for `forma-print` (`391` `o200k` tokens).
+//! Opt-in JSON-RPC 2.0 stdio MCP server for `forma-print` (~400 `o200k` tokens).
 
 use crate::dfm::{DfmCheckStatus, DfmIssue, DfmOptions, DfmReport, PrintStats};
 use crate::export_3mf::Export3mfOptions;
+use crate::handoff::{paths_refer_to_same_file, PrintHandoffManifest};
 use crate::orient::OrientCandidate;
 use crate::profiles::{
     default_material_for_printer, get_material, get_printer, list_heat_inserts, list_materials,
@@ -35,7 +36,7 @@ pub fn tools_list_json() -> Value {
         },
         {
             "name": "print_prep",
-            "description": "Auto-orient part for minimal overhangs/islands and bed stability; optional oriented mesh or heatmap PNG.",
+            "description": "Auto-orient part for minimal overhangs/islands; optional out mesh, handoff_out JSON (needs out), or heatmap PNG.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -45,6 +46,7 @@ pub fn tools_list_json() -> Value {
                     "unit": { "type": "string", "enum": ["auto", "m", "mm"] },
                     "scale": { "type": "number" },
                     "out": { "type": "string" },
+                    "handoff_out": { "type": "string" },
                     "heatmap_out": { "type": "string" }
                 },
                 "required": ["input"]
@@ -130,6 +132,8 @@ struct McpPrepOutput {
     report: McpCheckOutput,
     #[serde(skip_serializing_if = "Option::is_none")]
     out: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    handoff_out: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     heatmap_out: Option<String>,
 }
@@ -278,16 +282,36 @@ fn handle_print_check(args: &Value) -> (bool, String) {
 }
 
 fn handle_print_prep(args: &Value) -> (bool, String) {
-    let resolved = match resolve_common(args) {
-        Ok(r) => r,
+    let out_path = match opt_nonempty_str_arg(args, &["out", "output", "out_path"], "out") {
+        Ok(v) => v.map(str::to_string),
         Err(e) => return (true, format!("ERR: {e}")),
     };
-    let out_path = match opt_nonempty_str_arg(args, &["out", "output", "out_path"], "out") {
+    let handoff_out = match opt_nonempty_str_arg(args, &["handoff_out", "handoff"], "handoff_out") {
         Ok(v) => v.map(str::to_string),
         Err(e) => return (true, format!("ERR: {e}")),
     };
     let heatmap_out = match opt_nonempty_str_arg(args, &["heatmap_out"], "heatmap_out") {
         Ok(v) => v.map(str::to_string),
+        Err(e) => return (true, format!("ERR: {e}")),
+    };
+    if let Some(ref handoff_str) = handoff_out {
+        let Some(ref out_str) = out_path else {
+            return (
+                true,
+                "ERR: 'handoff_out' requires 'out' so the handoff manifest references a written oriented mesh"
+                    .to_string(),
+            );
+        };
+        if paths_refer_to_same_file(Path::new(out_str), Path::new(handoff_str)) {
+            return (
+                true,
+                "ERR: 'handoff_out' must differ from 'out' so the oriented mesh is not overwritten"
+                    .to_string(),
+            );
+        }
+    }
+    let resolved = match resolve_common(args) {
+        Ok(r) => r,
         Err(e) => return (true, format!("ERR: {e}")),
     };
 
@@ -318,6 +342,27 @@ fn handle_print_prep(args: &Value) -> (bool, String) {
         }
     }
 
+    if let (Some(ref out_str), Some(ref handoff_str)) = (&out_path, &handoff_out) {
+        let manifest = PrintHandoffManifest::from_orient_result(
+            &orient_res,
+            resolved.printer.id,
+            resolved.material.id,
+            Path::new(out_str),
+            Path::new(handoff_str),
+        );
+        match serde_json::to_string_pretty(&manifest) {
+            Ok(json) => {
+                if let Err(e) = std::fs::write(handoff_str, json) {
+                    return (
+                        true,
+                        format!("ERR: failed writing handoff manifest '{handoff_str}': {e}"),
+                    );
+                }
+            }
+            Err(e) => return (true, format!("ERR: handoff json serialization failed: {e}")),
+        }
+    }
+
     if let Some(ref hm_path) = heatmap_out {
         match oriented.render_heatmap_png(&orient_res.report, 512) {
             Ok(png) => {
@@ -344,6 +389,7 @@ fn handle_print_prep(args: &Value) -> (bool, String) {
         top_candidates,
         report,
         out: out_path,
+        handoff_out,
         heatmap_out,
     };
     match serde_json::to_string_pretty(&out) {

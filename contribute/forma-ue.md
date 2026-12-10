@@ -7,7 +7,7 @@
 - **Tracks:** [Milestone #3](https://github.com/wrong-nebula/forma/milestone/3) · Proposal [#87](https://github.com/wrong-nebula/forma/issues/87) · Bridges [#65](https://github.com/wrong-nebula/forma/issues/65) (`COLOR_0`), [#67](https://github.com/wrong-nebula/forma/issues/67) (`box_uv`), [#68](https://github.com/wrong-nebula/forma/issues/68) (non-boolean merge & hierarchies)
 
 > [!IMPORTANT]
-> **Zero-Bloat Guarantee:** `crates/forma-ue` sits in `workspace.members` but is excluded from `default-members` (the exact same pattern proven by `crates/forma-print` and `crates/forma-server`). When not built or enabled, it adds **`0 bytes`** to core `forma` / `forma-mcp` / `forma.wasm` and **`0 tokens`** to `forma-mcp`'s `<800`-token schema.
+> **Zero-Bloat Guarantee:** `crates/forma-ue` sits in `workspace.members` but is excluded from `default-members` (the exact same pattern proven by `crates/forma-print` and `crates/forma-server`). When not built or enabled, it adds **`0 bytes`** to core `forma` / `forma-mcp` / `forma.wasm` and **`0 tokens`** to `forma-mcp`'s `<= 1,000 o200k`-token schema. Per [`ADR-0006`](../docs/adr/0006-optional-addon-governance-and-scope-boundaries.md), core-crate edits made on behalf of an `Optional Addon` are restricted to `forma-cli` subcommand dispatch hints plus ADR-approved domain-neutral primitives.
 
 ---
 
@@ -18,7 +18,7 @@
 | Constraint | Requirement |
 |---|---|
 | **Workspace isolation** | Listed in root `Cargo.toml` under `workspace.members`, **excluded** from `default-members`. `cargo build --release` (default) adds `0 bytes`. |
-| **Zero core edits (Tier 1)** | Zero edits to `forma-core`, `forma-lang`, `forma-cli`, `forma-mcp`, `forma-wasm`, or `package.json` in Tier 1. |
+| **Core-touch boundary (ADR-0006)** | Zero edits to `forma-core`, `forma-lang`, `forma-cli`, `forma-mcp`, `forma-wasm`, or `package.json` in Tier 1; any core edits for an `Optional Addon` are restricted to `forma-cli` subcommand dispatch hints plus ADR-approved domain-neutral primitives. |
 | **Zero new external crates** | Only workspace-existing deps: `forma-core`, `forma-lang`, `serde`, `serde_json`, `thiserror`. No C++ USD SDK, no FBX SDK, no C/C++ FFI. |
 | **Deterministic & headless** | Pure-Rust, bit-reproducible `.glb`, `.usda`, and JSON manifests/reports in milliseconds without booting Unreal Editor. |
 | **Opt-in MCP budget** | `forma-ue --mcp` exposes 3 compact tools totaling **`<= 350 o200k` tokens** (`0` tokens on core `forma-mcp`). |

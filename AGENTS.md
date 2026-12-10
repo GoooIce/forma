@@ -6,7 +6,7 @@ Forma is a ~1.7 MB native (~0.8 MB WASM) pure-Rust headless 3D polyhedral modeli
 
 ## 1. Connect via MCP (`forma-mcp`) — Recommended
 
-`forma-mcp` is a stateful stdio JSON-RPC 2.0 server with **4 tools** totaling **~1,000 `o200k` tokens** (including the compact `Forma-Pipe` syntax spec and advertised topic ops), with full Native ↔ WASM (`forma-3d-mcp`) parity, automatic zero-token-when-clean lint on `eval`, and optional `--log <path>` / `FORMA_MCP_LOG` JSONL session journaling.
+`forma-mcp` is a stateful stdio JSON-RPC 2.0 server with **4 tools** governed by an automated **<= 1,000 `o200k` token** ceiling ([`ADR-0006`](docs/adr/0006-optional-addon-governance-and-scope-boundaries.md), including the compact `Forma-Pipe` syntax spec and advertised topic ops), with full Native ↔ WASM (`forma-3d-mcp`) parity, automatic zero-token-when-clean lint on `eval`, and optional `--log <path>` / `FORMA_MCP_LOG` JSONL session journaling.
 
 Download a checksum-verified prebuilt native release from [GitHub Releases](https://github.com/wrong-nebula/forma/releases/latest) (`Desktop Core Bundle`: `forma-macos-arm64.tar.gz` on macOS Apple Silicon or static-CRT `forma-windows-x86_64.zip` on Windows x64; `forma-linux-{arch}-musl.tar.gz` + `forma-mcp-linux-{arch}-musl.tar.gz` on Linux; verify against `SHA256SUMS.txt` — see [`README.md`](README.md) for OS commands and Gatekeeper/SmartScreen notes), use the zero-install `WASM Distribution` (`forma-3d`, also recommended on Intel macOS and Windows on ARM), or build from source:
 ```bash
@@ -54,7 +54,7 @@ Or use the zero-install `WASM Distribution` (`forma-3d`):
 If your agent already has a shell tool, you don't even need MCP—pipe scripts directly into `forma`:
 
 ```bash
-# 1. Read the compact zero-shot language spec (~485 o200k tokens) and optional topics
+# 1. Read the compact zero-shot language spec (~605 o200k tokens) and optional topics
 forma spec
 forma spec --topic deform   # also: curves, uv, remesh, scene
 
@@ -128,3 +128,7 @@ Uses the five default canonical triage labels (`needs-triage`, `needs-info`, `re
 ### Domain docs
 
 Single-context layout (`GLOSSARY.md` and `docs/adr/` at the repo root, created lazily). See `docs/agents/domain.md`.
+
+### Optional Addon governance (`ADR-0006`)
+
+Core `forma-mcp` is locked at `<= 1,000 o200k` tokens (enforced by automated tests), and core-crate edits made on behalf of an `Optional Addon` are restricted to `forma-cli` subcommand dispatch hints plus ADR-approved domain-neutral primitives (such as `| tag(...)`). See [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`docs/adr/0006-optional-addon-governance-and-scope-boundaries.md`](docs/adr/0006-optional-addon-governance-and-scope-boundaries.md).

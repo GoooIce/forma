@@ -4,6 +4,7 @@
 pub mod bvh;
 pub mod dfm;
 pub mod export_3mf;
+pub mod handoff;
 pub mod heatmap;
 pub mod mcp;
 pub mod orient;
@@ -18,6 +19,10 @@ pub use dfm::{
 pub use export_3mf::{
     export_3mf_bytes, export_3mf_scene_bytes, export_step_mm_bytes, export_step_scaled_mm_bytes,
     Export3mfOptions,
+};
+pub use handoff::{
+    compute_manifest_mesh_path, paths_refer_to_same_file, HandoffPrintability, HandoffRotation,
+    PrintHandoffManifest, PRINT_HANDOFF_AXIS_Z, PRINT_HANDOFF_SCHEMA_V1, PRINT_HANDOFF_UNITS_MM,
 };
 pub use heatmap::{
     build_heatmap_mesh, build_heatmap_scene_mesh, merge_scene_for_heatmap, render_heatmap_png,

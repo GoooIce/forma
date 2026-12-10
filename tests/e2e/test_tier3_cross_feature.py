@@ -642,7 +642,7 @@ def t3_12() -> None:
         mcp.initialize()
         tools = mcp.tools_list()
     assert [t.get("name") for t in tools] == ["eval", "inspect", "tx", "export"]
-    assert h.count_o200k_tokens(tools) < 800
+    assert h.count_o200k_tokens(tools) <= 1000
 
 
 @h.test_case(id="T3-13", tier=3, feature_id="#14", title="profiles -> check -> export across FDM, SLA, and SLS technologies", requires=("forma_print",))

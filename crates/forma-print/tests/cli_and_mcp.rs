@@ -1816,3 +1816,525 @@ fn test_cli_and_mcp_self_intersection_audit_and_heatmap() {
     drop(stdin);
     assert!(child.wait().expect("wait mcp child").success());
 }
+
+#[test]
+fn test_cli_orient_emits_print_handoff_v1_manifest() {
+    let dir = TempDirGuard::new("cli_orient_handoff");
+    let t_forma = dir.join("upside_down_t.forma");
+    std::fs::write(
+        &t_forma,
+        "p = box(0.012, 0.030, 0.030, z0=0) | add(box(0.060, 0.060, 0.008, z0=0.028))",
+    )
+    .expect("write input .forma");
+
+    // Same-directory mesh & manifest (--json)
+    let out_stl = dir.join("oriented.stl");
+    let manifest_path = dir.join("handoff.json");
+    let res = run_cli(
+        &[
+            "orient",
+            t_forma.to_str().expect("utf8 input"),
+            "--printer",
+            "bambu_x1c",
+            "--material",
+            "PETG",
+            "--out",
+            out_stl.to_str().expect("utf8 out"),
+            "--handoff",
+            manifest_path.to_str().expect("utf8 handoff"),
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(
+        res.status.code(),
+        Some(0),
+        "orient --handoff failed: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let cli_json: Value = serde_json::from_slice(&res.stdout).expect("orient json");
+    assert_eq!(
+        cli_json["handoff_path"],
+        json!(manifest_path.to_str().expect("utf8 handoff"))
+    );
+    assert!(out_stl.is_file(), "oriented mesh must exist");
+    assert!(manifest_path.is_file(), "handoff manifest must exist");
+
+    let manifest: Value = serde_json::from_str(
+        &std::fs::read_to_string(&manifest_path).expect("read handoff manifest"),
+    )
+    .expect("valid manifest json");
+    assert_eq!(manifest["schema"], json!("forma.print-handoff.v1"));
+    assert_eq!(manifest["units"], json!("mm"));
+    assert_eq!(manifest["mesh_path"], json!("oriented.stl"));
+    assert_eq!(manifest["print_axis"], json!("z"));
+    assert_eq!(manifest["printer_id"], json!("bambu_x1c"));
+    assert_eq!(manifest["material_id"], json!("PETG"));
+
+    // Rotation metadata matches winning OrientCandidate and quaternion reconstructs matrix
+    let rot = &manifest["rotation"];
+    assert_eq!(rot["rotated_from_input"], json!(true));
+    assert!(rot["source"].as_str().is_some_and(|s| !s.is_empty()));
+    assert_eq!(rot["down_direction"], cli_json["best"]["down_direction"]);
+    assert_eq!(rot["z_yaw_deg"], cli_json["best"]["z_yaw_deg"]);
+    assert_eq!(rot["euler_xyz_deg"], cli_json["best"]["rotation_deg"]);
+
+    let q_arr = rot["quaternion_xyzw"]
+        .as_array()
+        .expect("quaternion_xyzw array");
+    assert_eq!(q_arr.len(), 4);
+    let q = [
+        q_arr[0].as_f64().expect("qx"),
+        q_arr[1].as_f64().expect("qy"),
+        q_arr[2].as_f64().expect("qz"),
+        q_arr[3].as_f64().expect("qw"),
+    ];
+    let q_norm = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+    assert!((q_norm - 1.0).abs() < 1e-9, "unit quaternion norm={q_norm}");
+    assert!(q[3] >= 0.0, "canonical quaternion hemisphere w >= 0");
+
+    let mat_from_q = forma_core::instancing::quat_to_mat3(q);
+    let mat_rows = rot["matrix"].as_array().expect("rotation matrix");
+    assert_eq!(mat_rows.len(), 3);
+    for (r, row) in mat_rows.iter().enumerate() {
+        let cols = row.as_array().expect("matrix row");
+        assert_eq!(cols.len(), 3);
+        for (c, val) in cols.iter().enumerate() {
+            let v = val.as_f64().expect("matrix entry");
+            assert!(
+                (v - mat_from_q[r][c]).abs() < 1e-9,
+                "matrix[{r}][{c}]={v} disagrees with quat_to_mat3={}",
+                mat_from_q[r][c]
+            );
+        }
+    }
+
+    // Printability summary matches report and resolved oriented mesh on disk
+    let pr = &manifest["printability"];
+    assert_eq!(pr["printable"], json!(true));
+    let oh_pct = pr["overhang_area_pct"].as_f64().expect("overhang_area_pct");
+    assert!((0.0..=100.0).contains(&oh_pct));
+    assert_eq!(pr["floating_islands"], json!(0));
+
+    let resolved_mesh = manifest_path
+        .parent()
+        .expect("manifest parent")
+        .join(manifest["mesh_path"].as_str().expect("mesh_path"));
+    let loaded = forma_core::import::import_mesh(&resolved_mesh).expect("import oriented STL");
+    let bb = loaded.aabb();
+    let sz = bb.size();
+    for (axis, (bmin, bmax, bsz)) in [
+        (bb.min.x, bb.max.x, sz.x),
+        (bb.min.y, bb.max.y, sz.y),
+        (bb.min.z, bb.max.z, sz.z),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let m_min = pr["bbox_min_mm"][axis].as_f64().expect("bbox_min_mm");
+        let m_max = pr["bbox_max_mm"][axis].as_f64().expect("bbox_max_mm");
+        let m_sz = pr["size_mm"][axis].as_f64().expect("size_mm");
+        assert!((m_min - bmin).abs() < 1e-3, "bbox_min_mm[{axis}] mismatch");
+        assert!((m_max - bmax).abs() < 1e-3, "bbox_max_mm[{axis}] mismatch");
+        assert!((m_sz - bsz).abs() < 1e-3, "size_mm[{axis}] mismatch");
+    }
+    assert!(
+        pr["bbox_min_mm"][2].as_f64().expect("z_min").abs() < 1e-6,
+        "oriented mesh must rest on Z=0 build plate"
+    );
+
+    // Human-readable output + sibling subdirectory relative mesh_path + non-FDM material
+    let meshes_dir = dir.join("meshes");
+    let manifests_dir = dir.join("manifests");
+    std::fs::create_dir_all(&meshes_dir).expect("mkdir meshes");
+    std::fs::create_dir_all(&manifests_dir).expect("mkdir manifests");
+    let sib_stl = meshes_dir.join("part.stl");
+    let sib_manifest = manifests_dir.join("part.handoff.json");
+    let human = run_cli(
+        &[
+            "orient",
+            t_forma.to_str().expect("utf8 input"),
+            "--material",
+            "TPU",
+            "--out",
+            sib_stl.to_str().expect("utf8 sib out"),
+            "--handoff",
+            sib_manifest.to_str().expect("utf8 sib handoff"),
+        ],
+        None,
+    );
+    assert_eq!(
+        human.status.code(),
+        Some(0),
+        "human orient --handoff failed: {}",
+        String::from_utf8_lossy(&human.stderr)
+    );
+    let stdout_text = String::from_utf8_lossy(&human.stdout);
+    assert!(
+        stdout_text.contains(sib_manifest.to_str().expect("utf8 sib handoff")),
+        "human output must report handoff path, got:\n{stdout_text}"
+    );
+    let sib_json: Value = serde_json::from_str(
+        &std::fs::read_to_string(&sib_manifest).expect("read sibling manifest"),
+    )
+    .expect("valid sibling manifest");
+    assert_eq!(sib_json["mesh_path"], json!("../meshes/part.stl"));
+    assert_eq!(sib_json["material_id"], json!("TPU"));
+    let resolved_sib = sib_manifest
+        .parent()
+        .expect("sib parent")
+        .join(sib_json["mesh_path"].as_str().expect("sib mesh_path"));
+    assert!(resolved_sib.is_file(), "relative sibling mesh_path must resolve");
+}
+
+#[test]
+fn test_cli_orient_handoff_requires_out_and_prevents_dangling_manifest() {
+    let dir = TempDirGuard::new("cli_orient_handoff_err");
+    let box_forma = dir.join("box.forma");
+    std::fs::write(&box_forma, "p = box(0.04, 0.03, 0.02, z0=0)").expect("write box.forma");
+
+    // 1. --handoff without --out -> exit code 2 (usage error) and no file created
+    let dangling = dir.join("dangling.json");
+    let no_out = run_cli(
+        &[
+            "orient",
+            box_forma.to_str().expect("utf8 input"),
+            "--handoff",
+            dangling.to_str().expect("utf8 handoff"),
+        ],
+        None,
+    );
+    assert_eq!(no_out.status.code(), Some(2));
+    let no_out_err = String::from_utf8_lossy(&no_out.stderr);
+    assert!(
+        no_out_err.contains("--out") && no_out_err.contains("--handoff"),
+        "expected actionable usage error mentioning --handoff and --out, got: {no_out_err}"
+    );
+    assert!(
+        !dangling.exists(),
+        "handoff manifest must not be created when --out is omitted"
+    );
+
+    // 2. Empty --handoff="" -> exit code 2
+    let empty_handoff = run_cli(
+        &[
+            "orient",
+            box_forma.to_str().expect("utf8 input"),
+            "--out",
+            dir.join("ok.stl").to_str().expect("utf8 out"),
+            "--handoff=",
+        ],
+        None,
+    );
+    assert_eq!(empty_handoff.status.code(), Some(2));
+
+    // 3. Same path for --out and --handoff -> exit code 2 and no corrupted file
+    let same_path = dir.join("same.stl");
+    let same_res = run_cli(
+        &[
+            "orient",
+            box_forma.to_str().expect("utf8 input"),
+            "--out",
+            same_path.to_str().expect("utf8 same"),
+            "--handoff",
+            same_path.to_str().expect("utf8 same"),
+        ],
+        None,
+    );
+    assert_eq!(same_res.status.code(), Some(2));
+    assert!(!same_path.exists());
+
+    // 4. Failed --out export (unsupported extension) -> exit code 1 and no dangling manifest
+    let bad_out = dir.join("bad.xyz");
+    let bad_manifest = dir.join("should_not_exist.json");
+    let bad_res = run_cli(
+        &[
+            "orient",
+            box_forma.to_str().expect("utf8 input"),
+            "--out",
+            bad_out.to_str().expect("utf8 bad_out"),
+            "--handoff",
+            bad_manifest.to_str().expect("utf8 bad_manifest"),
+        ],
+        None,
+    );
+    assert_eq!(bad_res.status.code(), Some(1));
+    assert!(!bad_out.exists());
+    assert!(
+        !bad_manifest.exists(),
+        "handoff manifest must not be written if --out export fails"
+    );
+
+    // 5. --help documents --handoff on orient
+    let help = run_cli(&["--help"], None);
+    assert_eq!(help.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&help.stdout).contains("--handoff"),
+        "forma-print --help should document --handoff"
+    );
+}
+
+#[test]
+fn test_mcp_print_prep_handoff_manifest_and_guards() {
+    let dir = TempDirGuard::new("mcp_prep_handoff");
+    let t_forma = dir.join("upside_down_t.forma");
+    std::fs::write(
+        &t_forma,
+        "p = box(0.012, 0.030, 0.030, z0=0) | add(box(0.060, 0.060, 0.008, z0=0.028))",
+    )
+    .expect("write t_forma");
+
+    let mut child = Command::new(bin_path())
+        .arg("--mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn forma-print --mcp");
+
+    let mut stdin = child.stdin.take().expect("mcp stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("mcp stdout"));
+
+    let mut send = |req: &Value| -> Value {
+        writeln!(stdin, "{req}").expect("write mcp req");
+        stdin.flush().expect("flush mcp req");
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("read mcp resp");
+        serde_json::from_str(line.trim()).expect("parse mcp json")
+    };
+
+    // 1. tools/list advertises handoff_out on print_prep and keeps schema compact
+    let list = send(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/list"
+    }));
+    let tools = list["result"]["tools"].as_array().expect("tools array");
+    let compact_bytes = serde_json::to_string(tools)
+        .expect("serialize tools")
+        .len();
+    assert!(
+        compact_bytes <= 1_550,
+        "forma-print MCP tools schema grew too large: {compact_bytes} bytes"
+    );
+    let prep_tool = tools
+        .iter()
+        .find(|t| t["name"] == "print_prep")
+        .expect("print_prep tool");
+    assert_eq!(
+        prep_tool["inputSchema"]["properties"]["handoff_out"]["type"],
+        json!("string")
+    );
+
+    // 2. Happy path: print_prep with out + handoff_out matches CLI schema verbatim
+    let mcp_stl = dir.join("oriented.stl");
+    let mcp_manifest = dir.join("handoff.json");
+    let resp = send(&json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "print_prep",
+            "arguments": {
+                "input": t_forma.to_str().expect("utf8 input"),
+                "printer": "bambu_x1c",
+                "material": "PA_CF",
+                "out": mcp_stl.to_str().expect("utf8 stl"),
+                "handoff_out": mcp_manifest.to_str().expect("utf8 manifest")
+            }
+        }
+    }));
+    assert_eq!(
+        resp["result"]["isError"],
+        json!(false),
+        "print_prep with handoff_out failed: {resp}"
+    );
+    let body: Value = serde_json::from_str(
+        resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("mcp text"),
+    )
+    .expect("parse mcp body");
+    assert_eq!(
+        body["out"],
+        json!(mcp_stl.to_str().expect("utf8 stl"))
+    );
+    assert_eq!(
+        body["handoff_out"],
+        json!(mcp_manifest.to_str().expect("utf8 manifest"))
+    );
+    assert!(mcp_stl.is_file());
+    assert!(mcp_manifest.is_file());
+
+    let mcp_doc: Value = serde_json::from_str(
+        &std::fs::read_to_string(&mcp_manifest).expect("read mcp manifest"),
+    )
+    .expect("parse mcp manifest");
+
+    // Run CLI on identical inputs in a sibling folder and assert identical handoff JSON
+    let cli_dir = dir.join("cli_cmp");
+    std::fs::create_dir_all(&cli_dir).expect("mkdir cli_cmp");
+    let cli_stl = cli_dir.join("oriented.stl");
+    let cli_manifest = cli_dir.join("handoff.json");
+    let cli_out = run_cli(
+        &[
+            "orient",
+            t_forma.to_str().expect("utf8 input"),
+            "--printer",
+            "bambu_x1c",
+            "--material",
+            "PA_CF",
+            "--out",
+            cli_stl.to_str().expect("utf8 cli stl"),
+            "--handoff",
+            cli_manifest.to_str().expect("utf8 cli manifest"),
+        ],
+        None,
+    );
+    assert_eq!(cli_out.status.code(), Some(0));
+    let cli_doc: Value = serde_json::from_str(
+        &std::fs::read_to_string(&cli_manifest).expect("read cli manifest"),
+    )
+    .expect("parse cli manifest");
+    assert_eq!(
+        mcp_doc, cli_doc,
+        "MCP print_prep and CLI orient must emit identical forma.print-handoff.v1 JSON"
+    );
+    assert_eq!(mcp_doc["schema"], json!("forma.print-handoff.v1"));
+    assert_eq!(mcp_doc["units"], json!("mm"));
+    assert_eq!(mcp_doc["mesh_path"], json!("oriented.stl"));
+    assert_eq!(mcp_doc["print_axis"], json!("z"));
+    assert_eq!(mcp_doc["printer_id"], json!("bambu_x1c"));
+    assert_eq!(mcp_doc["material_id"], json!("PA_CF"));
+
+    // 3. Error: handoff_out without out -> isError: true and no file written
+    let dangling = dir.join("mcp_dangling.json");
+    let err_no_out = send(&json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "print_prep",
+            "arguments": {
+                "input": "p = box(0.04, 0.03, 0.02, z0=0)",
+                "handoff_out": dangling.to_str().expect("utf8 dangling")
+            }
+        }
+    }));
+    assert_eq!(err_no_out["result"]["isError"], json!(true));
+    let err_text = err_no_out["result"]["content"][0]["text"]
+        .as_str()
+        .expect("err text");
+    assert!(
+        err_text.contains("handoff_out") && err_text.contains("out"),
+        "expected actionable error mentioning handoff_out and out, got: {err_text}"
+    );
+    assert!(
+        !dangling.exists(),
+        "MCP print_prep must not create a dangling manifest without out"
+    );
+
+    // 4. Error: same path for out and handoff_out -> isError: true and no file written
+    let same = dir.join("same_mcp.stl");
+    let err_same = send(&json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {
+            "name": "print_prep",
+            "arguments": {
+                "input": "p = box(0.04, 0.03, 0.02, z0=0)",
+                "out": same.to_str().expect("utf8 same"),
+                "handoff_out": same.to_str().expect("utf8 same")
+            }
+        }
+    }));
+    assert_eq!(err_same["result"]["isError"], json!(true));
+    assert!(!same.exists());
+
+    // 5. Error: unsupported out extension -> isError: true and no dangling manifest
+    let bad_out = dir.join("bad_mcp.xyz");
+    let bad_manifest = dir.join("bad_mcp.json");
+    let err_bad_ext = send(&json!({
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "tools/call",
+        "params": {
+            "name": "print_prep",
+            "arguments": {
+                "input": "p = box(0.04, 0.03, 0.02, z0=0)",
+                "out": bad_out.to_str().expect("utf8 bad_out"),
+                "handoff_out": bad_manifest.to_str().expect("utf8 bad_manifest")
+            }
+        }
+    }));
+    assert_eq!(err_bad_ext["result"]["isError"], json!(true));
+    assert!(!bad_out.exists());
+    assert!(!bad_manifest.exists());
+
+    drop(stdin);
+    let status = child.wait().expect("wait mcp child");
+    assert!(status.success());
+}
+
+#[test]
+fn test_cli_orient_handoff_identity_unprintable_and_material_canonicalization() {
+    let dir = TempDirGuard::new("cli_orient_handoff_edges");
+
+    // 1. Already-flat box + lowercase hyphenated material alias ("pa-cf" -> "PA_CF")
+    let flat_stl = dir.join("flat.stl");
+    let flat_manifest = dir.join("flat.handoff.json");
+    let flat_res = run_cli(
+        &[
+            "orient",
+            "-",
+            "--material",
+            "pa-cf",
+            "--out",
+            flat_stl.to_str().expect("utf8 flat stl"),
+            "--handoff",
+            flat_manifest.to_str().expect("utf8 flat manifest"),
+        ],
+        Some(b"p = box(0.04, 0.03, 0.02, z0=0)\n"),
+    );
+    assert_eq!(flat_res.status.code(), Some(0));
+    let flat_doc: Value = serde_json::from_str(
+        &std::fs::read_to_string(&flat_manifest).expect("read flat manifest"),
+    )
+    .expect("parse flat manifest");
+    assert_eq!(flat_doc["material_id"], json!("PA_CF"));
+    assert_eq!(flat_doc["rotation"]["rotated_from_input"], json!(false));
+    assert_eq!(
+        flat_doc["rotation"]["quaternion_xyzw"],
+        json!([0.0, 0.0, 0.0, 1.0])
+    );
+    assert_eq!(flat_doc["printability"]["printable"], json!(true));
+    assert_eq!(flat_doc["printability"]["overhang_area_pct"], json!(0.0));
+    assert_eq!(flat_doc["printability"]["floating_islands"], json!(0));
+
+    // 2. Oversized part remains unprintable -> still writes valid manifest with printable=false
+    let big_stl = dir.join("oversized.stl");
+    let big_manifest = dir.join("oversized.handoff.json");
+    let big_res = run_cli(
+        &[
+            "orient",
+            "-",
+            "--printer",
+            "bambu_a1_mini",
+            "--out",
+            big_stl.to_str().expect("utf8 big stl"),
+            "--handoff",
+            big_manifest.to_str().expect("utf8 big manifest"),
+        ],
+        Some(b"p = box(0.300, 0.300, 0.040, z0=0)\n"),
+    );
+    assert_eq!(big_res.status.code(), Some(0));
+    let big_doc: Value = serde_json::from_str(
+        &std::fs::read_to_string(&big_manifest).expect("read big manifest"),
+    )
+    .expect("parse big manifest");
+    assert_eq!(big_doc["schema"], json!("forma.print-handoff.v1"));
+    assert_eq!(big_doc["printer_id"], json!("bambu_a1_mini"));
+    assert_eq!(big_doc["printability"]["printable"], json!(false));
+    assert!(big_stl.is_file());
+}
