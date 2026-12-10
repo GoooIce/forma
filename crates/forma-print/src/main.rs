@@ -3,9 +3,9 @@
 
 use forma_print::{
     default_material_for_printer, get_material, get_printer, list_heat_inserts, list_materials,
-    list_printers, load_input_path, mcp, parse_tech, paths_refer_to_same_file, DfmCheckStatus,
-    DfmOptions, DfmReport, Export3mfOptions, MaterialProfile, OrientCandidate, PrintError,
-    PrintHandoffManifest, PrinterProfile, Tech, UnitMode, UnitScale, DEFAULT_PRINTER_ID,
+    list_printers, load_input_path, mcp, parse_tech, validate_handoff_target, write_orient_handoff,
+    DfmCheckStatus, DfmOptions, DfmReport, Export3mfOptions, MaterialProfile, OrientCandidate,
+    PrintError, PrinterProfile, Tech, UnitMode, UnitScale, DEFAULT_PRINTER_ID,
 };
 use serde::Serialize;
 use std::path::Path;
@@ -412,21 +412,13 @@ fn run_orient(args: &[String]) -> Result<ExitCode, CliErr> {
     if out_path.as_deref().is_some_and(|p| p.trim().is_empty()) {
         return Err(CliErr::usage("--out requires a non-empty path"));
     }
-    if handoff_path.as_deref().is_some_and(|p| p.trim().is_empty()) {
-        return Err(CliErr::usage("--handoff requires a non-empty path"));
-    }
-    if let Some(ref handoff_str) = handoff_path {
-        let Some(ref out_str) = out_path else {
-            return Err(CliErr::usage(
-                "--handoff requires --out <path> so the handoff manifest references a written oriented mesh",
-            ));
-        };
-        if paths_refer_to_same_file(Path::new(out_str), Path::new(handoff_str)) {
-            return Err(CliErr::usage(
-                "--handoff path must differ from --out path so the oriented mesh is not overwritten",
-            ));
-        }
-    }
+    validate_handoff_target(
+        out_path.as_deref(),
+        handoff_path.as_deref(),
+        "--out",
+        "--handoff",
+    )
+    .map_err(CliErr::usage)?;
     let (printer, material) =
         resolve_printer_and_material(&common.printer, common.material.as_deref())?;
 
@@ -456,16 +448,13 @@ fn run_orient(args: &[String]) -> Result<ExitCode, CliErr> {
     }
 
     if let (Some(ref out_str), Some(ref handoff_str)) = (&out_path, &handoff_path) {
-        let manifest = PrintHandoffManifest::from_orient_result(
+        let _ = write_orient_handoff(
             &orient_res,
             printer.id,
             material.id,
             Path::new(out_str),
             Path::new(handoff_str),
-        );
-        let json = serde_json::to_string_pretty(&manifest)
-            .map_err(|e| PrintError::Export(format!("handoff json serialization failed: {e}")))?;
-        std::fs::write(handoff_str, json).map_err(PrintError::Io)?;
+        )?;
     }
 
     if common.json {

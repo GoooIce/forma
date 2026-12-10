@@ -45,7 +45,15 @@ test("top-level docs and showcase match Cargo.toml workspace version and crate c
   const { version, members } = parseWorkspaceMeta();
   const crateCount = String(members.length);
 
-  for (const rel of ["ROADMAP.md", "docs/README.md", "docs/showcase.html"]) {
+  for (const rel of [
+    "ROADMAP.md",
+    "docs/README.md",
+    "docs/showcase.html",
+    "llms.txt",
+    "docs/reference/cli.md",
+    "docs/reference/apis.md",
+    "docs/reference/language-and-formats.md",
+  ]) {
     const text = read(rel);
     assert.ok(
       text.includes(`v${version}`),
@@ -53,6 +61,12 @@ test("top-level docs and showcase match Cargo.toml workspace version and crate c
     );
     assert.ok(!text.includes("v0.4.5"), `${rel} must not contain stale v0.4.5`);
   }
+  assert.ok(!read("docs/reference/cli.md").includes("0.4.5"), "docs/reference/cli.md must not contain stale 0.4.5");
+  assert.ok(!read("docs/reference/apis.md").includes("0.4.5"), "docs/reference/apis.md must not contain stale 0.4.5");
+  assert.ok(
+    read("docs/reference/cli.md").includes("forma doctor [--json]"),
+    "docs/reference/cli.md must document `forma doctor [--json]`"
+  );
 
   for (const rel of ["ROADMAP.md", "docs/README.md", "README.md"]) {
     const text = read(rel);
@@ -72,12 +86,37 @@ test("top-level docs and showcase match Cargo.toml workspace version and crate c
     "docs/explanation/architecture.md must not say 'Six crates'"
   );
 
-  for (const rel of ["ROADMAP.md", "CONTRIBUTING.md", "docs/explanation/architecture.md"]) {
+  for (const rel of ["ROADMAP.md", "CONTRIBUTING.md", "docs/explanation/architecture.md", "llms.txt"]) {
     const text = read(rel);
     for (const crate of ["forma-print", "forma-cae", "forma-cfd", "forma-fea"]) {
       assert.ok(text.includes(crate), `${rel} must document opt-in crate ${crate}`);
     }
   }
+  const llms = read("llms.txt");
+  assert.ok(llms.includes("forma doctor"), "llms.txt must document `forma doctor`");
+  assert.ok(
+    llms.includes("Companion App") && llms.includes("Optional Addon"),
+    "llms.txt must distinguish Companion Apps (examples/goal-planner) from Optional Addons"
+  );
+});
+
+test("GoooIce/forma-exclusive simulation addons point prebuilt release URLs to GoooIce/forma", () => {
+  for (const rel of ["crates/forma-cfd/README.md", "crates/forma-fea/README.md"]) {
+    const text = read(rel);
+    assert.ok(
+      text.includes("https://github.com/GoooIce/forma/releases/latest/download"),
+      `${rel} must download prebuilt binaries from GoooIce/forma/releases/latest/download`
+    );
+    assert.ok(
+      !text.includes("https://github.com/wrong-nebula/forma/releases"),
+      `${rel} must not link to wrong-nebula/forma/releases (404 for GoooIce/forma-exclusive addons)`
+    );
+  }
+  const readme = read("README.md");
+  assert.ok(
+    readme.includes("https://github.com/GoooIce/forma/releases/latest/download"),
+    "README.md Quickstart must direct forma-cfd and forma-fea downloads to GoooIce/forma/releases/latest/download"
+  );
 });
 
 test("ROADMAP.md and contribute/README.md re-anchor on GoooIce/forma engineering simulation", () => {
@@ -91,6 +130,16 @@ test("ROADMAP.md and contribute/README.md re-anchor on GoooIce/forma engineering
   assert.ok(
     roadmap.includes("examples/goal-planner") && roadmap.includes("Companion App"),
     "ROADMAP.md must distinguish Companion Apps / examples/goal-planner from Optional Addons"
+  );
+  for (const shippedTag of ["`#39`, shipped", "`#42`, shipped", "`#43`, shipped"]) {
+    assert.ok(
+      roadmap.includes(shippedTag),
+      `ROADMAP.md must mark ${shippedTag} under engineering simulation closure`
+    );
+  }
+  assert.ok(
+    roadmap.includes("GoooIce/forma#42") && roadmap.includes("print_handoff"),
+    "ROADMAP.md must document #42 print_handoff consumption under forma-fea"
   );
 
   const contributeIndex = read("contribute/README.md");
@@ -198,6 +247,7 @@ test("domain glossary compliance, #35 MCP ceiling preservation, and local markdo
     "CONTRIBUTING.md",
     "ROADMAP.md",
     "README.md",
+    "llms.txt",
     "docs/README.md",
     "contribute/README.md",
     "contribute/forma-print.md",
@@ -214,6 +264,7 @@ test("domain glossary compliance, #35 MCP ceiling preservation, and local markdo
   for (const rel of [
     "CONTRIBUTING.md",
     "README.md",
+    "llms.txt",
     "contribute/README.md",
     "contribute/forma-print.md",
     "contribute/forma-ue.md",

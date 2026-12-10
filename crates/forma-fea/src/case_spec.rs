@@ -5,7 +5,8 @@
 use crate::element_mesh::ElementKind;
 use crate::error::{FeaError, Result};
 use crate::handoff::{
-    load_print_handoff, map_print_material_id, unsupported_print_material_error, PrintHandoffInfo,
+    load_print_handoff, map_print_material_id, unsupported_print_material_error,
+    validate_print_handoff_info, PrintHandoffInfo,
 };
 use crate::patches::DEFAULT_FREE_PATCH_NAME;
 use crate::presets::{
@@ -1871,16 +1872,19 @@ fn resolve_raw_material(
                 }
                 Ok(spec)
             } else {
-                let has_custom_core = tbl.youngs_modulus.is_some()
-                    || tbl.poissons_ratio.is_some()
-                    || tbl.density.is_some()
-                    || tbl.yield_strength_xy.is_some();
-                if !has_custom_core {
-                    if let Some(h) = handoff {
-                        let mut spec = resolve_handoff_base_material(&h.material_id)?;
+                if let Some(h) = handoff {
+                    if let Some(preset_name) = map_print_material_id(&h.material_id) {
+                        let mut spec = MaterialSpec::from_preset(preset_name)?;
                         apply_material_table_overrides(&mut spec, &tbl);
                         spec.print_axis = explicit_axis.unwrap_or(h.print_axis);
                         return Ok(spec);
+                    }
+                    if tbl.youngs_modulus.is_none()
+                        || tbl.poissons_ratio.is_none()
+                        || tbl.density.is_none()
+                        || tbl.yield_strength_xy.is_none()
+                    {
+                        return Err(unsupported_print_material_error(&h.material_id));
                     }
                 }
                 let missing_hint = format!(
@@ -2106,16 +2110,8 @@ fn normalize_raw_case_spec(raw: RawCaseSpec, base_dir: Option<&Path>) -> Result<
             (Some(resolved.info), Some(resolved.unit))
         }
         Some(RawPrintHandoffInput::Resolved(info)) => {
-            let u = if info.units.trim() == crate::handoff::PRINT_HANDOFF_UNITS_MM {
-                LengthUnit::Millimeter
-            } else {
-                return Err(FeaError::InvalidCaseSpec(format!(
-                    "unsupported print_handoff units '{}' (expected '{}')",
-                    info.units,
-                    crate::handoff::PRINT_HANDOFF_UNITS_MM
-                )));
-            };
-            (Some(info), Some(u))
+            let resolved = validate_print_handoff_info(info, base_dir)?;
+            (Some(resolved.info), Some(resolved.unit))
         }
         None => (None, None),
     };

@@ -634,16 +634,7 @@ impl FeaPipelineReport {
             let _ = write!(out, "\n  {}", footer_parts.join(" | "));
         }
         if let Some(ref h) = self.print_handoff {
-            let _ = write!(
-                out,
-                "\n  handoff: printer={} mat={} axis={} printable={} overhang={:.1}% islands={}",
-                h.printer_id,
-                h.material_id,
-                h.print_axis.as_str(),
-                h.printable,
-                h.overhang_area_pct,
-                h.floating_islands
-            );
+            let _ = write!(out, "\n  {}", h.compact_line());
         }
         if !self.warnings.is_empty() {
             let _ = write!(out, "\n  warn: {}", self.warnings.join("; "));
@@ -1244,16 +1235,7 @@ impl FeaInspectReport {
             }
         }
         if let Some(ref h) = self.print_handoff {
-            let _ = write!(
-                out,
-                "\n  handoff: printer={} mat={} axis={} printable={} overhang={:.1}% islands={}",
-                h.printer_id,
-                h.material_id,
-                h.print_axis.as_str(),
-                h.printable,
-                h.overhang_area_pct,
-                h.floating_islands
-            );
+            let _ = write!(out, "\n  {}", h.compact_line());
         }
         if let Some(ref stl) = self.stl_out {
             let _ = write!(out, "\n  stl: {stl}");
@@ -1374,6 +1356,8 @@ pub struct FeaExportReport {
     pub calculix_export: Option<CalculixExportSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inp_lint: Option<InpLintReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub print_handoff: Option<PrintHandoffInfo>,
     pub artifacts: Vec<FeaArtifactRecord>,
 }
 
@@ -1403,6 +1387,9 @@ impl FeaExportReport {
         }
         if let Some(ref lint) = self.inp_lint {
             let _ = write!(out, "\n  {}", lint.format_compact());
+        }
+        if let Some(ref h) = self.print_handoff {
+            let _ = write!(out, "\n  {}", h.compact_line());
         }
         out
     }
@@ -1435,6 +1422,7 @@ pub fn export_case(
             mesh: None,
             calculix_export: None,
             inp_lint: None,
+            print_handoff: spec.print_handoff.clone(),
             artifacts,
         });
     }
@@ -1462,6 +1450,7 @@ pub fn export_case(
             mesh: None,
             calculix_export: None,
             inp_lint: None,
+            print_handoff: spec.print_handoff.clone(),
             artifacts,
         });
     }
@@ -1490,6 +1479,7 @@ pub fn export_case(
                 }),
                 calculix_export: None,
                 inp_lint: None,
+                print_handoff: spec.print_handoff.clone(),
                 artifacts,
             });
         }
@@ -1529,6 +1519,7 @@ pub fn export_case(
         }),
         calculix_export: Some(bundle.summary),
         inp_lint: Some(lint),
+        print_handoff: spec.print_handoff.clone(),
         artifacts,
     })
 }

@@ -34,9 +34,9 @@ Forma replaces headless Blender's 3D mesh modeling, boolean, and studio-preview 
 
 ### Option 1 — Prebuilt Native Binaries (`Desktop Core Bundle` & Linux `musl`)
 
-Download checksum-verified native executables directly from [GitHub Releases](https://github.com/wrong-nebula/forma/releases/latest) — no Rust toolchain, no Visual C++ Redistributable, and no remote installer script required:
+Download checksum-verified native executables directly from [GitHub Releases](https://github.com/wrong-nebula/forma/releases/latest) (or [`GoooIce/forma` GitHub Releases](https://github.com/GoooIce/forma/releases/latest) for the `GoooIce/forma`-exclusive `forma-cfd` and `forma-fea` simulation addons) — no Rust toolchain, no Visual C++ Redistributable, and no remote installer script required:
 
-| Platform | Core Archive | Optional Addons (`forma-print`, `forma-server`, `forma-cfd`, `forma-fea`) | Notes |
+| Platform | Core Archive | Optional Addons (`forma-print`, `forma-server`; `forma-cfd`, `forma-fea` via `GoooIce/forma`) | Notes |
 |---|---|---|---|
 | **macOS Apple Silicon** (`arm64`) | `forma-macos-arm64.tar.gz` (`Desktop Core Bundle`: `forma` + `forma-mcp`) | `forma-print-macos-arm64.tar.gz`, `forma-server-macos-arm64.tar.gz`, `forma-cfd-macos-arm64.tar.gz`, `forma-fea-macos-arm64.tar.gz` | Ad-hoc signed (`aarch64-apple-darwin`) |
 | **Windows x64** (`x86_64`) | `forma-windows-x86_64.zip` (`Desktop Core Bundle`: `forma.exe` + `forma-mcp.exe`) | `forma-print-windows-x86_64.zip`, `forma-server-windows-x86_64.zip`, `forma-cfd-windows-x86_64.zip`, `forma-fea-windows-x86_64.zip` | Static MSVC CRT (`+crt-static`, unsigned) |
@@ -97,7 +97,7 @@ tar -xzf "forma-mcp-linux-${ARCH}-musl.tar.gz" -C "$HOME/.local/bin"
 > - **macOS Gatekeeper:** Clear quarantine on the verified binaries (`xattr -d com.apple.quarantine "$HOME/.local/bin/forma" "$HOME/.local/bin/forma-mcp"`) or approve via **System Settings → Privacy & Security → Open Anyway**.
 > - **Windows SmartScreen:** Unblock the verified archive before extracting (`Unblock-File -Path .\forma-windows-x86_64.zip`) or select **More info → Run anyway** if SmartScreen prompts.
 
-To install an `Optional Addon` (`forma-print`, `forma-server`, `forma-cfd`, or `forma-fea`), substitute its archive name from the table above using the same download, `SHA256SUMS.txt` check, and extract commands — placing `forma-print`, `forma-cfd`, or `forma-fea` alongside `forma` (or on `PATH`) enables `forma print`, `forma cfd`, and `forma fea` dispatch automatically. (Internal library crate `forma-cae` is compiled into `forma-cfd` and `forma-fea` with no standalone archive.) See [`crates/forma-cfd/README.md`](crates/forma-cfd/README.md) and [`crates/forma-fea/README.md`](crates/forma-fea/README.md) for copy-paste addon install commands.
+To install an `Optional Addon` (`forma-print`, `forma-server`, `forma-cfd`, or `forma-fea`), substitute its archive name from the table above using the same download, `SHA256SUMS.txt` check, and extract commands — note that `forma-cfd` and `forma-fea` are `GoooIce/forma`-exclusive `Optional Addons` not published on `wrong-nebula/forma/releases`, so download them (and their matching `SHA256SUMS.txt`) from `BASE="https://github.com/GoooIce/forma/releases/latest/download"` ([`GoooIce/forma` Releases](https://github.com/GoooIce/forma/releases/latest)). Placing `forma-print`, `forma-cfd`, or `forma-fea` alongside `forma` (or on `PATH`) enables `forma print`, `forma cfd`, and `forma fea` dispatch automatically. (Internal library crate `forma-cae` is compiled into `forma-cfd` and `forma-fea` with no standalone archive.) See [`crates/forma-cfd/README.md`](crates/forma-cfd/README.md) and [`crates/forma-fea/README.md`](crates/forma-fea/README.md) for copy-paste addon install commands.
 
 ### Option 2 — Zero-Install `WASM Distribution` via npm (`forma-3d`)
 
@@ -273,7 +273,7 @@ const engine = await loadForma(fetch("/forma.wasm"));
 
 ### No-Network Sandboxes (Linux-only: ChatGPT VM & AWS Lambda Python)
 
-GitHub Releases include static `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` binaries (`forma`, `forma-mcp`, `forma-print`, `forma-server`, `forma-cfd`, and `forma-fea`) plus the Linux-only `Offline Sandbox Kit` (`forma-sandbox-linux-x86_64.zip` and `forma-sandbox-linux-aarch64.zip`, containing `forma`, [`sandbox/forma.py`](sandbox/forma.py), and `SKILL.md`). `sandbox/forma.py` automatically copies the binary to `/tmp/forma` with `chmod +x` when mounted on a `noexec` volume (such as `/mnt/data` in ChatGPT's VM):
+GitHub Releases include static `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` binaries (`forma`, `forma-mcp`, `forma-print`, `forma-server`, plus `forma-cfd` and `forma-fea` on [`GoooIce/forma` Releases](https://github.com/GoooIce/forma/releases/latest)) plus the Linux-only `Offline Sandbox Kit` (`forma-sandbox-linux-x86_64.zip` and `forma-sandbox-linux-aarch64.zip`, containing `forma`, [`sandbox/forma.py`](sandbox/forma.py), and `SKILL.md`). `sandbox/forma.py` automatically copies the binary to `/tmp/forma` with `chmod +x` when mounted on a `noexec` volume (such as `/mnt/data` in ChatGPT's VM):
 
 ```python
 import sys, zipfile

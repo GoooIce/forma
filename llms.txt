@@ -1,10 +1,11 @@
 # Forma
 
-> A ~1.7 MB native / ~0.8 MB WASM pure-Rust headless 3D polyhedral modeling engine built for AI agents — prebuilt native CLI & MCP server (macOS Apple Silicon, Windows x64 static CRT, Linux `musl`), `WASM Distribution` (`forma-3d`), and opt-in `Optional Addon` binaries (`forma-print`, `forma-server`). Zero GPU required, strict watertight solid verification, ~16.9 ms cold-start eval + export.
+> A ~1.7 MB native / ~0.8 MB WASM pure-Rust headless 3D polyhedral modeling engine (`v0.4.6`) built for AI agents — prebuilt native CLI & MCP server (macOS Apple Silicon, Windows x64 static CRT, Linux `musl`), `WASM Distribution` (`forma-3d`), and opt-in `Optional Addon` binaries (`forma-print`, `forma-cfd`, `forma-fea`, `forma-server`, plus shared internal `forma-cae`). Zero GPU required, strict watertight solid verification, ~16.9 ms cold-start eval + export.
 
 ## Repository Map
 
-- [Cross-engine goal planner](https://github.com/wrong-nebula/forma/blob/main/examples/goal-planner/README.md): Request named products from one engine or combine compatible producers in any dependency order.
+- [Cross-engine goal planner](https://github.com/wrong-nebula/forma/blob/main/examples/goal-planner/README.md): Upstream Python `Companion App` orchestration example (external downstream engines outside Forma; strictly distinct from Forma's pure-Rust `Optional Addons` per `ADR-0006`).
+- [ROADMAP.md](ROADMAP.md): `GoooIce/forma` `v0.4.6` engineering simulation roadmap, shipped closure tracks, `Upstream-Tracked` items, and `Companion App` vs `Optional Addon` boundaries
 - [SKILL.md](SKILL.md): Ready-to-use Agent Skill (`name: forma`) with token-efficient workflow, full syntax cheat sheet, verified recipes, and troubleshooting
 - [docs/agent-setup.md](docs/agent-setup.md): Step-by-step agent-driven setup runbook (interactive install, MCP wiring, skill install, and verified smoke test)
 - [README.md](README.md): Overview, quickstart, npm/CLI/MCP usage, and full 12-model / 9-lab benchmarks
@@ -12,9 +13,12 @@
 - [grammar/forma_pipe.gbnf](grammar/forma_pipe.gbnf): Formal GBNF grammar for zero-syntax-error constrained decoding (llama.cpp, vLLM, XGrammar)
 - [crates/forma-core](crates/forma-core): Pure-Rust double-precision polyhedral mesh kernel, BVH booleans, bevel, shell, subsurf, gear, loft, thread, sweep, text3d, spatial queries, pure-Rust PNG/SVG renderer, GLB/faceted STEP/3MF/STL/OBJ exporters
 - [crates/forma-lang](crates/forma-lang): `Forma-Pipe` declarative modeling language evaluator
-- [crates/forma-cli](crates/forma-cli): `forma` CLI (`eval`, `render`, `draw`, `spec`)
+- [crates/forma-cli](crates/forma-cli): `forma` CLI (`eval`, `inspect`, `lint`, `render`, `draw`, `spec`, `doctor [--json]`)
 - [crates/forma-mcp](crates/forma-mcp): `forma-mcp` stdio JSON-RPC 2.0 MCP server (4 tools, <= 1,000 o200k tokens ceiling per ADR-0006)
-- [crates/forma-print](crates/forma-print): Opt-in `Optional Addon` for 3D printing printability auditing & multi-color `.3mf` export (published separately in GitHub Releases)
+- [crates/forma-print](crates/forma-print): Opt-in `Optional Addon` for 3D printing printability auditing, auto-orientation with `forma.print-handoff.v1`, & multi-color `.3mf` export (published separately in GitHub Releases)
+- [crates/forma-cae](crates/forma-cae): Internal opt-in shared pure-Rust CAE library crate (TOML parser, surface pre-subdivision & 3D Delaunay mesher, `Boundary Patch` binding, `Physics Hooks`, `GCI`/`MMS`, zero-GPU charts; zero footprint on core builds)
+- [crates/forma-cfd](crates/forma-cfd): Opt-in pure-Rust CFD `Optional Addon` (3D FVM `Screening Solver`, MPI-safe Fluent C UDFs, OpenFOAM export, opt-in `forma-cfd --mcp`; prebuilt on `GoooIce/forma` Releases)
+- [crates/forma-fea](crates/forma-fea): Opt-in pure-Rust FEA `Optional Addon` (`C3D10` `Screening Solver`, CalculiX `.inp` export & lint, `forma.print-handoff.v1` consumer, opt-in `forma-fea --mcp`; prebuilt on `GoooIce/forma` Releases)
 - [crates/forma-server](crates/forma-server): Opt-in `Optional Addon` zero-dependency multi-threaded HTTP/1.1 headless microservice (`/health`, `/spec`, `/v1/eval`, `/v1/process`) + `Dockerfile`
 - [crates/forma-wasm](crates/forma-wasm): Zero-dependency WebAssembly core (`wasm/forma.wasm`, powers `forma-3d` on npm)
 - [lib/edge.mjs](lib/edge.mjs): Pure Web-standard WASM API with zero `node:*` imports and automatic trap-recovery eviction (browsers, Vercel/Netlify Edge, Deno Deploy, Supabase Edge Functions, Fastly Compute)
@@ -36,6 +40,9 @@ cargo build --release
 
 # Evaluate a Forma-Pipe script, verify watertightness, export .glb/.step/.3mf/.stl/.obj/.blend, render 4-view .png, draw .svg blueprint (add --scene for multi-part assemblies)
 ./target/release/forma eval --strict --out part.glb --render preview.png --draw blueprint.svg script.forma
+
+# Run strictly offline environment diagnostics across core, Optional Addons, and external tools
+./target/release/forma doctor --json
 
 # Run stdio MCP server (4 tools: eval, inspect, tx, export)
 ./target/release/forma-mcp
@@ -75,7 +82,7 @@ cargo build --release
 
 ## Supported Runtimes & Deployment Targets
 
-- **Desktop Native Releases (GitHub Releases + `SHA256SUMS.txt`):** `Desktop Core Bundle` archives (`forma-macos-arm64.tar.gz` for macOS Apple Silicon, `forma-windows-x86_64.zip` with static CRT for Windows x64) packaging `forma` + `forma-mcp`; Linux static `musl` archives (`forma-linux-{x86_64,aarch64}-musl.tar.gz`, `forma-mcp-linux-{x86_64,aarch64}-musl.tar.gz`); plus opt-in `Optional Addon` archives (`forma-print-*`, `forma-server-*`). Intel macOS and Windows on ARM use the `WASM Distribution` (`forma-3d`) or `cargo build --release`.
+- **Desktop Native Releases (GitHub Releases + `SHA256SUMS.txt`):** `Desktop Core Bundle` archives (`forma-macos-arm64.tar.gz` for macOS Apple Silicon, `forma-windows-x86_64.zip` with static CRT for Windows x64) packaging `forma` + `forma-mcp`; Linux static `musl` archives (`forma-linux-{x86_64,aarch64}-musl.tar.gz`, `forma-mcp-linux-{x86_64,aarch64}-musl.tar.gz`); plus opt-in `Optional Addon` archives (`forma-print-*`, `forma-server-*`, and `GoooIce/forma`-exclusive `forma-cfd-*`, `forma-fea-*`). Intel macOS and Windows on ARM use the `WASM Distribution` (`forma-3d`) or `cargo build --release`.
 - **Edge & Browsers (zero `node:*` imports):** Cloudflare Workers (zero boilerplate — `workerd` condition auto-imports `forma.wasm` via `lib/workerd.mjs`), Vercel Edge / Netlify Edge / Fastly (`import wasm from "forma-3d/forma.wasm"; await exportMesh(code, "glb", { wasm })`), Deno Deploy, Supabase Edge Functions, and browsers/Web Workers (`loadForma(fetch("/forma.wasm"))`).
 - **Cloud & Serverless:** AWS Lambda (`x86_64` & `aarch64` via `forma-3d` Node runtime, static `musl` binary, or Lambda Layer with `sandbox/forma.py`), AWS ECS/Fargate/App Runner, Cloudflare Containers, Google Cloud Run, Fly.io, Azure Container Apps, Railway, Render (via `< 5 MB` `FROM scratch` `Dockerfile`).
 - **Agent VMs & Notebooks:** `boat.dev`, Modal, E2B, Daytona, Google Colab, Kaggle, Codespaces (`npx -y forma-3d` or native binary).

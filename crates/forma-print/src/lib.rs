@@ -21,8 +21,9 @@ pub use export_3mf::{
     Export3mfOptions,
 };
 pub use handoff::{
-    compute_manifest_mesh_path, paths_refer_to_same_file, HandoffPrintability, HandoffRotation,
-    PrintHandoffManifest, PRINT_HANDOFF_AXIS_Z, PRINT_HANDOFF_SCHEMA_V1, PRINT_HANDOFF_UNITS_MM,
+    compute_manifest_mesh_path, paths_refer_to_same_file, validate_handoff_target,
+    write_orient_handoff, HandoffPrintability, HandoffRotation, PrintHandoffManifest,
+    PRINT_HANDOFF_AXIS_Z, PRINT_HANDOFF_SCHEMA_V1, PRINT_HANDOFF_UNITS_MM,
 };
 pub use heatmap::{
     build_heatmap_mesh, build_heatmap_scene_mesh, merge_scene_for_heatmap, render_heatmap_png,

@@ -727,3 +727,137 @@ fn doctor_external_tool_openfoam_fallback_wm_version_and_nonfatal_warn() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn doctor_crashing_simplefoam_warns_without_failing_exit_and_usage_help_stays_ok() {
+    let dir = unique_tmp_dir("simplefoam_warn_and_usage");
+    let bin_dir = dir.join("bin");
+    let path_crash = dir.join("path_simplefoam_crash");
+    let path_lib_err = dir.join("path_simplefoam_lib_err");
+    let path_usage = dir.join("path_simplefoam_usage");
+    let path_wrapper_crash = dir.join("path_openfoam_wrapper_crash");
+    for d in [
+        &bin_dir,
+        &path_crash,
+        &path_lib_err,
+        &path_usage,
+        &path_wrapper_crash,
+    ] {
+        std::fs::create_dir_all(d).expect("create test dir");
+    }
+
+    let isolated_forma = copy_isolated_forma(&bin_dir);
+    let missing_blender = dir.join("no-blender");
+
+    // 1. Crashing `simpleFoam` (non-zero exit, no OpenFOAM banner/help, no WM_PROJECT_VERSION) -> warn, exit 0.
+    write_executable_stub(
+        &path_crash.join("simpleFoam"),
+        "#!/bin/sh\necho \"simulated simpleFoam crash\" >&2\nexit 1\n",
+    );
+    let out_crash = Command::new(&isolated_forma)
+        .args(["doctor", "--json"])
+        .env("PATH", &path_crash)
+        .env("BLENDER_BIN", &missing_blender)
+        .env_remove("WM_PROJECT_VERSION")
+        .output()
+        .expect("run doctor with crashing simpleFoam");
+    let stdout_crash = String::from_utf8_lossy(&out_crash.stdout);
+    assert_eq!(
+        out_crash.status.code(),
+        Some(0),
+        "crashing optional simpleFoam must keep exit 0: {stdout_crash}"
+    );
+    let payload_crash: Value = serde_json::from_str(&stdout_crash).expect("parse crash JSON");
+    assert_eq!(payload_crash["ok"], true);
+    let of_crash = find_entry(
+        payload_crash["external_tools"]
+            .as_array()
+            .expect("external_tools"),
+        "openfoam",
+    );
+    assert_eq!(of_crash["status"], "warn");
+    assert_eq!(of_crash["binary"], "simpleFoam");
+    assert!(of_crash["version"].is_null());
+    assert!(
+        of_crash["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("exited with status 1") && d.contains("simulated simpleFoam crash")),
+        "expected exit failure detail for crashing simpleFoam: {of_crash}"
+    );
+
+    // 2. Dynamic-linker error mentioning libOpenFOAM.so must ALSO warn (not false-positive ok).
+    write_executable_stub(
+        &path_lib_err.join("simpleFoam"),
+        "#!/bin/sh\necho \"simpleFoam: error while loading shared libraries: libOpenFOAM.so: cannot open shared object file\" >&2\nexit 127\n",
+    );
+    let out_lib = Command::new(&isolated_forma)
+        .args(["doctor", "--json"])
+        .env("PATH", &path_lib_err)
+        .env("BLENDER_BIN", &missing_blender)
+        .env_remove("WM_PROJECT_VERSION")
+        .output()
+        .expect("run doctor with missing libOpenFOAM.so");
+    assert_eq!(out_lib.status.code(), Some(0));
+    let payload_lib: Value =
+        serde_json::from_slice(&out_lib.stdout).expect("parse lib error JSON");
+    let of_lib = find_entry(
+        payload_lib["external_tools"]
+            .as_array()
+            .expect("external_tools"),
+        "openfoam",
+    );
+    assert_eq!(of_lib["status"], "warn");
+    assert!(of_lib["version"].is_null());
+
+    // 3. `simpleFoam -help` returning non-zero but printing genuine OpenFOAM usage text -> ok.
+    write_executable_stub(
+        &path_usage.join("simpleFoam"),
+        "#!/bin/sh\necho \"Usage: simpleFoam [OPTIONS]\"\necho \"  -case <dir>   specify alternative case directory\"\nexit 1\n",
+    );
+    let out_usage = Command::new(&isolated_forma)
+        .args(["doctor", "--json"])
+        .env("PATH", &path_usage)
+        .env("BLENDER_BIN", &missing_blender)
+        .env_remove("WM_PROJECT_VERSION")
+        .output()
+        .expect("run doctor with simpleFoam usage help");
+    assert_eq!(out_usage.status.code(), Some(0));
+    let payload_usage: Value =
+        serde_json::from_slice(&out_usage.stdout).expect("parse usage JSON");
+    let of_usage = find_entry(
+        payload_usage["external_tools"]
+            .as_array()
+            .expect("external_tools"),
+        "openfoam",
+    );
+    assert_eq!(of_usage["status"], "ok");
+    assert_eq!(of_usage["binary"], "simpleFoam");
+
+    // 4. Crashing `openfoam` wrapper with non-zero exit -> warn, exit 0.
+    write_executable_stub(
+        &path_wrapper_crash.join("openfoam"),
+        "#!/bin/sh\necho \"broken openfoam wrapper\" >&2\nexit 1\n",
+    );
+    let out_wrap = Command::new(&isolated_forma)
+        .args(["doctor", "--json"])
+        .env("PATH", &path_wrapper_crash)
+        .env("BLENDER_BIN", &missing_blender)
+        .env_remove("WM_PROJECT_VERSION")
+        .output()
+        .expect("run doctor with crashing openfoam wrapper");
+    assert_eq!(out_wrap.status.code(), Some(0));
+    let payload_wrap: Value =
+        serde_json::from_slice(&out_wrap.stdout).expect("parse wrapper JSON");
+    let of_wrap = find_entry(
+        payload_wrap["external_tools"]
+            .as_array()
+            .expect("external_tools"),
+        "openfoam",
+    );
+    assert_eq!(of_wrap["status"], "warn");
+    assert_eq!(of_wrap["binary"], "openfoam");
+    assert!(of_wrap["version"].is_null());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

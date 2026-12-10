@@ -9,6 +9,7 @@
 use crate::error::{FeaError, Result};
 use crate::presets::PrintAxis;
 use forma_cae::schema::LengthUnit;
+use forma_core::PolyMesh;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -19,16 +20,18 @@ pub const PRINT_HANDOFF_SCHEMA_V1: &str = "forma.print-handoff.v1";
 /// Physical coordinate unit required by `forma.print-handoff.v1`.
 pub const PRINT_HANDOFF_UNITS_MM: &str = "mm";
 
-/// Traceability summary preserved on `CaseSpec`, `FeaPipelineReport`, and `FeaInspectReport`
-/// when a case was backed by a `forma.print-handoff.v1` manifest.
+/// Traceability summary preserved on `CaseSpec`, `FeaPipelineReport`, `FeaInspectReport`,
+/// and `FeaExportReport` when a case was backed by a `forma.print-handoff.v1` manifest.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PrintHandoffInfo {
     pub schema: String,
+    #[serde(default)]
     pub manifest_path: String,
     pub mesh_path: String,
     pub units: String,
     pub print_axis: PrintAxis,
+    #[serde(default)]
     pub printer_id: String,
     pub material_id: String,
     #[serde(default)]
@@ -39,6 +42,24 @@ pub struct PrintHandoffInfo {
     pub overhang_area_pct: f64,
     #[serde(default)]
     pub floating_islands: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_mm: Option<[f64; 3]>,
+}
+
+impl PrintHandoffInfo {
+    /// Emit a single-line compact handoff traceability summary shared across pipeline,
+    /// inspect, and export reports.
+    pub fn compact_line(&self) -> String {
+        format!(
+            "handoff: printer={} mat={} axis={} printable={} overhang={:.1}% islands={}",
+            self.printer_id,
+            self.material_id,
+            self.print_axis.as_str(),
+            self.printable,
+            self.overhang_area_pct,
+            self.floating_islands
+        )
+    }
 }
 
 /// Validated handoff manifest resolution payload consumed during `CaseSpec` normalization.
@@ -63,6 +84,8 @@ struct RawPrintHandoffPrintability {
     overhang_area_pct: f64,
     #[serde(default)]
     floating_islands: usize,
+    #[serde(default)]
+    size_mm: Option<[f64; 3]>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -219,35 +242,16 @@ pub fn load_print_handoff(
         }
     };
 
-    if !resolved_mesh.is_file() {
-        return Err(FeaError::InvalidCaseSpec(format!(
-            "print_handoff referenced mesh file not found: '{}' (resolved from mesh_path='{}' in '{}')",
-            resolved_mesh.display(),
-            mesh_str,
-            manifest_path.display()
-        )));
-    }
-
-    let ext = resolved_mesh
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)
-        .unwrap_or_default();
-    if !matches!(ext.as_str(), "stl" | "obj" | "glb") {
-        return Err(FeaError::InvalidCaseSpec(format!(
-            "print_handoff mesh '{}' has unsupported format '.{ext}' for forma-fea import (supported: .stl, .obj, .glb; re-run `forma-print orient --out <file>.stl --handoff ...`)",
-            resolved_mesh.display()
-        )));
-    }
-
-    let canonical_mesh = std::fs::canonicalize(&resolved_mesh).unwrap_or(resolved_mesh);
+    let canonical_mesh =
+        validate_handoff_mesh_path(&resolved_mesh, mesh_str, Some(&manifest_path))?;
     let canonical_manifest = std::fs::canonicalize(&manifest_path).unwrap_or(manifest_path);
 
     let rotated_from_input = raw_manifest
         .rotation
         .as_ref()
         .is_some_and(|r| r.rotated_from_input);
-    let (printable, overhang_area_pct, floating_islands) = match raw_manifest.printability {
+    let (printable, overhang_area_pct, floating_islands, size_mm) = match raw_manifest.printability
+    {
         Some(p) => {
             if !p.overhang_area_pct.is_finite() {
                 return Err(FeaError::InvalidCaseSpec(format!(
@@ -255,9 +259,12 @@ pub fn load_print_handoff(
                     canonical_manifest.display()
                 )));
             }
-            (p.printable, p.overhang_area_pct, p.floating_islands)
+            if let Some(sz) = p.size_mm {
+                validate_size_mm(sz, Some(&canonical_manifest))?;
+            }
+            (p.printable, p.overhang_area_pct, p.floating_islands, p.size_mm)
         }
-        None => (false, 0.0, 0),
+        None => (false, 0.0, 0, None),
     };
 
     let info = PrintHandoffInfo {
@@ -272,6 +279,7 @@ pub fn load_print_handoff(
         printable,
         overhang_area_pct,
         floating_islands,
+        size_mm,
     };
 
     Ok(ResolvedPrintHandoff {
@@ -279,4 +287,160 @@ pub fn load_print_handoff(
         unit,
         resolved_mesh_path: canonical_mesh,
     })
+}
+
+fn validate_size_mm(size_mm: [f64; 3], manifest_path: Option<&Path>) -> Result<()> {
+    if size_mm.iter().all(|v| v.is_finite() && *v > 0.0) {
+        return Ok(());
+    }
+    match manifest_path {
+        Some(p) => Err(FeaError::InvalidCaseSpec(format!(
+            "print_handoff manifest '{}' has invalid printability.size_mm {:?} (all 3 axes must be finite and > 0)",
+            p.display(),
+            size_mm
+        ))),
+        None => Err(FeaError::InvalidCaseSpec(format!(
+            "print_handoff has invalid size_mm {size_mm:?} (all 3 axes must be finite and > 0)"
+        ))),
+    }
+}
+
+fn validate_handoff_mesh_path(
+    resolved_mesh: &Path,
+    raw_mesh_str: &str,
+    manifest_path: Option<&Path>,
+) -> Result<PathBuf> {
+    if !resolved_mesh.is_file() {
+        return match manifest_path {
+            Some(mp) => Err(FeaError::InvalidCaseSpec(format!(
+                "print_handoff referenced mesh file not found: '{}' (resolved from mesh_path='{}' in '{}')",
+                resolved_mesh.display(),
+                raw_mesh_str,
+                mp.display()
+            ))),
+            None => Err(FeaError::InvalidCaseSpec(format!(
+                "print_handoff referenced mesh file not found: '{}' (resolved from mesh_path='{}')",
+                resolved_mesh.display(),
+                raw_mesh_str
+            ))),
+        };
+    }
+
+    let ext = resolved_mesh
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if !matches!(ext.as_str(), "stl" | "obj" | "glb") {
+        return Err(FeaError::InvalidCaseSpec(format!(
+            "print_handoff mesh '{}' has unsupported format '.{ext}' for forma-fea import (supported: .stl, .obj, .glb; re-run `forma-print orient --out <file>.stl --handoff ...`)",
+            resolved_mesh.display()
+        )));
+    }
+
+    Ok(std::fs::canonicalize(resolved_mesh).unwrap_or_else(|_| resolved_mesh.to_path_buf()))
+}
+
+/// Strictly validate an inline (already-deserialized) `PrintHandoffInfo` map provided
+/// directly inside a TOML/JSON `Case Spec` (`schema`, `units`, finite metadata, mesh file
+/// existence, and supported `.stl`/`.obj`/`.glb` extension).
+pub fn validate_print_handoff_info(
+    mut info: PrintHandoffInfo,
+    base_dir: Option<&Path>,
+) -> Result<ResolvedPrintHandoff> {
+    if info.schema != PRINT_HANDOFF_SCHEMA_V1 {
+        return Err(FeaError::InvalidCaseSpec(format!(
+            "unsupported print_handoff schema '{}' (expected '{PRINT_HANDOFF_SCHEMA_V1}')",
+            info.schema
+        )));
+    }
+
+    let units_trimmed = info.units.trim();
+    let unit = if units_trimmed == PRINT_HANDOFF_UNITS_MM {
+        LengthUnit::Millimeter
+    } else {
+        return Err(FeaError::InvalidCaseSpec(format!(
+            "unsupported print_handoff units '{}' (expected '{PRINT_HANDOFF_UNITS_MM}')",
+            info.units
+        )));
+    };
+
+    if !info.overhang_area_pct.is_finite() {
+        return Err(FeaError::InvalidCaseSpec(
+            "print_handoff has non-finite overhang_area_pct".into(),
+        ));
+    }
+    if let Some(sz) = info.size_mm {
+        validate_size_mm(sz, None)?;
+    }
+
+    let mesh_str = info.mesh_path.trim();
+    if mesh_str.is_empty() {
+        return Err(FeaError::InvalidCaseSpec(
+            "print_handoff has empty 'mesh_path'".into(),
+        ));
+    }
+    let mesh_rel = Path::new(mesh_str);
+    let resolved_mesh = if mesh_rel.is_absolute() {
+        mesh_rel.to_path_buf()
+    } else if let Some(dir) = base_dir.filter(|d| !d.as_os_str().is_empty()) {
+        dir.join(mesh_rel)
+    } else if let Some(dir) = Path::new(info.manifest_path.trim())
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+    {
+        dir.join(mesh_rel)
+    } else {
+        mesh_rel.to_path_buf()
+    };
+
+    let canonical_mesh = validate_handoff_mesh_path(&resolved_mesh, mesh_str, None)?;
+    info.units = units_trimmed.to_string();
+    info.mesh_path = canonical_mesh.display().to_string();
+
+    Ok(ResolvedPrintHandoff {
+        info,
+        unit,
+        resolved_mesh_path: canonical_mesh,
+    })
+}
+
+/// Verify that a loaded oriented mesh's bounding-box dimensions (converted to `mm`) match
+/// the manifest's declared `printability.size_mm` within a combined absolute+relative tolerance
+/// (`max(0.05 mm, 2% relative)` per axis), catching 1000x metre/mm rescaling or stale/replaced
+/// STL/OBJ/GLB files before meshing or solving.
+pub fn verify_handoff_mesh_extent(
+    mesh: &PolyMesh,
+    effective_unit: LengthUnit,
+    handoff: &PrintHandoffInfo,
+) -> Result<()> {
+    let Some(expected_mm) = handoff.size_mm else {
+        return Ok(());
+    };
+    if mesh.verts.is_empty() {
+        return Ok(());
+    }
+    let aabb = mesh.aabb();
+    let sz = aabb.size();
+    let to_mm = effective_unit.meters_per_unit() * 1_000.0;
+    let actual_mm = [sz.x * to_mm, sz.y * to_mm, sz.z * to_mm];
+
+    for axis in 0..3 {
+        let exp = expected_mm[axis];
+        let act = actual_mm[axis];
+        let tol = 0.05_f64.max(0.02 * exp.abs());
+        if !act.is_finite() || (act - exp).abs() > tol {
+            return Err(FeaError::InvalidCaseSpec(format!(
+                "print_handoff mesh '{}' bounding-box extent [{:.3}, {:.3}, {:.3}] mm does not match manifest printability.size_mm [{:.3}, {:.3}, {:.3}] mm (possible unit/scale mismatch such as m vs mm, or stale/replaced mesh file; re-run `forma-print orient --out ... --handoff ...`)",
+                handoff.mesh_path,
+                actual_mm[0],
+                actual_mm[1],
+                actual_mm[2],
+                expected_mm[0],
+                expected_mm[1],
+                expected_mm[2],
+            )));
+        }
+    }
+    Ok(())
 }
