@@ -20,7 +20,7 @@ force = [0.0, 0.0, -500.0]
 ```
 
 ## Case Spec (TOML/JSON; `[geometry]`/`[material]`/`[[patches]]`/`[[load_cases]]` ok)
-- `geometry`: `Forma-Pipe` or `[geometry] script|script_file|stl_file,dialect,part`.
+- `geometry`: `Forma-Pipe`, `[geometry] script|script_file|stl_file,dialect,part`, or `print_handoff="file.json"`.
 - `unit`: `units(...)` or `"m"|"mm"|"cm"|"in"`; SI (`Pa,N,m,K,W`); `display_units="engineering"|"si"`.
 - `material`: preset, `{preset="pla_fdm",print_axis="x",yield_z=20e6}`, or `E,nu,rho,yield_xy[,yield_z,k,alpha,t_ref]`.
   - Metals: `steel_a36`,`steel_304`,`al_6061_t6`,`al_7075_t6`,`ti_6al_4v`,`brass_c360`.
