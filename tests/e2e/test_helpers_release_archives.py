@@ -111,7 +111,85 @@ import os, sys
 
 mode = os.environ.get("MOCK_FORMA_FAIL", "")
 if sys.argv[1:] == ["--version"]:
-    print("bad-server 0.4.5" if mode == "server_version" else "forma-server 0.4.5")
+    print("bad-server 0.4.6" if mode == "server_version" else "forma-server 0.4.6")
+    sys.exit(0)
+sys.exit(2)
+"""
+
+_MOCK_CFD_PY = r"""
+import json, os, sys
+
+mode = os.environ.get("MOCK_FORMA_FAIL", "")
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("bad-cfd 0.4.6" if mode == "cfd_version" else "forma-cfd 0.4.6")
+    sys.exit(0)
+if args == ["spec"]:
+    if mode == "cfd_spec":
+        print("invalid spec")
+    else:
+        print("# forma-cfd v2 Spec (SI, laminar Re<=2300)\n[bc.inlet]\nu = \"parabolic(0.015)\"")
+    sys.exit(0)
+if args == ["--mcp"]:
+    for raw in sys.stdin:
+        line = raw.strip()
+        if not line:
+            continue
+        req = json.loads(line)
+        method = req.get("method")
+        if method == "initialize":
+            name = "wrong-cfd-mcp" if mode == "cfd_mcp_name" else "forma-cfd-mcp"
+            resp = {"jsonrpc": "2.0", "id": req["id"], "result": {"serverInfo": {"name": name}}}
+        elif method == "tools/list":
+            tools = (
+                ["cfd_run"]
+                if mode == "cfd_mcp_tools"
+                else ["cfd_run", "cfd_inspect", "cfd_lint_udf", "cfd_compare"]
+            )
+            resp = {"jsonrpc": "2.0", "id": req["id"], "result": {"tools": [{"name": t} for t in tools]}}
+        else:
+            resp = {"jsonrpc": "2.0", "id": req["id"], "result": {}}
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+    sys.exit(0)
+sys.exit(2)
+"""
+
+_MOCK_FEA_PY = r"""
+import json, os, sys
+
+mode = os.environ.get("MOCK_FORMA_FAIL", "")
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("bad-fea 0.4.6" if mode == "fea_version" else "forma-fea 0.4.6")
+    sys.exit(0)
+if args == ["spec", "--presets"]:
+    if mode == "fea_spec":
+        print("invalid spec")
+    else:
+        print("# forma-fea v1 Spec\n## Solid Presets\n- al_6061_t6: ...\n- pla_fdm: ...")
+    sys.exit(0)
+if args == ["--mcp"]:
+    for raw in sys.stdin:
+        line = raw.strip()
+        if not line:
+            continue
+        req = json.loads(line)
+        method = req.get("method")
+        if method == "initialize":
+            name = "wrong-fea-mcp" if mode == "fea_mcp_name" else "forma-fea-mcp"
+            resp = {"jsonrpc": "2.0", "id": req["id"], "result": {"serverInfo": {"name": name}}}
+        elif method == "tools/list":
+            tools = (
+                ["fea_run"]
+                if mode == "fea_mcp_tools"
+                else ["fea_run", "fea_inspect", "fea_compare", "fea_lint_inp"]
+            )
+            resp = {"jsonrpc": "2.0", "id": req["id"], "result": {"tools": [{"name": t} for t in tools]}}
+        else:
+            resp = {"jsonrpc": "2.0", "id": req["id"], "result": {}}
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
     sys.exit(0)
 sys.exit(2)
 """
@@ -147,6 +225,8 @@ class VerifyReleaseArchivesTests(unittest.TestCase):
             ("forma-mcp", _MOCK_MCP_PY),
             ("forma-print", _MOCK_PRINT_PY),
             ("forma-server", _MOCK_SERVER_PY),
+            ("forma-cfd", _MOCK_CFD_PY),
+            ("forma-fea", _MOCK_FEA_PY),
         ):
             _, ext = _write_mock_executable(bin_dir, helper_dir, name, src)
         return bin_dir, ext
@@ -194,6 +274,14 @@ class VerifyReleaseArchivesTests(unittest.TestCase):
             "mcp_tools",
             "empty_profiles",
             "server_version",
+            "cfd_version",
+            "cfd_spec",
+            "cfd_mcp_name",
+            "cfd_mcp_tools",
+            "fea_version",
+            "fea_spec",
+            "fea_mcp_name",
+            "fea_mcp_tools",
         ):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as td:
                 bin_dir, ext = self._create_mock_bins(pathlib.Path(td))
@@ -208,14 +296,15 @@ class VerifyReleaseArchivesTests(unittest.TestCase):
                 )
 
     def test_fails_when_expected_binary_is_missing(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            bin_dir, ext = self._create_mock_bins(pathlib.Path(td))
-            (bin_dir / f"forma-server{ext}").unlink()
-            args = ["--bin-dir", str(bin_dir)]
-            if ext:
-                args.extend(["--exe-ext", ext])
-            proc = self._run_verifier(args)
-            self.assertNotEqual(proc.returncode, 0)
+        for missing in ("forma-server", "forma-cfd", "forma-fea"):
+            with self.subTest(missing=missing), tempfile.TemporaryDirectory() as td:
+                bin_dir, ext = self._create_mock_bins(pathlib.Path(td))
+                (bin_dir / f"{missing}{ext}").unlink()
+                args = ["--bin-dir", str(bin_dir)]
+                if ext:
+                    args.extend(["--exe-ext", ext])
+                proc = self._run_verifier(args)
+                self.assertNotEqual(proc.returncode, 0, f"expected failure when {missing} is missing")
 
     def test_verifies_linux_offline_sandbox_zip_entries_and_python_helper(self) -> None:
         with tempfile.TemporaryDirectory() as td:

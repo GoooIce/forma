@@ -56,7 +56,7 @@ test("preserves release triggers: release published, server-v* tags, and workflo
 test("implements exact ADR-0001 target matrix across Linux musl, macOS Apple Silicon only, and Windows x64 static CRT only", () => {
   const jobs = workflow.jobs;
 
-  // Reject excluded platforms anywhere in the workflow
+  // Reject excluded platforms and internal library crate forma-cae anywhere in the workflow
   assert.ok(
     !RAW_YAML.includes("x86_64-apple-darwin"),
     "ADR-0001 explicitly excludes Intel macOS (x86_64-apple-darwin)"
@@ -64,6 +64,10 @@ test("implements exact ADR-0001 target matrix across Linux musl, macOS Apple Sil
   assert.ok(
     !RAW_YAML.includes("aarch64-pc-windows-msvc"),
     "ADR-0001 explicitly excludes Windows on ARM (aarch64-pc-windows-msvc)"
+  );
+  assert.ok(
+    !RAW_YAML.includes("forma-cae"),
+    "ADR-0001 explicitly emits no standalone build target or binary archive for internal library crate forma-cae"
   );
 
   // Linux musl matrix (x86_64 + aarch64)
@@ -117,7 +121,7 @@ test("implements exact ADR-0001 target matrix across Linux musl, macOS Apple Sil
     "build-windows cargo build step must not rely on space-delimited RUSTFLAGS"
   );
 
-  // Every build job uses static-release profile, --locked, path-prefix remapping, and all 4 crates
+  // Every build job uses static-release profile, --locked, path-prefix remapping, and all 6 binary crates
   for (const [name, job] of [
     ["build-linux", linuxJob],
     ["build-macos", macosJob],
@@ -134,7 +138,14 @@ test("implements exact ADR-0001 target matrix across Linux musl, macOS Apple Sil
       envsAndRuns.includes("--remap-path-prefix="),
       `${name} must set --remap-path-prefix`
     );
-    for (const pkg of ["forma-cli", "forma-mcp", "forma-print", "forma-server"]) {
+    for (const pkg of [
+      "forma-cli",
+      "forma-mcp",
+      "forma-print",
+      "forma-server",
+      "forma-cfd",
+      "forma-fea",
+    ]) {
       assert.ok(runs.includes(`-p ${pkg}`), `${name} must build -p ${pkg}`);
     }
   }
@@ -147,7 +158,7 @@ test("packages exact ADR-0001 archive layout across Linux, macOS Desktop Core Bu
   assert.ok(!RAW_YAML.includes("forma-sandbox-macos"), "Offline Sandbox Kit must remain Linux-only");
   assert.ok(!RAW_YAML.includes("forma-sandbox-windows"), "Offline Sandbox Kit must remain Linux-only");
 
-  // Linux: 5 archives per arch (2 backwards-compat tarballs + 2 new tarballs + Linux-only sandbox zip)
+  // Linux: 7 archives per arch (2 core tarballs + 4 addon tarballs + Linux-only sandbox zip)
   const linuxRuns = stepRunsText(jobs["build-linux"]);
   const linuxUpload = (jobs["build-linux"].steps ?? []).find(
     (s) => s.uses === "actions/upload-artifact@v4"
@@ -159,6 +170,8 @@ test("packages exact ADR-0001 archive layout across Linux, macOS Desktop Core Bu
     "forma-mcp-linux-${{ matrix.arch }}-musl.tar.gz",
     "forma-print-linux-${{ matrix.arch }}-musl.tar.gz",
     "forma-server-linux-${{ matrix.arch }}-musl.tar.gz",
+    "forma-cfd-linux-${{ matrix.arch }}-musl.tar.gz",
+    "forma-fea-linux-${{ matrix.arch }}-musl.tar.gz",
     "forma-sandbox-linux-${{ matrix.arch }}.zip",
   ]) {
     assert.ok(linuxRuns.includes(archive), `build-linux must create ${archive}`);
@@ -180,6 +193,22 @@ test("packages exact ADR-0001 archive layout across Linux, macOS Desktop Core Bu
     linuxRuns,
     /tar\s+-czf\s+"forma-server-linux-\$\{\{\s*matrix\.arch\s*\}\}-musl\.tar\.gz"\s+-C\s+"\$out"\s+forma-server\b/
   );
+  assert.match(
+    linuxRuns,
+    /tar\s+-czf\s+"forma-cfd-linux-\$\{\{\s*matrix\.arch\s*\}\}-musl\.tar\.gz"\s+-C\s+"\$out"\s+forma-cfd\b/
+  );
+  assert.match(
+    linuxRuns,
+    /tar\s+-czf\s+"forma-fea-linux-\$\{\{\s*matrix\.arch\s*\}\}-musl\.tar\.gz"\s+-C\s+"\$out"\s+forma-fea\b/
+  );
+  assert.match(
+    linuxRuns,
+    /tar\s+-tzf\s+"forma-cfd-linux-\$\{\{\s*matrix\.arch\s*\}\}-musl\.tar\.gz"[^\n]*printf 'forma-cfd\\n'/
+  );
+  assert.match(
+    linuxRuns,
+    /tar\s+-tzf\s+"forma-fea-linux-\$\{\{\s*matrix\.arch\s*\}\}-musl\.tar\.gz"[^\n]*printf 'forma-fea\\n'/
+  );
   assert.ok(
     linuxRuns.includes("sandbox/forma.py") && linuxRuns.includes("SKILL.md"),
     "Linux Offline Sandbox Kit must include forma, sandbox/forma.py, and SKILL.md"
@@ -196,14 +225,16 @@ test("packages exact ADR-0001 archive layout across Linux, macOS Desktop Core Bu
     "forma-macos-arm64.tar.gz",
     "forma-print-macos-arm64.tar.gz",
     "forma-server-macos-arm64.tar.gz",
+    "forma-cfd-macos-arm64.tar.gz",
+    "forma-fea-macos-arm64.tar.gz",
   ]) {
     assert.ok(macosRuns.includes(archive), `build-macos must create ${archive}`);
     assert.ok(macosUploadPaths.includes(archive), `build-macos must upload ${archive}`);
   }
   assert.match(
     macosRuns,
-    /tar\s+-czf\s+"forma-macos-arm64\.tar\.gz"\s+-C\s+"\$out"\s+forma\s+forma-mcp\b/,
-    "macOS Desktop Core Bundle must package flat forma + forma-mcp at archive root"
+    /tar\s+-czf\s+"forma-macos-arm64\.tar\.gz"\s+-C\s+"\$out"\s+forma\s+forma-mcp\s*$/m,
+    "macOS Desktop Core Bundle must package flat forma + forma-mcp only at archive root"
   );
   assert.match(
     macosRuns,
@@ -212,6 +243,14 @@ test("packages exact ADR-0001 archive layout across Linux, macOS Desktop Core Bu
   assert.match(
     macosRuns,
     /tar\s+-czf\s+"forma-server-macos-arm64\.tar\.gz"\s+-C\s+"\$out"\s+forma-server\b/
+  );
+  assert.match(
+    macosRuns,
+    /tar\s+-czf\s+"forma-cfd-macos-arm64\.tar\.gz"\s+-C\s+"\$out"\s+forma-cfd\b/
+  );
+  assert.match(
+    macosRuns,
+    /tar\s+-czf\s+"forma-fea-macos-arm64\.tar\.gz"\s+-C\s+"\$out"\s+forma-fea\b/
   );
 
   // Windows: Desktop Core Bundle (forma.exe + forma-mcp.exe) + independent Optional Addon zips
@@ -225,14 +264,16 @@ test("packages exact ADR-0001 archive layout across Linux, macOS Desktop Core Bu
     "forma-windows-x86_64.zip",
     "forma-print-windows-x86_64.zip",
     "forma-server-windows-x86_64.zip",
+    "forma-cfd-windows-x86_64.zip",
+    "forma-fea-windows-x86_64.zip",
   ]) {
     assert.ok(windowsRuns.includes(archive), `build-windows must create ${archive}`);
     assert.ok(windowsUploadPaths.includes(archive), `build-windows must upload ${archive}`);
   }
   assert.match(
     windowsRuns,
-    /Compress-Archive[^\n]*forma\.exe[^\n]*forma-mcp\.exe[^\n]*forma-windows-x86_64\.zip/,
-    "Windows Desktop Core Bundle must package flat forma.exe + forma-mcp.exe"
+    /Compress-Archive\s+-Path\s+"\$out\/forma\.exe",\s*"\$out\/forma-mcp\.exe"\s+-DestinationPath\s+"forma-windows-x86_64\.zip"/,
+    "Windows Desktop Core Bundle must package flat forma.exe + forma-mcp.exe only"
   );
   assert.match(
     windowsRuns,
@@ -241,6 +282,14 @@ test("packages exact ADR-0001 archive layout across Linux, macOS Desktop Core Bu
   assert.match(
     windowsRuns,
     /Compress-Archive[^\n]*forma-server\.exe[^\n]*forma-server-windows-x86_64\.zip/
+  );
+  assert.match(
+    windowsRuns,
+    /Compress-Archive[^\n]*forma-cfd\.exe[^\n]*forma-cfd-windows-x86_64\.zip/
+  );
+  assert.match(
+    windowsRuns,
+    /Compress-Archive[^\n]*forma-fea\.exe[^\n]*forma-fea-windows-x86_64\.zip/
   );
 });
 
@@ -280,7 +329,24 @@ test("runs pre-upload linkage/architecture checks and extracted-archive smoke te
   assert.equal(linuxSmoke.if, "matrix.arch == 'x86_64'");
   assert.ok(linuxSmoke.run.includes("tar -xzf"), "Linux smoke must extract packaged tarballs");
   assert.ok(linuxSmoke.run.includes("ldd"), "Linux smoke must verify static linkage with ldd");
-  for (const bin of ["forma", "forma-mcp", "forma-print", "forma-server"]) {
+  for (const archive of [
+    "forma-linux-x86_64-musl.tar.gz",
+    "forma-mcp-linux-x86_64-musl.tar.gz",
+    "forma-print-linux-x86_64-musl.tar.gz",
+    "forma-server-linux-x86_64-musl.tar.gz",
+    "forma-cfd-linux-x86_64-musl.tar.gz",
+    "forma-fea-linux-x86_64-musl.tar.gz",
+  ]) {
+    assert.ok(linuxSmoke.run.includes(archive), `Linux smoke must extract ${archive}`);
+  }
+  for (const bin of [
+    "forma",
+    "forma-mcp",
+    "forma-print",
+    "forma-server",
+    "forma-cfd",
+    "forma-fea",
+  ]) {
     assert.ok(linuxSmoke.run.includes(bin), `Linux smoke must verify ${bin}`);
   }
   assert.ok(
@@ -299,12 +365,33 @@ test("runs pre-upload linkage/architecture checks and extracted-archive smoke te
   assert.ok(macosSmoke.run.includes("file ") && macosSmoke.run.includes("arm64"), "macOS smoke must check arm64 Mach-O via file");
   assert.ok(macosSmoke.run.includes("otool -L"), "macOS smoke must inspect linked dylibs via otool -L");
   assert.ok(macosSmoke.run.includes("codesign"), "macOS smoke must verify ad-hoc signature via codesign");
-  assert.ok(
-    macosSmoke.run.includes("forma-macos-arm64.tar.gz") &&
-      macosSmoke.run.includes("forma-print-macos-arm64.tar.gz") &&
-      macosSmoke.run.includes("forma-server-macos-arm64.tar.gz"),
-    "macOS smoke must extract all three macOS archives"
+  for (const archive of [
+    "forma-macos-arm64.tar.gz",
+    "forma-print-macos-arm64.tar.gz",
+    "forma-server-macos-arm64.tar.gz",
+    "forma-cfd-macos-arm64.tar.gz",
+    "forma-fea-macos-arm64.tar.gz",
+  ]) {
+    assert.ok(macosSmoke.run.includes(archive), `macOS smoke must check and extract ${archive}`);
+  }
+  assert.match(
+    macosSmoke.run,
+    /tar\s+-tzf\s+forma-cfd-macos-arm64\.tar\.gz[^\n]*printf 'forma-cfd\\n'/
   );
+  assert.match(
+    macosSmoke.run,
+    /tar\s+-tzf\s+forma-fea-macos-arm64\.tar\.gz[^\n]*printf 'forma-fea\\n'/
+  );
+  for (const bin of [
+    "forma",
+    "forma-mcp",
+    "forma-print",
+    "forma-server",
+    "forma-cfd",
+    "forma-fea",
+  ]) {
+    assert.ok(macosSmoke.run.includes(bin), `macOS smoke must verify ${bin}`);
+  }
   assertSharedVerifierInvoked(macosSmoke.run, "build-macos");
 
   // Windows x64: Expand-Archive + PE import check rejecting VCRUNTIME140.dll & MSVCP140.dll + shared smoke verifier
@@ -313,12 +400,33 @@ test("runs pre-upload linkage/architecture checks and extracted-archive smoke te
     (s) => typeof s.run === "string" && s.run.includes("VCRUNTIME140.dll")
   );
   assert.ok(windowsSmoke.run.includes("Expand-Archive"), "Windows smoke must extract packaged zip archives");
-  assert.ok(
-    windowsSmoke.run.includes("forma-windows-x86_64.zip") &&
-      windowsSmoke.run.includes("forma-print-windows-x86_64.zip") &&
-      windowsSmoke.run.includes("forma-server-windows-x86_64.zip"),
-    "Windows smoke must extract all three Windows zip archives"
+  for (const archive of [
+    "forma-windows-x86_64.zip",
+    "forma-print-windows-x86_64.zip",
+    "forma-server-windows-x86_64.zip",
+    "forma-cfd-windows-x86_64.zip",
+    "forma-fea-windows-x86_64.zip",
+  ]) {
+    assert.ok(windowsSmoke.run.includes(archive), `Windows smoke must check and extract ${archive}`);
+  }
+  assert.match(
+    windowsSmoke.run,
+    /Assert-ZipEntries\s+"forma-cfd-windows-x86_64\.zip"\s+@\("forma-cfd\.exe"\)/
   );
+  assert.match(
+    windowsSmoke.run,
+    /Assert-ZipEntries\s+"forma-fea-windows-x86_64\.zip"\s+@\("forma-fea\.exe"\)/
+  );
+  for (const exe of [
+    "forma.exe",
+    "forma-mcp.exe",
+    "forma-print.exe",
+    "forma-server.exe",
+    "forma-cfd.exe",
+    "forma-fea.exe",
+  ]) {
+    assert.ok(windowsSmoke.run.includes(exe), `Windows smoke must verify PE imports for ${exe}`);
+  }
   assert.ok(
     windowsSmoke.run.includes("VCRUNTIME140.dll") && windowsSmoke.run.includes("MSVCP140.dll"),
     "Windows smoke must explicitly assert absence of VCRUNTIME140.dll and MSVCP140.dll imports"
@@ -330,8 +438,16 @@ test("runs pre-upload linkage/architecture checks and extracted-archive smoke te
   assertSharedVerifierInvoked(windowsSmoke.run, "build-windows");
 });
 
-test("aggregates all 16 archives in a single publish-release job, generates & verifies sorted SHA256SUMS.txt, and publishes atomically", () => {
+test("aggregates all 24 archives in a single publish-release job, generates & verifies sorted SHA256SUMS.txt, and publishes atomically", () => {
   const EXPECTED_ARCHIVES = [
+    "forma-cfd-linux-aarch64-musl.tar.gz",
+    "forma-cfd-linux-x86_64-musl.tar.gz",
+    "forma-cfd-macos-arm64.tar.gz",
+    "forma-cfd-windows-x86_64.zip",
+    "forma-fea-linux-aarch64-musl.tar.gz",
+    "forma-fea-linux-x86_64-musl.tar.gz",
+    "forma-fea-macos-arm64.tar.gz",
+    "forma-fea-windows-x86_64.zip",
     "forma-linux-aarch64-musl.tar.gz",
     "forma-linux-x86_64-musl.tar.gz",
     "forma-macos-arm64.tar.gz",
@@ -349,6 +465,7 @@ test("aggregates all 16 archives in a single publish-release job, generates & ve
     "forma-server-windows-x86_64.zip",
     "forma-windows-x86_64.zip",
   ];
+  assert.equal(EXPECTED_ARCHIVES.length, 24);
   assert.deepEqual(
     [...EXPECTED_ARCHIVES],
     [...EXPECTED_ARCHIVES].sort(),
