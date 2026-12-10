@@ -20,7 +20,7 @@ pub fn tools_list_json() -> Value {
     json!([
         {
             "name": "print_check",
-            "description": "Audit 3D printability (9 DFM checks) on .forma/.stl/.obj/.glb or Forma-Pipe script; optional heatmap PNG.",
+            "description": "Audit 3D printability (10 DFM checks) on .forma/.stl/.obj/.glb or Forma-Pipe script; optional heatmap PNG.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

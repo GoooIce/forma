@@ -36,15 +36,17 @@ jobs:
         env:
           RUSTFLAGS: "--remap-path-prefix=/home/runner=/home -C target-feature=+crt-static ${{ matrix.extra_rustflags }}"
         run: |
-          cargo build --locked --profile static-release --target ${{ matrix.target }} -p forma-cli -p forma-mcp -p forma-print -p forma-server
+          cargo build --locked --profile static-release --target ${{ matrix.target }} -p forma-cli -p forma-mcp -p forma-print -p forma-server -p forma-cfd -p forma-fea
           out="target/${{ matrix.target }}/static-release"
-          ls -lh "$out/forma" "$out/forma-mcp" "$out/forma-print" "$out/forma-server"
-          file "$out/forma" "$out/forma-mcp" "$out/forma-print" "$out/forma-server"
+          ls -lh "$out/forma" "$out/forma-mcp" "$out/forma-print" "$out/forma-server" "$out/forma-cfd" "$out/forma-fea"
+          file "$out/forma" "$out/forma-mcp" "$out/forma-print" "$out/forma-server" "$out/forma-cfd" "$out/forma-fea"
 
           tar -czf "forma-linux-${{ matrix.arch }}-musl.tar.gz" -C "$out" forma
           tar -czf "forma-mcp-linux-${{ matrix.arch }}-musl.tar.gz" -C "$out" forma-mcp
           tar -czf "forma-print-linux-${{ matrix.arch }}-musl.tar.gz" -C "$out" forma-print
           tar -czf "forma-server-linux-${{ matrix.arch }}-musl.tar.gz" -C "$out" forma-server
+          tar -czf "forma-cfd-linux-${{ matrix.arch }}-musl.tar.gz" -C "$out" forma-cfd
+          tar -czf "forma-fea-linux-${{ matrix.arch }}-musl.tar.gz" -C "$out" forma-fea
 
           # Linux-only Offline Sandbox Kit (ChatGPT VM, AWS Lambda Python, air-gapped containers)
           rm -rf dist/sandbox
@@ -59,6 +61,8 @@ jobs:
           tar -tzf "forma-mcp-linux-${{ matrix.arch }}-musl.tar.gz" | LC_ALL=C sort | diff -u - <(printf 'forma-mcp\n')
           tar -tzf "forma-print-linux-${{ matrix.arch }}-musl.tar.gz" | LC_ALL=C sort | diff -u - <(printf 'forma-print\n')
           tar -tzf "forma-server-linux-${{ matrix.arch }}-musl.tar.gz" | LC_ALL=C sort | diff -u - <(printf 'forma-server\n')
+          tar -tzf "forma-cfd-linux-${{ matrix.arch }}-musl.tar.gz" | LC_ALL=C sort | diff -u - <(printf 'forma-cfd\n')
+          tar -tzf "forma-fea-linux-${{ matrix.arch }}-musl.tar.gz" | LC_ALL=C sort | diff -u - <(printf 'forma-fea\n')
 
       - name: Smoke test x86_64 packaged Linux archives & Offline Sandbox Kit
         if: matrix.arch == 'x86_64'
@@ -70,8 +74,10 @@ jobs:
           tar -xzf forma-mcp-linux-x86_64-musl.tar.gz -C "$smoke_dir"
           tar -xzf forma-print-linux-x86_64-musl.tar.gz -C "$smoke_dir"
           tar -xzf forma-server-linux-x86_64-musl.tar.gz -C "$smoke_dir"
+          tar -xzf forma-cfd-linux-x86_64-musl.tar.gz -C "$smoke_dir"
+          tar -xzf forma-fea-linux-x86_64-musl.tar.gz -C "$smoke_dir"
 
-          for bin in forma forma-mcp forma-print forma-server; do
+          for bin in forma forma-mcp forma-print forma-server forma-cfd forma-fea; do
             ldd_out=$(ldd "$smoke_dir/$bin" 2>&1 || true)
             printf '%s: %s\n' "$bin" "$ldd_out"
             printf '%s\n' "$ldd_out" | grep -qiE "not a dynamic executable|statically linked"
@@ -92,6 +98,8 @@ jobs:
             forma-mcp-linux-${{ matrix.arch }}-musl.tar.gz
             forma-print-linux-${{ matrix.arch }}-musl.tar.gz
             forma-server-linux-${{ matrix.arch }}-musl.tar.gz
+            forma-cfd-linux-${{ matrix.arch }}-musl.tar.gz
+            forma-fea-linux-${{ matrix.arch }}-musl.tar.gz
             forma-sandbox-linux-${{ matrix.arch }}.zip
 
   build-macos:
@@ -107,15 +115,17 @@ jobs:
           RUSTFLAGS: "--remap-path-prefix=/Users/runner=/Users/user"
         run: |
           test "$(uname -m)" = "arm64"
-          cargo build --locked --profile static-release --target aarch64-apple-darwin -p forma-cli -p forma-mcp -p forma-print -p forma-server
+          cargo build --locked --profile static-release --target aarch64-apple-darwin -p forma-cli -p forma-mcp -p forma-print -p forma-server -p forma-cfd -p forma-fea
           out="target/aarch64-apple-darwin/static-release"
-          ls -lh "$out/forma" "$out/forma-mcp" "$out/forma-print" "$out/forma-server"
-          file "$out/forma" "$out/forma-mcp" "$out/forma-print" "$out/forma-server"
+          ls -lh "$out/forma" "$out/forma-mcp" "$out/forma-print" "$out/forma-server" "$out/forma-cfd" "$out/forma-fea"
+          file "$out/forma" "$out/forma-mcp" "$out/forma-print" "$out/forma-server" "$out/forma-cfd" "$out/forma-fea"
 
           # Desktop Core Bundle (forma + forma-mcp) and separate Optional Addon archives
           COPYFILE_DISABLE=1 tar -czf "forma-macos-arm64.tar.gz" -C "$out" forma forma-mcp
           COPYFILE_DISABLE=1 tar -czf "forma-print-macos-arm64.tar.gz" -C "$out" forma-print
           COPYFILE_DISABLE=1 tar -czf "forma-server-macos-arm64.tar.gz" -C "$out" forma-server
+          COPYFILE_DISABLE=1 tar -czf "forma-cfd-macos-arm64.tar.gz" -C "$out" forma-cfd
+          COPYFILE_DISABLE=1 tar -czf "forma-fea-macos-arm64.tar.gz" -C "$out" forma-fea
 
       - name: Smoke test macOS arm64 packaged archives, linkage & ad-hoc signature
         run: |
@@ -125,12 +135,16 @@ jobs:
           tar -tzf forma-macos-arm64.tar.gz | LC_ALL=C sort | diff -u - <(printf 'forma\nforma-mcp\n')
           tar -tzf forma-print-macos-arm64.tar.gz | LC_ALL=C sort | diff -u - <(printf 'forma-print\n')
           tar -tzf forma-server-macos-arm64.tar.gz | LC_ALL=C sort | diff -u - <(printf 'forma-server\n')
+          tar -tzf forma-cfd-macos-arm64.tar.gz | LC_ALL=C sort | diff -u - <(printf 'forma-cfd\n')
+          tar -tzf forma-fea-macos-arm64.tar.gz | LC_ALL=C sort | diff -u - <(printf 'forma-fea\n')
 
           tar -xzf forma-macos-arm64.tar.gz -C "$smoke_dir"
           tar -xzf forma-print-macos-arm64.tar.gz -C "$smoke_dir"
           tar -xzf forma-server-macos-arm64.tar.gz -C "$smoke_dir"
+          tar -xzf forma-cfd-macos-arm64.tar.gz -C "$smoke_dir"
+          tar -xzf forma-fea-macos-arm64.tar.gz -C "$smoke_dir"
 
-          for bin in forma forma-mcp forma-print forma-server; do
+          for bin in forma forma-mcp forma-print forma-server forma-cfd forma-fea; do
             p="$smoke_dir/$bin"
             file_out=$(file "$p")
             printf '%s\n' "$file_out"
@@ -162,6 +176,8 @@ jobs:
             forma-macos-arm64.tar.gz
             forma-print-macos-arm64.tar.gz
             forma-server-macos-arm64.tar.gz
+            forma-cfd-macos-arm64.tar.gz
+            forma-fea-macos-arm64.tar.gz
 
   build-windows:
     runs-on: windows-latest
@@ -186,14 +202,16 @@ jobs:
           )
           $env:CARGO_ENCODED_RUSTFLAGS = $rustflags -join ([char]0x1f)
           Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
-          cargo build --locked --profile static-release --target x86_64-pc-windows-msvc -p forma-cli -p forma-mcp -p forma-print -p forma-server
+          cargo build --locked --profile static-release --target x86_64-pc-windows-msvc -p forma-cli -p forma-mcp -p forma-print -p forma-server -p forma-cfd -p forma-fea
           $out = "target/x86_64-pc-windows-msvc/static-release"
-          Get-Item "$out/forma.exe", "$out/forma-mcp.exe", "$out/forma-print.exe", "$out/forma-server.exe" | Format-Table Name, Length
+          Get-Item "$out/forma.exe", "$out/forma-mcp.exe", "$out/forma-print.exe", "$out/forma-server.exe", "$out/forma-cfd.exe", "$out/forma-fea.exe" | Format-Table Name, Length
 
           # Desktop Core Bundle (forma.exe + forma-mcp.exe) and separate Optional Addon archives
           Compress-Archive -Path "$out/forma.exe", "$out/forma-mcp.exe" -DestinationPath "forma-windows-x86_64.zip" -Force
           Compress-Archive -Path "$out/forma-print.exe" -DestinationPath "forma-print-windows-x86_64.zip" -Force
           Compress-Archive -Path "$out/forma-server.exe" -DestinationPath "forma-server-windows-x86_64.zip" -Force
+          Compress-Archive -Path "$out/forma-cfd.exe" -DestinationPath "forma-cfd-windows-x86_64.zip" -Force
+          Compress-Archive -Path "$out/forma-fea.exe" -DestinationPath "forma-fea-windows-x86_64.zip" -Force
 
       - name: Smoke test Windows x64 packaged archives & static CRT PE imports
         run: |
@@ -306,6 +324,8 @@ jobs:
           Assert-ZipEntries "forma-windows-x86_64.zip" @("forma.exe", "forma-mcp.exe")
           Assert-ZipEntries "forma-print-windows-x86_64.zip" @("forma-print.exe")
           Assert-ZipEntries "forma-server-windows-x86_64.zip" @("forma-server.exe")
+          Assert-ZipEntries "forma-cfd-windows-x86_64.zip" @("forma-cfd.exe")
+          Assert-ZipEntries "forma-fea-windows-x86_64.zip" @("forma-fea.exe")
 
           $smokeDir = Join-Path $env:RUNNER_TEMP "forma-windows-smoke"
           if (Test-Path $smokeDir) { Remove-Item -Recurse -Force $smokeDir }
@@ -315,8 +335,10 @@ jobs:
             Expand-Archive -Path "forma-windows-x86_64.zip" -DestinationPath $smokeDir -Force
             Expand-Archive -Path "forma-print-windows-x86_64.zip" -DestinationPath $smokeDir -Force
             Expand-Archive -Path "forma-server-windows-x86_64.zip" -DestinationPath $smokeDir -Force
+            Expand-Archive -Path "forma-cfd-windows-x86_64.zip" -DestinationPath $smokeDir -Force
+            Expand-Archive -Path "forma-fea-windows-x86_64.zip" -DestinationPath $smokeDir -Force
 
-            foreach ($exe in @("forma.exe", "forma-mcp.exe", "forma-print.exe", "forma-server.exe")) {
+            foreach ($exe in @("forma.exe", "forma-mcp.exe", "forma-print.exe", "forma-server.exe", "forma-cfd.exe", "forma-fea.exe")) {
               Assert-Pe64StaticCrt (Join-Path $smokeDir $exe)
             }
 
@@ -334,6 +356,8 @@ jobs:
             forma-windows-x86_64.zip
             forma-print-windows-x86_64.zip
             forma-server-windows-x86_64.zip
+            forma-cfd-windows-x86_64.zip
+            forma-fea-windows-x86_64.zip
 
   publish-release:
     runs-on: ubuntu-latest
@@ -354,6 +378,14 @@ jobs:
             cd dist
             export LC_ALL=C
             expected=(
+              forma-cfd-linux-aarch64-musl.tar.gz
+              forma-cfd-linux-x86_64-musl.tar.gz
+              forma-cfd-macos-arm64.tar.gz
+              forma-cfd-windows-x86_64.zip
+              forma-fea-linux-aarch64-musl.tar.gz
+              forma-fea-linux-x86_64-musl.tar.gz
+              forma-fea-macos-arm64.tar.gz
+              forma-fea-windows-x86_64.zip
               forma-linux-aarch64-musl.tar.gz
               forma-linux-x86_64-musl.tar.gz
               forma-macos-arm64.tar.gz

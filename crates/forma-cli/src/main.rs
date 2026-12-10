@@ -6,7 +6,10 @@
 //!   forma draw [--scene] [--no-fs] [--allow-import-dir DIR] --out blueprint.svg [file|-]
 //!   forma inspect [--unit m|cm|mm|um|in|ft] [--yup|--no-yup] [--json] <file.(glb|obj|stl)>
 //!   forma spec [--dialect pipe|compact] [--topic TOPIC] [--gbnf]
+//!   forma doctor [--json]
 //!   forma version | --version | -V
+
+mod doctor;
 
 use forma_core::{LintOptions, MeshInvariants, Scene, Unit};
 use forma_lang::{
@@ -30,6 +33,7 @@ fn print_help() {
            forma draw [--scene] [--no-fs] [--allow-import-dir DIR] --out blueprint.svg [file|-]\n\
            forma inspect [--unit m|cm|mm|um|in|ft] [--yup|--no-yup] [--json] <file.(glb|obj|stl)>\n\
            forma spec [--dialect pipe|compact] [--topic deform|curves|uv|remesh|scene] [--gbnf]\n\
+           forma doctor [--json]\n\
            forma version | --version | -V\n\
            forma --help\n\
          \n\
@@ -49,10 +53,11 @@ fn print_help() {
          EXAMPLES:\n\
            forma eval --scene --out scene.glb --render preview.png scene.forma\n\
            forma spec --topic deform     # also: curves, uv, remesh, scene\n\
+           forma doctor --json\n\
          \n\
          EXIT CODES:\n\
            0  Success\n\
-           1  Script, I/O, or export error\n\
+           1  Script, I/O, export, or doctor diagnostic error\n\
            2  Invalid CLI usage or flag\n\
            3  Strict manifold/invariant check failed"
     );
@@ -121,6 +126,7 @@ fn main() {
             println!("forma {VERSION}");
             return;
         }
+        "doctor" => doctor::run(&args[1..], VERSION),
         "spec" => {
             let mut dialect = Dialect::Pipe;
             let mut gbnf = false;
