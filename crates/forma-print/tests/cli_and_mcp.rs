@@ -1514,3 +1514,305 @@ fn print_step_keeps_cavities_and_disjoint_solids() {
         assert_eq!(step.matches("=ORIENTED_CLOSED_SHELL(").count(), hollow);
     }
 }
+
+#[test]
+fn test_cli_and_mcp_self_intersection_audit_and_heatmap() {
+    let dir = TempDirGuard::new("cli_mcp_self_ix");
+
+    // 1. Clean watertight manifold box (30x30x20 mm, z0=0)
+    let mut clean_box = make_box(30.0, 30.0, 20.0, 1);
+    clean_box.translate(Vec3::new(0.0, 0.0, 10.0));
+    let clean_stl = dir.join("clean_box.stl");
+    std::fs::write(
+        &clean_stl,
+        export_mesh_bytes(&clean_box, "stl").expect("export clean stl"),
+    )
+    .expect("write clean stl");
+
+    // 2. Watertight self-intersecting two-shell assembly (two overlapping 20x20x20 mm boxes)
+    let mut self_ix = make_box(20.0, 20.0, 20.0, 1);
+    self_ix.translate(Vec3::new(0.0, 0.0, 10.0));
+    let mut shell_b = make_box(20.0, 20.0, 20.0, 1);
+    shell_b.translate(Vec3::new(10.0, 4.0, 10.0));
+    self_ix.append_mesh(&shell_b);
+    let self_ix_stl = dir.join("self_intersect.stl");
+    std::fs::write(
+        &self_ix_stl,
+        export_mesh_bytes(&self_ix, "stl").expect("export self_ix stl"),
+    )
+    .expect("write self_ix stl");
+
+    // 3. Multi-part colliding scene (each part clean individually; inter-part clearance fails)
+    let collide_forma = dir.join("collide_scene.forma");
+    std::fs::write(
+        &collide_forma,
+        "a = box(0.02, 0.02, 0.02, z0=0)\nb = box(0.02, 0.02, 0.02, at=(0.01, 0, 0), z0=0)\n",
+    )
+    .expect("write collide_scene.forma");
+
+    // --- CLI: clean manifold part ---
+    let clean_human = run_cli(
+        &[
+            "check",
+            clean_stl.to_str().expect("clean stl path"),
+            "--unit",
+            "mm",
+            "--printer",
+            "bambu_x1c",
+            "--material",
+            "PLA",
+        ],
+        None,
+    );
+    assert_eq!(clean_human.status.code(), Some(0));
+    let clean_human_stdout = String::from_utf8_lossy(&clean_human.stdout);
+    assert!(clean_human_stdout.contains("PASS"), "{clean_human_stdout}");
+    assert!(
+        clean_human_stdout.contains("check self_intersections: pass"),
+        "{clean_human_stdout}"
+    );
+
+    let clean_hm = dir.join("clean_hm.png");
+    let clean_json_out = run_cli(
+        &[
+            "check",
+            clean_stl.to_str().expect("clean stl path"),
+            "--unit",
+            "mm",
+            "--printer",
+            "bambu_x1c",
+            "--material",
+            "PLA",
+            "--heatmap",
+            clean_hm.to_str().expect("clean hm path"),
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(clean_json_out.status.code(), Some(0));
+    let clean_json: Value =
+        serde_json::from_slice(&clean_json_out.stdout).expect("parse clean check json");
+    assert_eq!(clean_json["printable"], json!(true));
+    assert_eq!(clean_json["checks"]["watertight"], json!("pass"));
+    assert_eq!(clean_json["checks"]["self_intersections"], json!("pass"));
+    assert_eq!(
+        clean_json["checks"].as_object().expect("checks map").len(),
+        10
+    );
+    let clean_hm_bytes = std::fs::read(&clean_hm).expect("read clean heatmap");
+    assert_png_valid(&clean_hm_bytes);
+
+    // --- CLI: watertight self-intersecting assembly (human + JSON + heatmap + exit 3) ---
+    let bad_human = run_cli(
+        &[
+            "check",
+            self_ix_stl.to_str().expect("self_ix stl path"),
+            "--unit",
+            "mm",
+            "--printer",
+            "bambu_x1c",
+            "--material",
+            "PLA",
+        ],
+        None,
+    );
+    assert_eq!(bad_human.status.code(), Some(3));
+    let bad_human_stdout = String::from_utf8_lossy(&bad_human.stdout);
+    assert!(bad_human_stdout.contains("FAIL"), "{bad_human_stdout}");
+    assert!(
+        bad_human_stdout.contains("check watertight: pass"),
+        "{bad_human_stdout}"
+    );
+    assert!(
+        bad_human_stdout.contains("check self_intersections: fail"),
+        "{bad_human_stdout}"
+    );
+    assert!(
+        bad_human_stdout.contains("[Critical] self_intersections:"),
+        "{bad_human_stdout}"
+    );
+
+    let bad_hm = dir.join("self_ix_hm.png");
+    let bad_json_out = run_cli(
+        &[
+            "check",
+            self_ix_stl.to_str().expect("self_ix stl path"),
+            "--unit",
+            "mm",
+            "--printer",
+            "bambu_x1c",
+            "--material",
+            "PLA",
+            "--heatmap",
+            bad_hm.to_str().expect("bad hm path"),
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(bad_json_out.status.code(), Some(3));
+    let bad_json: Value =
+        serde_json::from_slice(&bad_json_out.stdout).expect("parse self_ix check json");
+    assert_eq!(bad_json["printable"], json!(false));
+    assert_eq!(bad_json["checks"]["watertight"], json!("pass"));
+    assert_eq!(bad_json["checks"]["self_intersections"], json!("fail"));
+    let bad_issues = bad_json["issues"].as_array().expect("issues array");
+    let si_issue = bad_issues
+        .iter()
+        .find(|iss| iss["check"] == json!("self_intersections"))
+        .expect("self_intersections issue in CLI JSON");
+    assert_eq!(si_issue["severity"], json!("Critical"));
+    assert_eq!(
+        si_issue["location_mm"]
+            .as_array()
+            .expect("location_mm array")
+            .len(),
+        3
+    );
+    assert!(
+        !si_issue["affected_faces"]
+            .as_array()
+            .expect("affected_faces array")
+            .is_empty()
+    );
+    let bad_hm_bytes = std::fs::read(&bad_hm).expect("read self_ix heatmap");
+    assert_png_valid(&bad_hm_bytes);
+    assert_ne!(bad_hm_bytes, clean_hm_bytes);
+
+    // --- CLI: multi-part colliding scene isolates clearance from self_intersections ---
+    let collide_out = run_cli(
+        &[
+            "check",
+            collide_forma.to_str().expect("collide forma path"),
+            "--printer",
+            "bambu_x1c",
+            "--material",
+            "PLA",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(collide_out.status.code(), Some(3));
+    let collide_json: Value =
+        serde_json::from_slice(&collide_out.stdout).expect("parse collide json");
+    assert_eq!(collide_json["printable"], json!(false));
+    assert_eq!(collide_json["checks"]["clearance"], json!("fail"));
+    assert_eq!(collide_json["checks"]["self_intersections"], json!("pass"));
+
+    // --- MCP: tools/list + print_check clean vs self-intersecting with heatmap_out ---
+    let mut child = Command::new(bin_path())
+        .arg("--mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn forma-print --mcp");
+    let mut stdin = child.stdin.take().expect("mcp stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("mcp stdout"));
+
+    let mut rpc = |req: &Value| -> Value {
+        writeln!(stdin, "{req}").expect("write mcp req");
+        stdin.flush().expect("flush mcp req");
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("read mcp resp");
+        serde_json::from_str(line.trim()).expect("parse mcp resp")
+    };
+
+    let list = rpc(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}));
+    let tools = list["result"]["tools"].as_array().expect("tools array");
+    let check_tool = tools
+        .iter()
+        .find(|t| t["name"] == json!("print_check"))
+        .expect("print_check tool schema");
+    let check_desc = check_tool["description"]
+        .as_str()
+        .expect("print_check description");
+    assert!(
+        check_desc.contains("10 DFM checks"),
+        "expected '10 DFM checks' in print_check schema description, got: {check_desc}"
+    );
+    let compact_tools = serde_json::to_string(&list["result"]["tools"]).expect("compact tools");
+    assert!(
+        compact_tools.len() <= 1_600,
+        "forma-print MCP tools schema grew beyond concise budget: {} bytes",
+        compact_tools.len()
+    );
+
+    let mcp_clean = rpc(&json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "print_check",
+            "arguments": {
+                "input": clean_stl.to_str().expect("clean stl path"),
+                "unit": "mm",
+                "printer": "bambu_x1c",
+                "material": "PLA"
+            }
+        }
+    }));
+    assert_eq!(mcp_clean["result"]["isError"], json!(false));
+    let mcp_clean_rep: Value = serde_json::from_str(
+        mcp_clean["result"]["content"][0]["text"]
+            .as_str()
+            .expect("mcp clean text"),
+    )
+    .expect("parse mcp clean report");
+    assert_eq!(mcp_clean_rep["printable"], json!(true));
+    assert_eq!(mcp_clean_rep["checks"]["self_intersections"], json!("pass"));
+    assert_eq!(
+        mcp_clean_rep["checks"].as_object().expect("checks map").len(),
+        10
+    );
+
+    let mcp_hm = dir.join("mcp_self_ix_hm.png");
+    let mcp_bad = rpc(&json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "print_check",
+            "arguments": {
+                "input": self_ix_stl.to_str().expect("self_ix stl path"),
+                "unit": "mm",
+                "printer": "bambu_x1c",
+                "material": "PLA",
+                "heatmap_out": mcp_hm.to_str().expect("mcp hm path")
+            }
+        }
+    }));
+    assert_eq!(mcp_bad["result"]["isError"], json!(false));
+    let mcp_bad_rep: Value = serde_json::from_str(
+        mcp_bad["result"]["content"][0]["text"]
+            .as_str()
+            .expect("mcp bad text"),
+    )
+    .expect("parse mcp bad report");
+    assert_eq!(mcp_bad_rep["printable"], json!(false));
+    assert_eq!(mcp_bad_rep["checks"]["watertight"], json!("pass"));
+    assert_eq!(mcp_bad_rep["checks"]["self_intersections"], json!("fail"));
+    let mcp_si_issue = mcp_bad_rep["issues"]
+        .as_array()
+        .expect("mcp issues")
+        .iter()
+        .find(|iss| iss["check"] == json!("self_intersections"))
+        .expect("self_intersections issue in MCP print_check");
+    assert_eq!(mcp_si_issue["severity"], json!("Critical"));
+    assert_eq!(
+        mcp_si_issue["location_mm"]
+            .as_array()
+            .expect("mcp location_mm")
+            .len(),
+        3
+    );
+    assert!(
+        !mcp_si_issue["affected_faces"]
+            .as_array()
+            .expect("mcp affected_faces")
+            .is_empty()
+    );
+    assert_png_valid(&std::fs::read(&mcp_hm).expect("read mcp heatmap"));
+
+    drop(stdin);
+    assert!(child.wait().expect("wait mcp child").success());
+}

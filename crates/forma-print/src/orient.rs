@@ -948,9 +948,9 @@ fn score_candidate(
 /// Search candidate orientations and return the bed-aligned mesh, final DFM report,
 /// and ranked candidate telemetry.
 ///
-/// Scores candidates using `DfmOptions { skip_wall_thickness: true, ..options }`
-/// (since wall thickness is rotation-invariant), then runs a full `audit_mesh`
-/// honoring `options.skip_wall_thickness` on the winning orientation.
+/// Scores candidates using `DfmOptions { skip_wall_thickness: true, skip_self_intersections: true, ..options }`
+/// (since wall thickness and self-intersections are rotation-invariant), then runs a full
+/// `audit_mesh` honoring `options` on the winning orientation.
 pub fn auto_orient(
     mesh: &PolyMesh,
     printer: &PrinterProfile,
@@ -963,6 +963,7 @@ pub fn auto_orient(
     let dirs = generate_down_directions(mesh);
     let mut fast_opts = options.clone();
     fast_opts.skip_wall_thickness = true;
+    fast_opts.skip_self_intersections = true;
 
     let mut candidates = Vec::with_capacity(dirs.len() + 8);
     let mut best_cand: Option<OrientCandidate> = None;
@@ -1342,6 +1343,44 @@ mod tests {
         let res = auto_orient(&thin, printer, mat, &DfmOptions::default()).unwrap();
         assert_eq!(
             res.report.checks.get("wall_thickness"),
+            Some(&DfmCheckStatus::Fail)
+        );
+        assert!(!res.report.printable);
+    }
+
+    #[test]
+    fn test_orient_skips_self_intersections_in_scoring_and_runs_in_final_audit() {
+        let printer = get_printer("bambu_p1s").expect("bambu_p1s profile");
+        let mat = get_material("PLA").expect("PLA material");
+
+        // Clean box passes self_intersections on final winning orientation
+        let mut clean = make_box(30.0, 30.0, 20.0, 1);
+        clean.translate(Vec3::new(0.0, 0.0, 10.0));
+        let clean_res = auto_orient(&clean, printer, mat, &DfmOptions::default())
+            .expect("orient clean box");
+        assert!(clean_res.report.printable);
+        assert_eq!(
+            clean_res.report.checks.get("self_intersections"),
+            Some(&DfmCheckStatus::Pass)
+        );
+
+        // Two interpenetrating watertight boxes: otherwise printable (flat, thick, fits bed).
+        // Candidate scoring skips rotation-invariant self_intersections (printable_fast=true),
+        // then final audit runs self_intersections once on the winning orientation (Fail).
+        let mut self_ix = make_box(20.0, 20.0, 20.0, 1);
+        self_ix.translate(Vec3::new(0.0, 0.0, 10.0));
+        let mut other = make_box(20.0, 20.0, 20.0, 1);
+        other.translate(Vec3::new(10.0, 4.0, 10.0));
+        self_ix.append_mesh(&other);
+
+        let res = auto_orient(&self_ix, printer, mat, &DfmOptions::default())
+            .expect("orient self-intersecting mesh");
+        assert!(
+            res.best.printable_fast,
+            "candidate scoring must skip rotation-invariant self_intersections"
+        );
+        assert_eq!(
+            res.report.checks.get("self_intersections"),
             Some(&DfmCheckStatus::Fail)
         );
         assert!(!res.report.printable);

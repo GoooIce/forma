@@ -296,12 +296,21 @@ impl LoadedInput {
             }
             LoadedGeometry::Scene(s) => {
                 let merged = merge_scene_for_heatmap(s);
-                let mut res = auto_orient(&merged, printer, material, opts)?;
+                let multi_node = s.placed_nodes().nth(1).is_some();
+                let orient_opts = if multi_node {
+                    DfmOptions {
+                        skip_self_intersections: true,
+                        ..opts.clone()
+                    }
+                } else {
+                    opts.clone()
+                };
+                let mut res = auto_orient(&merged, printer, material, &orient_opts)?;
                 let shift = compute_orient_shift(&merged, &res.best.rotation_matrix, printer, opts);
                 let oriented_scene = s.map_world_vertices(|point| {
                     apply_mat3(&res.best.rotation_matrix, point) + shift
                 });
-                if oriented_scene.part_names().len() >= 2 {
+                if multi_node {
                     res.report = audit_scene(&oriented_scene, printer, material, opts);
                 }
                 let oriented = LoadedInput {

@@ -382,4 +382,37 @@ mod tests {
         let (w, h, _, _) = parse_png_ihdr(&png);
         assert_eq!((w, h), (256, 256));
     }
+
+    #[test]
+    fn test_self_intersection_heatmap_highlights_red_and_preserves_clean_faces() {
+        let mut two = make_box(20.0, 20.0, 20.0, 1);
+        two.translate(Vec3::new(0.0, 0.0, 10.0));
+        let mut other = make_box(20.0, 20.0, 20.0, 1);
+        other.translate(Vec3::new(10.0, 4.0, 10.0));
+        two.append_mesh(&other);
+
+        let printer = get_printer("bambu_p1s").expect("bambu_p1s profile");
+        let mat = get_material("PLA").expect("PLA material");
+        let report = audit_mesh(&two, printer, mat, &DfmOptions::default());
+        assert!(!report.printable);
+        assert_eq!(
+            report.checks.get("self_intersections").copied(),
+            Some(crate::dfm::DfmCheckStatus::Fail)
+        );
+
+        let png = render_report_heatmap_png(&two, &report, 256).expect("render self_ix heatmap");
+        let (_, _, pixels) = decode_png_rgb_pixels(&png);
+        assert!(
+            pixels
+                .iter()
+                .any(|&[r, g, b]| r > g.saturating_add(40) && r > b.saturating_add(40)),
+            "expected red-dominant Critical pixels on self-intersecting faces"
+        );
+        assert!(
+            pixels
+                .iter()
+                .any(|&[r, g, b]| g > r.saturating_add(15) && g > b.saturating_add(15)),
+            "expected green-dominant Ok pixels on non-intersecting outer faces"
+        );
+    }
 }
