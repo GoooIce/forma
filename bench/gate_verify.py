@@ -5,7 +5,7 @@ Independently verifies:
   2. Topological & downstream validity (watertight, 0 non-manifold edges, outward normals,
      20-layer planar sliceability check, warning-free stock Blender 5.3 import of .glb/.obj/.stl/.blend)
   3. Latency & footprint proof (<50 ms typical script eval + export, binary size, RSS)
-  4. MCP stdio JSON-RPC 2.0 end-to-end test + strict <800-token schema budget check
+  4. MCP stdio JSON-RPC 2.0 end-to-end test + strict <=1,000 o200k-token schema budget check (ADR-0006)
   5. Multi-model Pareto frontier summary (bpy vs Forma-Pipe vs Forma-DSL)
 """
 from __future__ import annotations
@@ -135,8 +135,8 @@ def verify_mcp_end_to_end() -> Dict[str, Any]:
         r = subprocess.run([str(MCP_BIN)], input=inp, capture_output=True, text=True, check=True)
         resps = [json.loads(ln) for ln in r.stdout.splitlines() if ln.strip()]
         assert len(resps) == len(reqs), f"expected {len(reqs)} MCP responses, got {len(resps)}"
-        schema_toks = len(ENC.encode(json.dumps(resps[1]["result"]["tools"])))
-        assert schema_toks < 800, f"MCP schema {schema_toks} >= 800 tokens"
+        schema_toks = len(ENC.encode(json.dumps(resps[1]["result"]["tools"], separators=(",", ":"))))
+        assert schema_toks <= 1000, f"MCP schema {schema_toks} > 1000 o200k tokens"
         for resp in resps[2:]:
             assert not resp["result"].get("isError", False), f"MCP error: {resp}"
         # Verify rollback restored vol=8.000
@@ -225,7 +225,7 @@ def main() -> None:
     blend_ok = verify_blend_bridge()
     print(f"  .blend export + stock Blender 5.3 manifold reload: {'PASS' if blend_ok else 'FAIL'}")
 
-    print("\n=== 3. MCP STDIO JSON-RPC 2.0 & <800-TOKEN SCHEMA GATE ===")
+    print("\n=== 3. MCP STDIO JSON-RPC 2.0 & <=1,000-TOKEN SCHEMA GATE ===")
     mcp_res = verify_mcp_end_to_end()
     print(" ", json.dumps(mcp_res))
 

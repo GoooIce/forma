@@ -13,7 +13,7 @@
 - [crates/forma-core](crates/forma-core): Pure-Rust double-precision polyhedral mesh kernel, BVH booleans, bevel, shell, subsurf, gear, loft, thread, sweep, text3d, spatial queries, pure-Rust PNG/SVG renderer, GLB/faceted STEP/3MF/STL/OBJ exporters
 - [crates/forma-lang](crates/forma-lang): `Forma-Pipe` declarative modeling language evaluator
 - [crates/forma-cli](crates/forma-cli): `forma` CLI (`eval`, `render`, `draw`, `spec`)
-- [crates/forma-mcp](crates/forma-mcp): `forma-mcp` stdio JSON-RPC 2.0 MCP server (4 tools, 721 o200k tokens)
+- [crates/forma-mcp](crates/forma-mcp): `forma-mcp` stdio JSON-RPC 2.0 MCP server (4 tools, <= 1,000 o200k tokens ceiling per ADR-0006)
 - [crates/forma-print](crates/forma-print): Opt-in `Optional Addon` for 3D printing printability auditing & multi-color `.3mf` export (published separately in GitHub Releases)
 - [crates/forma-server](crates/forma-server): Opt-in `Optional Addon` zero-dependency multi-threaded HTTP/1.1 headless microservice (`/health`, `/spec`, `/v1/eval`, `/v1/process`) + `Dockerfile`
 - [crates/forma-wasm](crates/forma-wasm): Zero-dependency WebAssembly core (`wasm/forma.wasm`, powers `forma-3d` on npm)
@@ -30,7 +30,7 @@
 # Build release binaries (~1.7–1.8 MB stripped native)
 cargo build --release
 
-# Print the concise language spec (~485 o200k tokens) or formal GBNF grammar
+# Print the concise language spec (~605 o200k tokens) or formal GBNF grammar
 ./target/release/forma spec
 ./target/release/forma spec --gbnf
 
@@ -81,7 +81,7 @@ cargo build --release
 - **Agent VMs & Notebooks:** `boat.dev`, Modal, E2B, Daytona, Google Colab, Kaggle, Codespaces (`npx -y forma-3d` or native binary).
 - **No-Network Sandboxes (Linux-only — ChatGPT VM / Custom GPTs, air-gapped containers):** Upload the Linux-only `Offline Sandbox Kit` (`forma-sandbox-linux-{x86_64,aarch64}.zip` from GitHub Releases: static `musl` `forma` binary + `sandbox/forma.py` + `SKILL.md`).
 
-## MCP Tools (`forma-mcp`, 721 o200k tokens total)
+## MCP Tools (`forma-mcp`, <= 1,000 o200k tokens ceiling)
 
 1. `eval({ code, strict? })` — Run transactional Forma-Pipe code (auto-rollback on error; scalar variables persist across calls); returns compact ~100-token diff (`V`, `F`, `WT`, `NM`, `B`, `g` genus, `vol`, `bbox`, `size`, tags, query results).
 2. `inspect({ part?, topic? })` — Return current scene summary without mutating state, compiled CAD facts for `part` (planes, bores/bosses, symmetry, wall thickness), or an on-demand domain spec (`deform|curves|uv|remesh|scene`).

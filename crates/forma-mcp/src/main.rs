@@ -1,4 +1,4 @@
-//! forma-mcp: Compact stdio JSON-RPC 2.0 MCP server (~1,000 o200k tokens across 4 tools).
+//! forma-mcp: Compact stdio JSON-RPC 2.0 MCP server (<= 1,000 o200k tokens across 4 tools).
 //!
 //! Tools:
 //!   1. `eval`    — Execute transactional Forma-Pipe code; returns compact state & spatial diff
@@ -74,15 +74,15 @@ fn tools_schema() -> Value {
     json!([
         {
             "name": "eval",
-            "description": format!("Run Forma-Pipe (strict=true default auto-rolls back; auto-lints; out[] exports + inline PNG).\n{SPEC_PIPE}"),
+            "description": format!("Strict auto-rollback/lint; out[] exports + inline PNG.\n{SPEC_PIPE}"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "code": { "type": "string" },
                     "strict": { "type": "boolean" },
-                    "out": { "type": "array", "items": { "type": "string" }, "description": "Export/render paths (.png returns inline)." },
+                    "out": { "type": "array", "items": { "type": "string" }, "description": "Export paths (.png inline)" },
                     "part": { "type": "string" },
-                    "scene": { "type": "boolean", "description": "All parts." },
+                    "scene": { "type": "boolean" },
                     "size": { "type": "integer" },
                     "view": { "type": "string", "enum": ["quad", "front", "back", "right", "left", "top", "iso"] }
                 },
@@ -91,14 +91,14 @@ fn tools_schema() -> Value {
         },
         {
             "name": "inspect",
-            "description": "Scene invariants, single-part features, full lint/contacts, or topic spec.",
+            "description": "Scene invariants, part features, lint/contacts, or topic spec.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "topic": {
                         "type": "string",
                         "enum": ["deform", "curves", "uv", "remesh", "scene"],
-                        "description": "Spec topic."
+                        "description": "Topic"
                     },
                     "part": { "type": "string" },
                     "lint": { "type": "boolean" }
@@ -107,7 +107,7 @@ fn tools_schema() -> Value {
         },
         {
             "name": "tx",
-            "description": "CoW snapshot (eval strict=true already auto-rolls back errors).",
+            "description": "CoW snapshot (strict eval auto-rollbacks).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -119,15 +119,15 @@ fn tools_schema() -> Value {
         },
         {
             "name": "export",
-            "description": "Export .glb/.step/.3mf/.stl/.obj/.svg/.blend/.png (PNGs return inline).",
+            "description": "Export glb/step/3mf/stl/obj/svg/blend/png (PNG inline).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string" },
                     "paths": { "type": "array", "items": { "type": "string" } },
                     "part": { "type": "string" },
-                    "scene": { "type": "boolean", "description": "All parts." },
-                    "size": { "type": "integer", "description": "PNG px." },
+                    "scene": { "type": "boolean", "description": "All parts" },
+                    "size": { "type": "integer", "description": "PNG px" },
                     "view": { "type": "string", "description": "quad|front|back|right|left|top|iso" }
                 }
             }

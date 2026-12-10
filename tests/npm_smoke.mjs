@@ -458,8 +458,21 @@ section(flange, 0.0)
   });
 
   assert.equal(mcpResponses.length, 12);
-  assert.equal(mcpResponses[1].result.tools.length, 4);
-  assert.equal(mcpResponses[1].result.tools[0].inputSchema.properties.part.type, "string");
+  const wasmTools = mcpResponses[1].result.tools;
+  assert.equal(wasmTools.length, 4);
+  assert.deepEqual(
+    wasmTools.map((t) => t.name),
+    ["eval", "inspect", "tx", "export"],
+    "forma-3d-mcp must expose exactly the 4 core tools"
+  );
+  assert.equal(wasmTools[0].inputSchema.properties.part.type, "string");
+  // ADR-0006 core MCP token ceiling parity guard (<= 1,000 o200k tokens / <= 3,000 compact bytes)
+  const wasmToolsCompactBytes = Buffer.byteLength(JSON.stringify(wasmTools), "utf-8");
+  const wasmToolsEstTokens = Math.ceil(wasmToolsCompactBytes / 3);
+  assert.ok(
+    wasmToolsCompactBytes <= 3000 && wasmToolsEstTokens <= 1000,
+    `ADR-0006 ceiling violated: forma-3d-mcp tools/list must stay <= 3000 compact bytes (<= 1000 o200k est tokens), got ${wasmToolsCompactBytes} B (~${wasmToolsEstTokens} est tokens)`
+  );
   for (let i = 2; i <= 9; i++) {
     assert.equal(
       mcpResponses[i].result.isError,
