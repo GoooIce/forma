@@ -26,7 +26,7 @@ Connect native `forma-mcp` / `forma-mcp.exe` (from the prebuilt `Desktop Core Bu
 }
 ```
 On Windows, prefer the native `forma-mcp.exe` executable path (e.g. `"command": "C:\\Users\\user\\AppData\\Local\\forma\\forma-mcp.exe"`); if using the `WASM Distribution` in a Windows MCP host that does not resolve `npx.cmd`, set `"command": "cmd"` and `"args": ["/c", "npx", "-y", "-p", "forma-3d", "forma-3d-mcp"]`.
-Exposed tools (4 tools, 900 `o200k` tokens total, Native = WASM parity; optional `--log <path>` JSONL session journal):
+Exposed tools (4 tools, `<= 1,000 o200k` tokens ceiling enforced by automated tests per ADR-0006, Native = WASM parity; optional `--log <path>` JSONL session journal):
 - `eval` — Run transactional `Forma-Pipe` code (`strict: true` auto-rolls back any non-manifold result) and return a delta-first spatial diff (`WT`, `NM`, `g`, `vol`, `bbox`, `size`, tags; collapses unchanged healthy parts on >2-part edits and reports `sync:` staleness when prior renders/exports are outdated). Pass `out: ["preview.png", "scene.glb"]` (plus `scene`, `size`, `view`) to build, render, and export in **1 turn**.
 - `inspect` — Read scene invariants without mutating state, drill into one part (`part: "name"`), run deterministic craftsmanship lint + pairwise contact graph (`lint: true`), or load domain specs (`topic: "deform"|"curves"|"uv"|"remesh"|"scene"`).
 - `tx` — Instant copy-on-write state control: `checkpoint`, `rollback`, `undo`, `reset`.
@@ -35,7 +35,7 @@ Exposed tools (4 tools, 900 `o200k` tokens total, Native = WASM parity; optional
 ### Option B — CLI (single-shot shell pipes)
 Use either the prebuilt/compiled native binary (`forma` / `forma.exe`) or the cross-platform `WASM Distribution` (`npx -y forma-3d`). On Windows PowerShell, pipe scripts into stdin with a single-quoted here-string (`@' ... '@ | forma.exe eval --strict ...`):
 ```bash
-forma spec                                       # Print ~485-token core language reference
+forma spec                                       # Print ~605-token core language reference
 forma spec --topic deform                        # Load advanced topic: deform | curves | uv | remesh | scene
 forma spec --gbnf                                # Print GBNF grammar for constrained decoding
 forma lint --json script.forma                   # Deterministic Layer A lint + contact graph

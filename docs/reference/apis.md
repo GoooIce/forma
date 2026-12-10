@@ -9,7 +9,7 @@ Exact interface contracts verified against `wrong-nebula/forma` `v0.4.5` (`crate
 - **Protocol version**: `"2024-11-05"`.
 - **Server identity**: `{ "name": "forma-mcp", "version": "0.4.5" }`.
 - **Supported methods**: `initialize`, `ping`, `tools/list`, `tools/call`.
-- **Token footprint**: `721` `o200k` tokens across all 4 tool definitions (hard contributor ceiling `< 800`).
+- **Token footprint**: `<= 1,000` `o200k` tokens across all 4 tool definitions (enforced by automated tests per [`ADR-0006`](../adr/0006-optional-addon-governance-and-scope-boundaries.md)).
 
 ### MCP tools
 

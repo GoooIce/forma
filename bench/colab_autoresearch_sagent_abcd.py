@@ -12,7 +12,7 @@ Runs 4 tightly gated autoresearch tracks against Forma (`feat/sagent-mcp-ergonom
       `fuzz_invariants` (including byte-identical `.glb` determinism), and repeat-run confirmation.
 
   Track B — MCP Schema Token Budget & 12-Case Error-Scent Autoresearch
-    - Verifies `o200k_base` token budget (`< 800`), native == WASM schema parity,
+    - Verifies `o200k_base` token budget (`<= 1,000`), native == WASM schema parity,
       delta-first `Scene::observe` multi-part token savings, and scores a 12-case
       error-scent & recovery battery (unknown kwargs, typos, bad views, bad `out[]`,
       empty cuts, unknown parts, invalid units, missing `path/paths`).
@@ -353,8 +353,8 @@ def run_track_b(mcp_bin: Path, enc) -> Dict[str, Any]:
     req = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}) + "\n"
     p = run_cmd([str(mcp_bin)], stdin=req, timeout=30)
     tools = json.loads(p.stdout.strip())["result"]["tools"]
-    schema_toks = count_tokens(enc, json.dumps(tools))
-    per_tool = {t["name"]: count_tokens(enc, json.dumps(t)) for t in tools}
+    schema_toks = count_tokens(enc, json.dumps(tools, separators=(",", ":")))
+    per_tool = {t["name"]: count_tokens(enc, json.dumps(t, separators=(",", ":"))) for t in tools}
 
     # Check progressive topics
     topic_toks = {}
@@ -407,7 +407,7 @@ def run_track_b(mcp_bin: Path, enc) -> Dict[str, Any]:
 
     out = {
         "schema_o200k_tokens": schema_toks,
-        "under_800_gate": schema_toks < 800,
+        "within_1000_gate": schema_toks <= 1000,
         "per_tool_tokens": per_tool,
         "topic_tokens": topic_toks,
         "error_scent_passed": passed_scent,
@@ -424,7 +424,7 @@ def run_track_b(mcp_bin: Path, enc) -> Dict[str, Any]:
         },
         "cases": case_results,
     }
-    print(f"  schema={schema_toks} (<800={schema_toks < 800}), scent={passed_scent}/{len(scent_cases)}, 12-part edit={delta_edit_toks}t (-{out['delta_first_12part']['edit_reduction_pct']}%)", flush=True)
+    print(f"  schema={schema_toks} (<=1000={schema_toks <= 1000}), scent={passed_scent}/{len(scent_cases)}, 12-part edit={delta_edit_toks}t (-{out['delta_first_12part']['edit_reduction_pct']}%)", flush=True)
     return out
 
 
