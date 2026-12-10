@@ -14,6 +14,6 @@ Excluded from `default-members` (`0 bytes` core native/`WASM Distribution` footp
 ## Blueprints & Upstream-Tracked Design Notes
 
 - [`forma-print.md`](forma-print.md) — **3D Printing `Optional Addon`** (Tier 1 shipped + `forma.print-handoff.v1`; remaining Tier 1/2/3 `Planned / Upstream-Tracked`)
-- [`craftsmanship.md`](craftsmanship.md) — **Core craftsmanship** (`--critique` lint & `def` macros implemented; `forma doctor` active; remaining core features `Deferred / Upstream-Tracked`)
+- [`craftsmanship.md`](craftsmanship.md) — **Core craftsmanship** (`--critique` lint, `def` macros & `forma doctor` implemented; remaining core features `Deferred / Upstream-Tracked`)
 - [`forma-ue.md`](forma-ue.md) — **Unreal Engine addon** (`Deferred / Upstream-Tracked` per [`ADR-0006`](../docs/adr/0006-optional-addon-governance-and-scope-boundaries.md); upstream [`wrong-nebula/forma#87`](https://github.com/wrong-nebula/forma/issues/87))
 - [`retopo.md`](retopo.md) — **Quad retopology** (`Deferred / Feasibility Note`)

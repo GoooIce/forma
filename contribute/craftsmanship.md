@@ -1,6 +1,6 @@
 # Core Craftsmanship & Agent Piloting Blueprint
 
-- **Status:** Layer A Lint (`forma lint` / `--critique`) & `def` Macros Implemented; `forma doctor` Active ([`GoooIce/forma#37`](https://github.com/GoooIce/forma/issues/37)); Remaining Core Items `Deferred / Upstream-Tracked` ([`wrong-nebula/forma` Milestone #1](https://github.com/wrong-nebula/forma/milestone/1))
+- **Status:** Layer A Lint (`forma lint` / `--critique`), `def` Macros & `forma doctor` Implemented ([`GoooIce/forma#37`](https://github.com/GoooIce/forma/issues/37)); Remaining Core Items `Deferred / Upstream-Tracked` ([`wrong-nebula/forma` Milestone #1](https://github.com/wrong-nebula/forma/milestone/1))
 - **Target:** Core (`forma-core` & `forma-lang`)
 - **Core Impact:** Strictly zero ML weights, `< 5 ms` deterministic checks, `0` extra output tokens on clean `--critique` builds
 - **Design Review:** Required per feature PR (see [`CONTRIBUTING.md`](../CONTRIBUTING.md))
@@ -49,5 +49,5 @@ Instead, split quality feedback into:
 
 6. **Agent Workflow Guardrails & Offline Local Discovery (`forma-mcp` / `forma-cli`):**
    - **Purpose-upfront & interfaces-before-cosmetics:** encourage deciding `render-only` vs. `print`/`both` before detailing (locking `units("mm")`, higher `segs` on printed bores, and real wall thickness up front), modeling mating faces/bores before aesthetic bevels, and taking a `tx(checkpoint)` before optional cleanup ops (`remesh`/`decimate`).
-   - **Active offline discovery via `forma doctor` (`forma doctor [--json]`):** strictly offline local binary and environment discovery for core binaries, `Optional Addons` (`forma-print`, `forma-cfd`, `forma-fea`, `forma-server`), and optional local external tools (`blender`, `ccx`, `simpleFoam`, `docker`), tracked in [`GoooIce/forma#37`](https://github.com/GoooIce/forma/issues/37) per [`ADR-0006`](../docs/adr/0006-optional-addon-governance-and-scope-boundaries.md).
+   - **Offline local discovery via `forma doctor` (`forma doctor [--json]`) — ✅ Implemented** (`crates/forma-cli/src/doctor.rs`, [`GoooIce/forma#37`](https://github.com/GoooIce/forma/issues/37)): strictly offline local binary and environment discovery for core binaries, `Optional Addons` (`forma-print`, `forma-cfd`, `forma-fea`, `forma-server`), and optional local external tools (`blender`, `ccx`, `simpleFoam`, `docker`) per [`ADR-0006`](../docs/adr/0006-optional-addon-governance-and-scope-boundaries.md).
    - **MCP `prompts` and `resources` — Rejected (`ADR-0006`):** Per [`ADR-0006`](../docs/adr/0006-optional-addon-governance-and-scope-boundaries.md), MCP `prompts`/`resources` are rejected across Forma's MCP servers in favor of compact zero-shot `spec` CLI commands and `inspect({ spec: true })`, keeping core `forma-mcp` locked at `<= 1,000 o200k` tokens.
