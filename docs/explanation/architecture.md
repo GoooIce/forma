@@ -2,17 +2,23 @@
 
 Forma is organized as a single pure-Rust geometry and language core surrounded by four thin runtime surfaces: a native CLI, a stdio MCP server, a universal WebAssembly npm package (`forma-3d` for Node, Cloudflare Workers, Edge, and browsers), and an opt-in HTTP microservice (`forma-server`). Every surface delegates parsing, execution, invariant verification, rendering, and export to the same underlying crates so a modeling script produces identical geometry regardless of where it runs.
 
-## Six crates, two membership tiers
+## Ten crates, two membership tiers
 
-The Cargo workspace splits six crates into two explicit tiers to protect compile times, binary size, and zero-dependency portability:
+The Cargo workspace splits ten crates into two explicit tiers to protect compile times, binary size, and zero-dependency portability (`4` core `default-members` and `6` opt-in crates excluded from `default-members`, adding `0` bytes to core builds and `0` tokens to core `forma-mcp` per [`ADR-0006`](../adr/0006-optional-addon-governance-and-scope-boundaries.md)):
 
 ```mermaid
 flowchart LR
   subgraph OptIn["Opt-In Workspace Crates (excluded from default-members)"]
     W["forma-wasm (wasm32 + wasm-opt)"]
     SRV["forma-server (HTTP/1.1)"]
+    PRT["forma-print (3D Printing DFM)"]
+    CAE["forma-cae (Shared CAE Base)"]
+    CFD["forma-cfd (Laminar CFD FVM)"]
+    FEA["forma-fea (C3D10 Structural/Thermal FEA)"]
     IMG["FROM scratch (< 5 MB musl)"]
     SRV --> IMG
+    CFD --> CAE
+    FEA --> CAE
   end
   subgraph Core["default-members (Core)"]
     CLI["forma-cli (forma)"]
@@ -25,6 +31,8 @@ flowchart LR
   end
   W -. "wasm-release" .-> LANG
   SRV -. "static-release" .-> LANG
+  PRT -. "opt-in" .-> LANG
+  CAE -. "opt-in" .-> LANG
 ```
 
 ### Default core (`default-members`)
@@ -38,6 +46,10 @@ flowchart LR
 
 - **`forma-wasm`**: Compiles `forma-lang` and `forma-core` to `wasm32-unknown-unknown` using `[profile.wasm-release]` (`opt-level = "z"`, full LTO, single codegen unit, stripped symbols, plus optional `wasm-opt -Oz`). The zero-dependency npm package `forma-3d` wraps this module across three conditional entry points: `lib/workerd.mjs` (zero-boilerplate Cloudflare Workers), `lib/edge.mjs` (pure Web-standard Edge/browser loader with automatic trap-recovery cache eviction), and `lib/index.mjs` (Node.js/Bun/Deno with lazy local file loading).
 - **`forma-server`**: A zero-dependency, multi-threaded HTTP/1.1 worker microservice built with `[profile.static-release]` (`lto = true`, `codegen-units = 1`, `strip = "symbols"`, `panic = "unwind"` preserved for per-request `catch_unwind`). While `Scene::new()` defaults to `allow_fs_import = true` and `max_statements = 4,096` for local CLI use, `forma-server` hardens every request with `allow_fs_import = false`, `max_statements = 1,024`, a `16 MiB` request cap, a bounded worker queue (`workers * 8`), and 15-second socket timeouts.
+- **`forma-print`**: Pure-Rust 3D printing `Optional Addon` for DFM printability auditing, 4-view severity heatmaps, auto-orientation with versioned `forma.print-handoff.v1` manifests, multi-color Deflate `.3mf` export, and an opt-in 4-tool stdio MCP server (`forma-print --mcp`).
+- **`forma-cae`**: Internal shared pure-Rust CAE library crate (excluded from `default-members`, `0` added external deps; [`ADR-0005`](../adr/0005-forma-fea-optional-addon-and-shared-cae-base.md)) providing TOML parsing, surface pre-subdivision & 3D Delaunay tetrahedralization, `Boundary Patch` binding, `Physics Hook` expressions, Roache `GCI` & `MMS` kernels, headless SVG/PNG charts & 2D slices, and verification transport.
+- **`forma-cfd`**: Pure-Rust CFD `Optional Addon` built on `forma-cae` ([`ADR-0003`](../adr/0003-forma-cfd-optional-addon-and-unified-fvm.md), [`ADR-0004`](../adr/0004-minimalist-agent-cfd-and-self-contained-vv.md)) — unified face-based `Volume Mesh`, 3D laminar & forced-convection FVM `Screening Solver`, single-source `Physics Hooks` (Rust / Fluent C UDFs / OpenFOAM `coded*`), offline UDF linter, `GCI`, `Parametric Sweeps`, and opt-in 4-tool `--mcp` server.
+- **`forma-fea`**: Pure-Rust structural and solid-thermal FEA `Optional Addon` built on `forma-cae` ([`ADR-0005`](../adr/0005-forma-fea-optional-addon-and-shared-cae-base.md)) — quadratic `C3D10` `Element Mesh`, dual-mode RCM `LDL^T` + 3×3 block-SSOR PCG `Screening Solver`, 11 `Solid Presets`, compiler-free CalculiX `.inp` export & offline linter, `GCI`, `Parametric Sweeps`, and opt-in 4-tool `--mcp` server.
 
 ## Inside the transactional kernel
 
