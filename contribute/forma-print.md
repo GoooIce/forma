@@ -1,6 +1,6 @@
 # `forma-print`: Optional 3D Printing Addon Blueprint
 
-- **Status:** Tier 1 Shipped (`crates/forma-print`, `research/`, `tests/e2e/`) — Tier 2/3 Help Wanted
+- **Status:** Tier 1 Core Shipped (`crates/forma-print`, `research/`, `tests/e2e/`, plus `forma.print-handoff.v1` in [`GoooIce/forma#41`](https://github.com/GoooIce/forma/issues/41) & self-intersection DFM integration in [`GoooIce/forma#36`](https://github.com/GoooIce/forma/issues/36)) — Remaining Tier 1 & Tier 2/3 `Planned / Upstream-Tracked`
 - **Target:** Opt-in workspace crate (`crates/forma-print`, excluded from `default-members`)
 - **Core Impact:** `0 bytes` on core `forma` / `forma.wasm`, `0 tokens` on core `forma-mcp`
 - **Design Review:** Required before multi-PR implementation (see [`CONTRIBUTING.md`](../CONTRIBUTING.md))
@@ -42,7 +42,7 @@
 |---|---|---|---|---|
 | **Min Wall Thickness (Screen)** | `≥ 0.84 mm` (2 lines); functional `≥ 1.6 mm` | `≥ 0.5 mm` supported / `≥ 1.0 mm` unsupported | `≥ 0.7–1.0 mm` | Inward BVH raycast along `-n_f` (+ 4 tilted cone rays ±12°) from face centroids; report `min` + `p01` (separates localized chamfer/lip artifacts from true thin walls) with all-positive-face fallback for fine collars. |
 | **Overhang Angle (Screen)** | **45°** (`n.z < -0.7071`; MK4S/X1C ~55°) | **30°** (`n.z < -0.866`) | None (powder bed) | Exclude bed faces (`z <= z_min + layer_h`); flag downward faces exceeding angle limit (excluding short bridges) and report % area share. |
-| **Self-Intersections (Screen)** | Fatal slicer artifacts / inverted shells | Cured internal voids / slicer errors | Bad slicing | Reuse `forma_core::boolean::check_self_intersections` (budgeted non-adjacent triangle-pair overlap check) to catch watertight meshes containing interpenetrating shells. |
+| **Self-Intersections (Screen)** | Fatal slicer artifacts / inverted shells | Cured internal voids / slicer errors | Bad slicing | Reuse `forma_core::boolean::check_self_intersections` (budgeted non-adjacent triangle-pair overlap check) to catch watertight meshes containing interpenetrating shells (integration tracked in [`GoooIce/forma#36`](https://github.com/GoooIce/forma/issues/36)). |
 | **Floating Islands (Z-Minima)** | Fatal without supports | **Catastrophic** (cured flake tears FEP/LCD) | N/A | Vertex-adjacency local Z-minima above `z_min` + `spatial::section_z` slice-to-slice XY overlap check (new loop with 0 overlap below = floating island). |
 | **Bridge Spans** | Safe `≤ 10–25 mm` (PLA/PETG), `≤ 8–12 mm` (ABS) | Poor (`≤ 2–3 mm`) | Unlimited | Horizontal downward planar clusters (`n.z < -0.98`, `z > z_min + layer_h`): classify supported vs open boundary edges and span width. |
 | **XY Clearances & Shrinkage** | Tight `0.15 mm`, snug `0.20 mm`, sliding/PIP `0.30–0.40 mm` | Tight `0.10 mm`, sliding `0.20–0.30 mm` | `≥ 0.50 mm` (powder clearing) | `forma_core::spatial::clearance(a, b)` on scene part pairs; flag fusing gaps `< min_clearance` or intersections. |
@@ -80,9 +80,9 @@ model.3mf (ZIP + pure-Rust RFC-1951 Deflate, 5-8x smaller than stored ZIP)
 
 Dragging a `forma-print`-exported `.3mf` into **Bambu Studio, OrcaSlicer, or PrusaSlicer** automatically pre-populates AMS/MMU filament slots with the colors from Forma's `mat()` calls — and supports tagging parts as `subtype="modifier_part"` (e.g. local 100% infill around bolt bosses).
 
-### 2.3 Verified Hardware & Fastener Standards (`fasteners.rs`)
+### 2.3 Verified Hardware & Fastener Standards
 
-#### CNC Kitchen / Voron Heat-Set Insert Table
+#### CNC Kitchen / Voron Heat-Set Insert Table (Shipped in `profiles.rs`)
 
 | Spec ID | Insert OD × L (mm) | CAD Pilot Ø (mm) | Blind Depth (mm) | Min Boss OD (mm) | Lead-in Chamfer |
 |---|---|---|---|---|---|
@@ -93,7 +93,7 @@ Dragging a `forma-print`-exported `.3mf` into **Bambu Studio, OrcaSlicer, or Pru
 | `M4` | `6.3 × 8.1` | `5.6` | `9.1` | `11.0` | `0.6 mm × 45°` |
 | `M5` | `7.5 × 9.5` | `6.4` | `10.5` | `13.0` | `0.7 mm × 45°` |
 
-#### Published Metric Fastener Reference Tables (`M2`–`M12`)
+#### Published Metric Fastener Reference Tables (`M2`–`M12`, `Planned / Upstream-Tracked` — `fasteners.rs`)
 
 - **ISO 273:1979** clearance holes (`close` / `medium` / `coarse` series) for bolts and screws.
 - **ISO 4762** socket-head cap screw head dimensions (`dk_max`, `k_max`).
@@ -109,31 +109,35 @@ flowchart LR
     Core["forma-core + forma-lang\n(unchanged core crates)"] --> CLI["forma (~1.7 MB)\nGit-style dispatch: forma print ..."]
     Core --> MCP["forma-mcp (<=1,000 tok)\n0 extra tokens"]
     Core --> WASM["forma-3d (~0.8 MB WASM)\n0 extra bytes"]
-    Core -. "opt-in crate\n(excluded from default-members)" .-> Print["forma-print (standalone binary)\nCLI + --mcp (~380 tok) + --features print"]
-    Print -. "optional npm" .-> PrintWasm["@forma-3d/print\nBrowser WASM 3MF + DFM"]
+    Core -. "opt-in crate\n(excluded from default-members)" .-> Print["forma-print (standalone binary)\nCLI + --mcp (~400 tok)"]
+    Print -. "optional npm\n(Planned / Upstream-Tracked)" .-> PrintWasm["@forma-3d/print\nBrowser WASM 3MF + DFM"]
 ```
 
-### Five Clean Integration Surfaces
+### Integration Surfaces (`ADR-0006`)
 
-1. **Standalone Binary (`forma-print`):** `forma-print check|gate|orient|pack|split|export ...` (accepts `.forma`, `.glb`, `.stl`, `.obj`, or stdin).
-2. **Git-Style CLI Dispatch (`forma print ...`):** ~25 LOC in `forma-cli` / `bin/forma.mjs` forwards `forma <subcmd>` to `forma-<subcmd>` on `$PATH` (`< 1 KB` core impact, `0` new deps).
-3. **Opt-In MCP Server (`forma-print --mcp`):** Registered separately *only* for 3D printing workflows — 4 composable tools (`print_check`, `print_prep`, `print_export`, `print_profiles`) at **`~380 o200k` tokens** (`0` tokens on core `forma-mcp`), plus zero-tool-token MCP prompts & resources (starter build-spec schema, print-gate workflow prompt).
-4. **Optional npm WASM (`@forma-3d/print`):** Client-side parametric `.3mf` + instant DFM heatmaps (~90–130 KB delta over core).
-5. **Optional Cargo Feature (`--features print`):** Embeds `forma print` into `forma-cli` or `/v1/print/*` routes into `forma-server` on demand.
+1. **Standalone Binary (`forma-print`):** Shipped subcommands: `forma-print check|orient|export|profiles ...` (accepts `.forma`, `.glb`, `.stl`, `.obj`, or stdin); `orient --out <mesh> --handoff <manifest.json>` emits the versioned `forma.print-handoff.v1` manifest ([`GoooIce/forma#41`](https://github.com/GoooIce/forma/issues/41)). (`gate`, `pack`, and `split` remain `Planned / Upstream-Tracked`.)
+2. **Git-Style Native CLI Dispatch (`forma print ...`):** Implemented in `crates/forma-cli` (searches alongside the `forma` executable then `$PATH` for `forma-<subcmd>` with `< 1 KB` core impact and `0` new deps). Per [`ADR-0006`](../docs/adr/0006-optional-addon-governance-and-scope-boundaries.md), the `WASM Distribution` CLI (`bin/forma.mjs`) does **not** forward to native host binaries, and static Cargo feature merging into `forma-cli` or `forma-server` is **rejected** to preserve the `0 bytes` workspace isolation contract.
+3. **Opt-In MCP Server (`forma-print --mcp`):** Registered separately *only* for 3D printing workflows — 4 composable tools (`print_check`, `print_prep` with optional `handoff_out`, `print_export`, `print_profiles`) at **`~400 o200k` tokens** (`0` tokens on core `forma-mcp`). Per [`ADR-0006`](../docs/adr/0006-optional-addon-governance-and-scope-boundaries.md), MCP `prompts` and `resources` are **rejected** in favor of compact CLI help and zero-shot `spec` surfaces.
+4. **Optional npm WASM (`@forma-3d/print`, `Planned / Upstream-Tracked`):** Client-side parametric `.3mf` + instant DFM heatmaps (~90–130 KB delta over core).
 
 ---
 
 ## 4. Three-Tier Implementation Roadmap
 
-### Tier 1 — MVP (Shipped in `crates/forma-print`, 0 new crates)
-- **`profiles.rs` & `fasteners.rs`:** 16+ verified FDM/SLA/SLS printer & filament profiles plus published ISO 273 / ISO 4762 / DIN 974-1 / heat-set tables with explicit provenance strings.
-- **`bvh.rs` + `dfm.rs`:** Pure-Rust DFM audit (`~8–25 ms` on 10k tris): watertight/manifold, self-intersection check (reusing `forma_core::boolean::check_self_intersections`), brim-aware build-volume fit (+ optional informational compact-bed compatibility flag), overhangs, floating islands, bridge vs. unsupported ceilings, BVH inward raycast min/`p01` wall thickness screen (with small-face fallback), bed-adhesion/CoM stability, multi-part clearance, AMS swap count, material mass/time estimate.
-- **`gate.rs` (Spec-Driven Production Gate & Active Bore Metrology):** Validates an optional declarative `spec.json` contract (`units: "mm"`, target bbox ± tol, expected shells, `min_wall_mm`, `max_overhang_area_pct`, `brim_margin_mm`, declared bores/D-holes with fastener standards, `required_checks`) with deterministic exit codes (`0` pass, `1` requirement failed, `2` invalid contract). Includes active ray probes for declared holes: axial bore-clear & blind-depth probes (ray reach derived from projected mesh extent along the bore axis, never a fixed cap), 4-quadrant material-around breakout checks, median-of-3 jittered radial ring diameter sampling (immune to tessellation-edge leaks), and D-hole flat splitting (`r · cos(φ)`). Reports separate `checked`, `unchecked`, and `exclusions` lists so digital screens are never conflated with physical fit, load, thermal, or shrinkage qualification.
-- **`heatmap.rs`:** Color-coded 4-view diagnostic PNG (`< 4 ms`) by assigning a 5-slot DFM severity palette to `face.mat_id` and calling `forma_core::render::render_quad_png_bytes` directly (no duplicate renderer).
-- **`orient.rs`:** Auto-orientation solver testing planar face clusters + convex-hull facets against weighted `(overhangs, islands, support_vol, bed_area, z_height, ams_swaps)` in `~15–40 ms`.
-- **`export_3mf.rs` (+ Round-Trip Audit):** Pure-Rust Deflate-compressed `unit="millimeter"` 3MF with `<basematerials>`, `<m:colorgroup>`, Bambu/Orca `Metadata/model_settings.config` + `project_settings.config`, Prusa `Slic3r_PE_model.config`, embedded `256×256` thumbnail, plus mm-scaled `.step`. Supports `--verify-roundtrip` to re-import exported `.3mf`/`.stl` bytes via `forma_core::import`, re-check topology + mm bbox, and emit a `manifest.json` binding source/spec/output SHA-256 hashes and triangle counts.
+### Tier 1 — MVP (Shipped in `crates/forma-print`, 0 new external crates)
+- **`profiles.rs` & `units.rs`:** 18 verified FDM/MSLA/SLS printer profiles, 9 materials (`PLA`, `PETG`, `ABS`, `ASA`, `TPU`, `PA_CF`, `RESIN_STD`, `RESIN_TOUGH`, `SLS_PA12`), 6 CNC Kitchen / Voron M2–M5 heat-set insert specs, and `Scene.unit`-aware millimetre normalization (`auto`/`m`/`mm`/`--scale`).
+- **`bvh.rs` + `dfm.rs`:** Pure-Rust DFM audit (`~8–25 ms` on 10k tris): watertight/manifold, brim-aware build-volume fit, overhangs, floating islands, bridge vs. unsupported ceilings, BVH inward raycast min/`p01` wall thickness screen (with small-face fallback), bed-adhesion/CoM stability, multi-part clearance, AMS swap count, and material mass/time estimate — expanding from 9 to 10 checks with `forma_core::boolean::check_self_intersections` integration tracked in [`GoooIce/forma#36`](https://github.com/GoooIce/forma/issues/36).
+- **`heatmap.rs`:** Color-coded 4-view diagnostic PNG (`< 4 ms`) by assigning a 5-slot `FaceSeverity` palette to `face.mat_id` and calling `forma_core::render::render_quad_png_bytes` directly (no duplicate renderer).
+- **`orient.rs` + `handoff.rs`:** Auto-orientation solver testing planar face clusters + convex-hull facets against weighted `(overhangs, islands, support_vol, bed_area, z_height, ams_swaps)` in `~15–40 ms`, plus versioned **`forma.print-handoff.v1`** handoff manifest emission (`orient --out <mesh> --handoff <manifest.json>` and MCP `print_prep` `handoff_out`, shipped in [`GoooIce/forma#41`](https://github.com/GoooIce/forma/issues/41) for downstream `forma-fea` consumption per [Spec `#38`](https://github.com/GoooIce/forma/issues/38) / [`#42`](https://github.com/GoooIce/forma/issues/42)).
+- **`export_3mf.rs`:** Pure-Rust Deflate-compressed `unit="millimeter"` 3MF with `<basematerials>`, `<m:colorgroup>`, Bambu/Orca `Metadata/model_settings.config` + `project_settings.config`, Prusa `Slic3r_PE_model.config`, embedded `256×256` thumbnail, plus mm-scaled `.step`/`.stl`/`.obj`/`.glb` export.
+- **`main.rs` + `mcp.rs`:** Standalone CLI (`check`, `orient`, `export`, `profiles`) and opt-in 4-tool stdio MCP server (`forma-print --mcp`).
 
-### Tier 2 — Print-Native CAD, Splitting & Plate Nesting (~2.8k LOC, 0 new crates)
+### Tier 1 Remaining — `Planned / Upstream-Tracked` (not yet implemented in `crates/forma-print/src/`)
+- **`fasteners.rs`:** Published ISO 273 / ISO 4762 / DIN 974-1 bolt clearance and counterbore tables (`M2`–`M12`) with explicit provenance strings.
+- **`gate.rs` (Spec-Driven Production Gate & Active Bore Metrology):** Validates an optional declarative `spec.json` contract (`units: "mm"`, target bbox ± tol, expected shells, `min_wall_mm`, `max_overhang_area_pct`, `brim_margin_mm`, declared bores/D-holes with fastener standards, `required_checks`) with deterministic exit codes (`0` pass, `1` requirement failed, `2` invalid contract). Includes active ray probes for declared holes: axial bore-clear & blind-depth probes (ray reach derived from projected mesh extent along the bore axis, never a fixed cap), 4-quadrant material-around breakout checks, median-of-3 jittered radial ring diameter sampling (immune to tessellation-edge leaks), and D-hole flat splitting (`r · cos(φ)`). Reports separate `checked`, `unchecked`, and `exclusions` lists so digital screens are never conflated with physical fit, load, thermal, or shrinkage qualification.
+- **`--verify-roundtrip` + `manifest.json` (Export Round-Trip Audit):** Re-imports exported `.3mf`/`.stl` bytes via `forma_core::import`, re-checks topology + mm bbox, and emits a SHA-256 export audit `manifest.json` (distinct from the shipped `forma.print-handoff.v1` orientation/material handoff manifest above).
+
+### Tier 2 — `Planned / Upstream-Tracked`: Print-Native CAD, Splitting & Plate Nesting (~2.8k LOC, 0 new crates)
 - **SLA Suction-Cup & Trapped-Cavity Detector:** Slice-graph tracking of CW inner loops across `section_z` + enclosed negative shells (`~20–60 ms`), plus **auto-hollow + lowest-Z drain & top vent holes** (`solidify_mesh` + boolean plugs).
 - **Multi-Part & Multi-Plate 2D Nesting (`nest.rs`):** Reuses `uv.rs`'s convex-hull rotating calipers + MaxRects packer (`< 10 ms` for 50 parts), including purge-tower exclusion zones and automatic multi-plate spillover (`plate_1.json`, `plate_2.json`, ...).
 - **Auto-Split Oversized Parts (`split.rs`):** Minimum-cross-section `bisect_mesh` + interlocking **15° dovetail** or **clearance-compensated alignment pin/socket** boolean joints.
@@ -141,7 +145,7 @@ flowchart LR
 - **Coupled Mechanism DFM & Collision-First Mount Selection (`dfm.rs` / `orient.rs`):** Inspired by the mechanical grounding and swing-collision testing (`--hinge=auto`) of *Functionalization / GraFu* ([Zhao et al., SIGGRAPH Asia 2026](https://mingrui-zhao.github.io/Functionalization/), `arXiv:2605.18010`), verifies both **rest-pose anti-fusion clearance** (`>= profile.pip_clearance`) and **full-travel swept clearance** (`swing_clear` / `slide_clear`), flags weak layer-line shear on hinge pins / snap clips during `orient.rs`, and deterministically selects collision-free hinge/rail mount offsets without external template assets or ML weights.
 - **`@forma-3d/print` WASM package.**
 
-### Tier 3 — Slicer CLI Bridge & LAN Fleet Dispatch (opt-in features)
+### Tier 3 — `Planned / Upstream-Tracked`: Slicer CLI Bridge & LAN Fleet Dispatch (opt-in features)
 - **`slicer.rs` (`slicer-cli` feature, 0 extra crates):** Auto-discovers local `orca-slicer`, `BambuStudio`, `prusa-slicer`, or `CuraEngine` via `std::process::Command` to return **exact sliced print time, per-slot AMS grams, purge grams, and layer count**.
 - **`printer_api.rs` (`net-lan` feature, off by default):** Pure-Rust HTTP/1.1 upload & status polling for **Klipper/Moonraker** and **OctoPrint** (plus documented Bambu LAN Developer Mode option).
 - **Closed-Loop Agent Print Workflow:** `forma eval` → `print_check` (visual heatmap + metrics) → `print_prep` (`orient`, `elephant_chamfer`, `split`) → `print_export` (AMS-ready `.3mf`) → optional headless slicer verification.

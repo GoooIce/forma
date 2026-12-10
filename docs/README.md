@@ -1,6 +1,6 @@
 # Forma Documentation
 
-Forma (`v0.4.5`) is a headless, pure-Rust 3D polyhedral modeling engine built for AI agents, edge runtimes, CI pipelines, and developers. It ships as prebuilt native releases across macOS Apple Silicon (`Desktop Core Bundle`), Windows x64 (`Desktop Core Bundle` with static CRT), and Linux static `musl`, alongside the zero-dependency `WASM Distribution` (`forma-3d` for Node.js, Cloudflare Workers, Edge, and browsers), opt-in `Optional Addon` binaries (`forma-print` and `forma-server`), and the Linux-only `Offline Sandbox Kit` (`sandbox/forma.py`).
+Forma (`v0.4.6`) is a headless, pure-Rust 3D polyhedral modeling engine and engineering simulation suite (`10`-crate Cargo workspace) built for AI agents, edge runtimes, CI pipelines, and developers. It ships as prebuilt native releases across macOS Apple Silicon (`Desktop Core Bundle`), Windows x64 (`Desktop Core Bundle` with static CRT), and Linux static `musl`, alongside the zero-dependency `WASM Distribution` (`forma-3d` for Node.js, Cloudflare Workers, Edge, and browsers), opt-in `Optional Addon` binaries (`forma-print`, `forma-cfd`, `forma-fea`, and `forma-server`, with shared internal pure-Rust CAE base `forma-cae`), and the Linux-only `Offline Sandbox Kit` (`sandbox/forma.py`).
 
 ```mermaid
 flowchart LR
@@ -48,7 +48,10 @@ flowchart LR
 | Look up `Forma-Pipe`, `Forma-DSL`, spec topics, and formats | [Reference: Language, units, and formats](reference/language-and-formats.md) |
 | Look up MCP tool schemas, JS/TS/Edge API, and HTTP endpoints | [Reference: MCP, JS/TS, and HTTP APIs](reference/apis.md) |
 | Understand why Forma uses polyhedral invariants and strict budgets | [Explanation: Why Forma exists](explanation/why-forma.md) |
-| Understand the 6-crate workspace and transactional kernel | [Explanation: Architecture](explanation/architecture.md) |
+| Understand the 10-crate workspace and transactional kernel | [Explanation: Architecture](explanation/architecture.md) |
+| Run 3D laminar CFD, `GCI`, `Parametric Sweeps`, and Fluent/OpenFOAM export | [`forma-cfd` README (`crates/forma-cfd/README.md`)](../crates/forma-cfd/README.md) |
+| Run 3D `C3D10` structural/thermal FEA, `GCI`, sweeps, and CalculiX export | [`forma-fea` README (`crates/forma-fea/README.md`)](../crates/forma-fea/README.md) |
+| Look up domain terminology and architectural decisions (`ADR-0001`–`0006`) | [`GLOSSARY.md`](../GLOSSARY.md) · [`ADR-0001`](adr/0001-cross-platform-native-distribution.md) · [`ADR-0002`](adr/0002-forma-pipe-raw-string-literals.md) · [`ADR-0003`](adr/0003-forma-cfd-optional-addon-and-unified-fvm.md) · [`ADR-0004`](adr/0004-minimalist-agent-cfd-and-self-contained-vv.md) · [`ADR-0005`](adr/0005-forma-fea-optional-addon-and-shared-cae-base.md) · [`ADR-0006`](adr/0006-optional-addon-governance-and-scope-boundaries.md) |
 
 ## Agent entry points
 
@@ -62,9 +65,10 @@ These root files are packaged inside the `forma-3d` npm tarball and tuned for co
 
 ## Contributor docs and blueprints
 
-- [`CONTRIBUTING.md`](../CONTRIBUTING.md): Hard budgets for binary size, MCP tokens, strict manifoldness, and opt-in crates.
-- [`ROADMAP.md`](../ROADMAP.md): Project roadmap and milestone status.
-- [`contribute/README.md`](../contribute/README.md): Design blueprints for planned opt-in addons (`forma-print`, `forma-ue`, craftsmanship, retopology feasibility).
+- [`CONTRIBUTING.md`](../CONTRIBUTING.md): Hard budgets for binary size, MCP tokens (`<= 1,000 o200k`), strict manifoldness, and opt-in crates (`ADR-0006`).
+- [`ROADMAP.md`](../ROADMAP.md): `GoooIce/forma` engineering simulation roadmap (`v0.4.6`, delivered `forma-cae`/`forma-cfd`/`forma-fea`/`forma-print`), active closure phase, and `Upstream-Tracked` tracks.
+- [`contribute/README.md`](../contribute/README.md): Delivered pure-Rust simulation/print crates and design blueprints (`forma-print`, `craftsmanship`, `Deferred / Upstream-Tracked` `forma-ue`, and `retopo` feasibility).
+- **Architecture Decision Records (`docs/adr/`):** [`ADR-0001`](adr/0001-cross-platform-native-distribution.md) (cross-platform native release matrix), [`ADR-0002`](adr/0002-forma-pipe-raw-string-literals.md) (raw `Forma-Pipe` string literals), [`ADR-0003`](adr/0003-forma-cfd-optional-addon-and-unified-fvm.md) & [`ADR-0004`](adr/0004-minimalist-agent-cfd-and-self-contained-vv.md) (`forma-cfd` FVM & offline V&V), [`ADR-0005`](adr/0005-forma-fea-optional-addon-and-shared-cae-base.md) (`forma-fea` + shared `forma-cae`), and [`ADR-0006`](adr/0006-optional-addon-governance-and-scope-boundaries.md) (`Optional Addon` governance & `<= 1,000 o200k` core MCP ceiling).
 
 ## Archived benchmark and engineering reports
 

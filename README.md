@@ -149,11 +149,11 @@ Forma is designed for drop-in agent use via **MCP**, **CLI**, **Agent Skills**, 
 - **Full agent integration guide:** [`AGENTS.md`](AGENTS.md)
 - **Constrained-decoding grammar:** [`grammar/forma_pipe.gbnf`](grammar/forma_pipe.gbnf) (`forma spec --gbnf`)
 
-### Cross-engine goal planner
+### Cross-engine goal planner (upstream `Companion App` orchestration example)
 
-Use a single Forma producer for a CAD export, or pass its mesh directly to a renderer. Conditioning and animation are available when a goal calls for them. The goal planner works backward from the requested outputs, selects producers and reuses shared prerequisites. Rigid assembly is one available recipe. [Goal planner guide](https://github.com/wrong-nebula/forma/blob/main/examples/goal-planner/README.md)
+`examples/goal-planner` is an optional upstream Python orchestration example that coordinates separate downstream `Companion Apps` outside Forma core—working backward from requested outputs to select producers and reuse shared prerequisites (such as rigid-assembly or animation workflows). See the [Goal planner guide](https://github.com/wrong-nebula/forma/blob/main/examples/goal-planner/README.md).
 
-Available engines include Forma for geometry and CAD export, [Hullyeah](https://github.com/wrong-nebula/hullyeah) for mesh conditioning and collision hulls, [BoneDry](https://github.com/wrong-nebula/bonedry) for rigging and animation, [Jolteon](https://github.com/wrong-nebula/jolteon) for lighting and rendering, and [RootCause](https://github.com/wrong-nebula/forma/blob/main/examples/goal-planner/README.md#rootcause-environments) for optional world generation.
+Available engines in that upstream example include Forma for geometry and CAD export, [Hullyeah](https://github.com/wrong-nebula/hullyeah) for mesh conditioning and collision hulls, [BoneDry](https://github.com/wrong-nebula/bonedry) for rigging and animation, [Jolteon](https://github.com/wrong-nebula/jolteon) for lighting and rendering, and [RootCause](https://github.com/wrong-nebula/forma/blob/main/examples/goal-planner/README.md#rootcause-environments) for optional world generation. Per [`ADR-0006`](docs/adr/0006-optional-addon-governance-and-scope-boundaries.md), this `Companion App` example is distinct from `GoooIce/forma`'s pure-Rust `Optional Addons` (`forma-print`, `forma-cfd`, `forma-fea`, `forma-server`), which run as standalone zero-Python workspace binaries and opt-in stdio MCP servers.
 
 ### MCP Server Setup (`forma-mcp` / `npx -p forma-3d forma-3d-mcp`)
 
@@ -304,7 +304,7 @@ Start from the [**Documentation Hub (`docs/README.md`)**](docs/README.md) or jum
 | CLI flags, exit codes, and native vs WASM parity | [Reference: CLI (`forma` and `forma-3d`)](docs/reference/cli.md) |
 | `Forma-Pipe`, `Forma-DSL`, units, and format matrix | [Reference: Language, units, and formats](docs/reference/language-and-formats.md) |
 | MCP schemas, JS/TS/Edge API, and HTTP endpoints & limits | [Reference: MCP, JS/TS/Edge, and HTTP APIs](docs/reference/apis.md) |
-| Design rationale, 6-crate workspace, and transactional kernel | [Why Forma exists](docs/explanation/why-forma.md) · [Architecture](docs/explanation/architecture.md) |
+| Design rationale, 10-crate workspace, and transactional kernel | [Why Forma exists](docs/explanation/why-forma.md) · [Architecture](docs/explanation/architecture.md) |
 
 ---
 
@@ -381,8 +381,8 @@ Full logs and methodology: [`docs/EXTENDED_BENCHMARK_REPORT.md`](docs/EXTENDED_B
 Contributions are welcome! Start here:
 
 - **Contributor Guide:** [`CONTRIBUTING.md`](CONTRIBUTING.md) — build/test commands, crate layout, non-negotiable binary/token (`<= 1,000 o200k` core MCP) and manifold budgets, [`ADR-0006`](docs/adr/0006-optional-addon-governance-and-scope-boundaries.md) `Optional Addon` core-touch allowlist (`forma-cli` subcommand dispatch hints plus ADR-approved domain-neutral primitives), and design-review process.
-- **Public Roadmap:** [`ROADMAP.md`](ROADMAP.md) — what works today, planned core improvements, opt-in zero-bloat addons, and companion-app boundaries.
-- **Blueprints & RFCs:** [`contribute/`](contribute/README.md) — detailed specs for [`forma-print`](contribute/forma-print.md) (3D printing DFM & multi-color `.3mf`), [`forma-ue`](contribute/forma-ue.md) (UE5 / OpenUSD), [`craftsmanship`](contribute/craftsmanship.md), and [`retopo`](contribute/retopo.md).
+- **Public Roadmap:** [`ROADMAP.md`](ROADMAP.md) — `GoooIce/forma`'s `v0.4.6` engineering simulation roadmap (`forma-cae`, `forma-cfd`, `forma-fea`, `forma-print`), active closure phase, `Upstream-Tracked` tracks, and `Companion App` boundaries.
+- **Blueprints & ADRs:** [`contribute/`](contribute/README.md) — delivered pure-Rust simulation/print crates and blueprints for [`forma-print`](contribute/forma-print.md), [`craftsmanship`](contribute/craftsmanship.md), `Deferred / Upstream-Tracked` [`forma-ue`](contribute/forma-ue.md), and [`retopo`](contribute/retopo.md), governed by [`GLOSSARY.md`](GLOSSARY.md) and [`ADR-0001`–`0006`](docs/adr/0006-optional-addon-governance-and-scope-boundaries.md).
 
 ---
 

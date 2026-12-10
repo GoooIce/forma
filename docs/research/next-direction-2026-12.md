@@ -1,9 +1,15 @@
 # Forma 仓库下一阶段演进方向调研报告
 
+> [!NOTE]
+> **历史调研快照（2026-12-08）**：本报告基于 `HEAD = 488be46`（8 crate workspace，尚未引入 `forma-cae` / `forma-fea`）时的代码与外部调研形成，保留作为决策背景档案。此后演进状态如下：
+> - **`#1 forma-fea`（含共享底座 `crates/forma-cae`）已在 PR #33 交付合入**，当前 `GoooIce/forma` 为 `v0.4.6` 10-crate workspace。
+> - **最终 `Case Spec`、求解器与 opt-in MCP 契约（`fea_run`、`fea_inspect`、`fea_compare`、`fea_lint_inp`）以 [`ADR-0005`](../adr/0005-forma-fea-optional-addon-and-shared-cae-base.md) 为准**，已取代本报告第 4 节中的早期探索性 TOML 片段与 `fea_materials` 工具草案。
+> - **核心 MCP `<= 1,000 o200k` 预算与 `Optional Addon` 治理以 [`ADR-0006`](../adr/0006-optional-addon-governance-and-scope-boundaries.md) 为准**；v1 之后的 `forma-print` → `forma-fea` 交接契约（`forma.print-handoff.v1`）与离线 Agent E2E 可观测性基准以 [`Spec #38`](https://github.com/GoooIce/forma/issues/38) 为准。
+
 - **调研日期**：2026-12-08
 - **代码基线**：`forma` `v0.4.6`（`HEAD = 488be46`，PR #24 `feat(cfd)` 已合入；`origin = GoooIce/forma`，较 `upstream = wrong-nebula/forma` 本地基线 `20fd619` 领先 57 个提交）
 - **调研范围**：全仓 8 个 Rust workspace crate（实测 `77,142` 行核心/插件源码）、4 份 ADR、5 份 `contribute/` 蓝图、`research/` 离线知识库、GitHub Issues/PRs（`origin` 与 `upstream`），以及 FEA / 机器人仿真 / 3D 打印切片器 / UE5 / CNC CAM / KiCad 等外部一手规范与开源仓库。
-- **保存路径说明**：本报告落盘于 `docs/research/next-direction-2026-12.md`，未写入 `research/` 目录。原因经核实：`research/` 是 `forma-print` 专用的离线 RAG 语料库，受 `research/scripts/validate_kb.py`（5 阶段校验、5 MiB 体积上限、严格 JSON Schema 与 SQLite 索引一致性）约束；同时需注意 `package.json:44-55` 的 `"files"` 白名单包含 `"docs/"`，本文件（约数十 KB 纯文本）不会破坏校验或构建，若后续希望 npm 包 `forma-3d` 不打包内部调研文档，可在发布前通过 `.npmignore` 或精细化 `package.json` `files` 排除 `docs/research/`。
+- **保存路径说明**：本报告落盘于 `docs/research/next-direction-2026-12.md`，未写入 `research/` 目录。原因经核实：`research/` 是 `forma-print` 专用的离线 RAG 语料库，受 `research/scripts/validate_kb.py`（5 阶段校验、5 MiB 体积上限、严格 JSON Schema 与 SQLite 索引一致性）约束；同时 `package.json` 的 `"files"` 已显式包含 `"!docs/research/**"`（并由 `crates/forma-fea/tests/e2e_fea.rs` 自动化测试守卫），因此内部调研文档不会被打入 `forma-3d` npm 包。
 
 ---
 
