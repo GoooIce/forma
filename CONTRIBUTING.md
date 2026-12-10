@@ -12,15 +12,25 @@ cargo build --release     # native CLI + MCP binaries
 npm run build:wasm && npm test   # WASM bundle + npm smoke tests
 ```
 
-Optional crates (excluded from `default-members`): `cargo build --release -p forma-server`.
+Optional crates (excluded from `default-members` for `0` bytes core footprint; `forma-cae` is an internal shared library used by `forma-cfd` and `forma-fea`):
 
-## Repo Layout
+```bash
+cargo build --locked --release -p forma-print -p forma-cfd -p forma-fea -p forma-server
+cargo test  --locked --release -p forma-print -p forma-cae -p forma-cfd -p forma-fea -p forma-server
+```
+
+## Repo Layout (10 Workspace Crates)
 
 - `crates/forma-core` — mesh kernel, booleans, ops, UVs, spatial queries, preview renderer, import/export
-- `crates/forma-lang` — `Forma-Pipe` DSL, parser, evaluator, GBNF grammar
-- `crates/forma-cli` / `forma-mcp` / `forma-wasm` — CLI, stdio MCP server, and `forma-3d` WASM package
-- `crates/forma-server` — opt-in headless HTTP worker
-- `contribute/` — blueprints and notes for upcoming features and addons
+- `crates/forma-lang` — `Forma-Pipe` and `Forma-DSL` modeling languages, parsers, evaluator, GBNF grammar
+- `crates/forma-cli` / `forma-mcp` / `forma-wasm` — native CLI, stdio MCP server, and `forma-3d` `WASM Distribution`
+- `crates/forma-server` — opt-in headless HTTP worker (`Optional Addon`)
+- `crates/forma-print` — opt-in 3D printing DFM, auto-orientation (`forma.print-handoff.v1`), and multi-color `.3mf` (`Optional Addon`)
+- `crates/forma-cae` — internal opt-in shared pure-Rust CAE base (`mesher`, `Boundary Patch`, `Physics Hook`, `GCI`/`MMS`, `charts`/`slice`, verification bridge; [`ADR-0005`](docs/adr/0005-forma-fea-optional-addon-and-shared-cae-base.md))
+- `crates/forma-cfd` — opt-in laminar CFD `Screening Solver` & Fluent/OpenFOAM exporter (`Optional Addon`; [`ADR-0003`](docs/adr/0003-forma-cfd-optional-addon-and-unified-fvm.md), [`ADR-0004`](docs/adr/0004-minimalist-agent-cfd-and-self-contained-vv.md))
+- `crates/forma-fea` — opt-in `C3D10` structural/thermal FEA `Screening Solver` & CalculiX exporter (`Optional Addon`; [`ADR-0005`](docs/adr/0005-forma-fea-optional-addon-and-shared-cae-base.md))
+- `GLOSSARY.md` & `docs/adr/` — canonical domain vocabulary and Architecture Decision Records (`ADR-0001`–`ADR-0006`)
+- `contribute/` — blueprints and upstream-tracked design notes for features and addons
 
 ## Four Rules to Keep in Mind
 

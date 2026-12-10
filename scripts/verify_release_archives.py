@@ -19,6 +19,8 @@ import zipfile
 
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 EXPECTED_MCP_TOOLS = ["eval", "export", "inspect", "tx"]
+EXPECTED_CFD_MCP_TOOLS = ["cfd_compare", "cfd_inspect", "cfd_lint_udf", "cfd_run"]
+EXPECTED_FEA_MCP_TOOLS = ["fea_compare", "fea_inspect", "fea_lint_inp", "fea_run"]
 EXPECTED_SANDBOX_ENTRIES = ["SKILL.md", "forma", "forma.py"]
 
 _SANDBOX_CHECK_CODE = r"""
@@ -66,6 +68,37 @@ def _run_bytes(
     return proc.returncode, stdout, stderr
 
 
+def _verify_mcp_server(
+    cmd: list[str],
+    *,
+    expected_server_name: str,
+    expected_tools: list[str],
+    label: str,
+) -> None:
+    mcp_req = (
+        b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n'
+        b'{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}\n'
+    )
+    rc, mcp_out, mcp_err = _run_bytes(cmd, stdin_bytes=mcp_req, timeout=15.0)
+    if rc != 0:
+        raise AssertionError(f"{label} exited {rc}: stdout={mcp_out!r} stderr={mcp_err!r}")
+    lines = [ln for ln in mcp_out.splitlines() if ln.strip()]
+    if len(lines) != 2:
+        raise AssertionError(f"Expected 2 JSON-RPC lines from {label}, got {len(lines)}: {mcp_out!r}")
+    init_resp = json.loads(lines[0])
+    list_resp = json.loads(lines[1])
+    server_name = init_resp.get("result", {}).get("serverInfo", {}).get("name")
+    if server_name != expected_server_name:
+        raise AssertionError(
+            f"Unexpected {label} initialize serverInfo.name: expected {expected_server_name!r}, got {init_resp!r}"
+        )
+    tools = sorted(t["name"] for t in list_resp.get("result", {}).get("tools", []))
+    if tools != expected_tools:
+        raise AssertionError(
+            f"Unexpected {label} tools: expected {expected_tools}, got {tools}"
+        )
+
+
 def verify_binaries(
     bin_dir: pathlib.Path,
     *,
@@ -76,6 +109,8 @@ def verify_binaries(
     mcp_bin = _bin_path(bin_dir, "forma-mcp", exe_ext)
     print_bin = _bin_path(bin_dir, "forma-print", exe_ext)
     server_bin = _bin_path(bin_dir, "forma-server", exe_ext)
+    cfd_bin = _bin_path(bin_dir, "forma-cfd", exe_ext)
+    fea_bin = _bin_path(bin_dir, "forma-fea", exe_ext)
 
     # 1. forma --version and eval --strict with CRLF line continuation + GLB/PNG output
     rc, out, err = _run_bytes([str(forma_bin), "--version"])
@@ -102,24 +137,12 @@ def verify_binaries(
         raise AssertionError(f"Invalid PNG signature at {png_path}: {png_bytes[:8]!r}")
 
     # 2. forma-mcp stdio JSON-RPC 2.0 initialize + tools/list
-    mcp_req = (
-        b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n'
-        b'{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}\n'
+    _verify_mcp_server(
+        [str(mcp_bin)],
+        expected_server_name="forma-mcp",
+        expected_tools=EXPECTED_MCP_TOOLS,
+        label="forma-mcp",
     )
-    rc, mcp_out, mcp_err = _run_bytes([str(mcp_bin)], stdin_bytes=mcp_req, timeout=15.0)
-    if rc != 0:
-        raise AssertionError(f"forma-mcp exited {rc}: stdout={mcp_out!r} stderr={mcp_err!r}")
-    lines = [ln for ln in mcp_out.splitlines() if ln.strip()]
-    if len(lines) != 2:
-        raise AssertionError(f"Expected 2 JSON-RPC lines from forma-mcp, got {len(lines)}: {mcp_out!r}")
-    init_resp = json.loads(lines[0])
-    list_resp = json.loads(lines[1])
-    server_name = init_resp.get("result", {}).get("serverInfo", {}).get("name")
-    if server_name != "forma-mcp":
-        raise AssertionError(f"Unexpected MCP initialize serverInfo.name: {init_resp!r}")
-    tools = sorted(t["name"] for t in list_resp.get("result", {}).get("tools", []))
-    if tools != EXPECTED_MCP_TOOLS:
-        raise AssertionError(f"Unexpected MCP tools: expected {EXPECTED_MCP_TOOLS}, got {tools}")
 
     # 3. forma-print --version and profiles --json
     rc, out, err = _run_bytes([str(print_bin), "--version"])
@@ -140,6 +163,42 @@ def verify_binaries(
         raise AssertionError(
             f"Unexpected forma-server --version (rc={rc}): stdout={out!r} stderr={err!r}"
         )
+
+    # 5. forma-cfd --version, spec, and opt-in --mcp stdio JSON-RPC 2.0
+    rc, out, err = _run_bytes([str(cfd_bin), "--version"])
+    if rc != 0 or not out.strip().startswith("forma-cfd "):
+        raise AssertionError(
+            f"Unexpected forma-cfd --version (rc={rc}): stdout={out!r} stderr={err!r}"
+        )
+    rc, out, err = _run_bytes([str(cfd_bin), "spec"])
+    if rc != 0 or "forma-cfd" not in out or "[bc." not in out:
+        raise AssertionError(
+            f"Unexpected forma-cfd spec output (rc={rc}): stdout={out!r} stderr={err!r}"
+        )
+    _verify_mcp_server(
+        [str(cfd_bin), "--mcp"],
+        expected_server_name="forma-cfd-mcp",
+        expected_tools=EXPECTED_CFD_MCP_TOOLS,
+        label="forma-cfd --mcp",
+    )
+
+    # 6. forma-fea --version, spec --presets, and opt-in --mcp stdio JSON-RPC 2.0
+    rc, out, err = _run_bytes([str(fea_bin), "--version"])
+    if rc != 0 or not out.strip().startswith("forma-fea "):
+        raise AssertionError(
+            f"Unexpected forma-fea --version (rc={rc}): stdout={out!r} stderr={err!r}"
+        )
+    rc, out, err = _run_bytes([str(fea_bin), "spec", "--presets"])
+    if rc != 0 or "forma-fea" not in out or "al_6061_t6" not in out or "pla_fdm" not in out:
+        raise AssertionError(
+            f"Unexpected forma-fea spec --presets output (rc={rc}): stdout={out!r} stderr={err!r}"
+        )
+    _verify_mcp_server(
+        [str(fea_bin), "--mcp"],
+        expected_server_name="forma-fea-mcp",
+        expected_tools=EXPECTED_FEA_MCP_TOOLS,
+        label="forma-fea --mcp",
+    )
 
 
 def verify_sandbox_zip(sandbox_zip: pathlib.Path, *, work_dir: pathlib.Path) -> None:
@@ -180,7 +239,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--bin-dir",
         required=True,
         type=pathlib.Path,
-        help="Directory containing extracted forma, forma-mcp, forma-print, and forma-server binaries.",
+        help="Directory containing extracted forma, forma-mcp, forma-print, forma-server, forma-cfd, and forma-fea binaries.",
     )
     parser.add_argument(
         "--exe-ext",
