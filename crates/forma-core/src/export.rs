@@ -2013,6 +2013,25 @@ fn resolve_blender_candidates(
     candidates
 }
 
+/// Return ordered Blender executable candidates matching [`write_blend_from_glb_bytes`] discovery:
+/// `BLENDER_BIN` if set and non-empty, otherwise `"blender"` on `PATH` followed by platform
+/// standard installation locations (macOS `/Applications/Blender.app/...` or Windows
+/// `%ProgramFiles%\Blender Foundation\Blender *\blender.exe`, newest version first).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn blender_candidates() -> Vec<String> {
+    let env_bin = std::env::var("BLENDER_BIN").ok();
+    let platform = current_blender_platform();
+    let program_files = if platform == BlenderPlatform::Windows {
+        let env_pf = std::env::var("ProgramFiles")
+            .or_else(|_| std::env::var("PROGRAMFILES"))
+            .ok();
+        Some(windows_program_files_root(env_pf.as_deref()))
+    } else {
+        None
+    };
+    resolve_blender_candidates(env_bin.as_deref(), platform, program_files.as_deref())
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn blender_python_expr(tmp_glb: &Path, abs_out: &Path) -> Result<String, String> {
     let tmp_glb_json = serde_json::to_string(tmp_glb.to_string_lossy().as_ref())
@@ -2069,18 +2088,7 @@ pub fn write_blend_from_glb_bytes(glb_bytes: &[u8], out: &Path) -> Result<(), St
         }
     };
 
-    let env_bin = std::env::var("BLENDER_BIN").ok();
-    let platform = current_blender_platform();
-    let program_files = if platform == BlenderPlatform::Windows {
-        let env_pf = std::env::var("ProgramFiles")
-            .or_else(|_| std::env::var("PROGRAMFILES"))
-            .ok();
-        Some(windows_program_files_root(env_pf.as_deref()))
-    } else {
-        None
-    };
-    let candidates =
-        resolve_blender_candidates(env_bin.as_deref(), platform, program_files.as_deref());
+    let candidates = blender_candidates();
 
     let timeout_secs: u64 = std::env::var("BLENDER_TIMEOUT_SECS")
         .ok()
