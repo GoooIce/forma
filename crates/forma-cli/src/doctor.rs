@@ -5,7 +5,7 @@
 //! 2. `Optional Addons` (`forma-print`, `forma-cfd`, `forma-fea`, `forma-server`)
 //! 3. Optional external `Companion App` / `Reference Solver` tools (`blender`, `ccx`, `docker`, `openfoam`)
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::fmt::Write as FmtWrite;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -67,45 +67,238 @@ impl DiscoverySource {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CoreRole {
+    CoreCli,
+    CoreMcp,
+}
+
+impl CoreRole {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::CoreCli => "core_cli",
+            Self::CoreMcp => "core_mcp",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExternalToolCategory {
+    CompanionApp,
+    ReferenceSolver,
+}
+
+impl ExternalToolCategory {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::CompanionApp => "companion_app",
+            Self::ReferenceSolver => "reference_solver",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
-struct CoreEntry {
+struct ProbeBase {
     name: &'static str,
-    role: &'static str,
-    required: bool,
     status: CheckStatus,
     path: Option<PathBuf>,
     source: Option<DiscoverySource>,
     executable: bool,
     version: Option<String>,
-    version_match: Option<bool>,
     detail: Option<String>,
+}
+
+impl ProbeBase {
+    fn missing(name: &'static str, detail: impl Into<String>) -> Self {
+        Self {
+            name,
+            status: CheckStatus::Missing,
+            path: None,
+            source: None,
+            executable: false,
+            version: None,
+            detail: Some(detail.into()),
+        }
+    }
+
+    fn ok(
+        name: &'static str,
+        path: PathBuf,
+        source: DiscoverySource,
+        version: Option<String>,
+    ) -> Self {
+        Self {
+            name,
+            status: CheckStatus::Ok,
+            path: Some(path),
+            source: Some(source),
+            executable: true,
+            version,
+            detail: None,
+        }
+    }
+
+    fn issue(
+        name: &'static str,
+        status: CheckStatus,
+        path: Option<PathBuf>,
+        source: Option<DiscoverySource>,
+        executable: bool,
+        version: Option<String>,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            name,
+            status,
+            path,
+            source,
+            executable,
+            version,
+            detail: Some(detail.into()),
+        }
+    }
+
+    fn to_json_map(&self) -> Map<String, Value> {
+        let mut map = Map::new();
+        map.insert("name".into(), json!(self.name));
+        map.insert("status".into(), json!(self.status.as_str()));
+        map.insert(
+            "path".into(),
+            json!(self.path.as_ref().map(|p| p.display().to_string())),
+        );
+        map.insert(
+            "source".into(),
+            json!(self.source.map(DiscoverySource::as_str)),
+        );
+        map.insert("executable".into(), json!(self.executable));
+        map.insert("version".into(), json!(self.version));
+        map.insert("detail".into(), json!(self.detail));
+        map
+    }
+
+    fn format_error_line(&self) -> String {
+        let msg = self.detail.as_deref().unwrap_or("diagnostic check failed");
+        match self.path.as_deref() {
+            Some(p) => format!("{} ({}): {msg}", self.name, p.display()),
+            None => format!("{}: {msg}", self.name),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CoreEntry {
+    role: CoreRole,
+    required: bool,
+    version_match: Option<bool>,
+    probe: ProbeBase,
+}
+
+impl CoreEntry {
+    fn to_json(&self) -> Value {
+        let mut map = self.probe.to_json_map();
+        map.insert("role".into(), json!(self.role.as_str()));
+        map.insert("required".into(), json!(self.required));
+        map.insert("version_match".into(), json!(self.version_match));
+        Value::Object(map)
+    }
 }
 
 #[derive(Debug, Clone)]
 struct AddonEntry {
-    name: &'static str,
     subcommand: Option<&'static str>,
-    status: CheckStatus,
-    path: Option<PathBuf>,
-    source: Option<DiscoverySource>,
-    executable: bool,
-    version: Option<String>,
     version_match: Option<bool>,
-    detail: Option<String>,
+    probe: ProbeBase,
+}
+
+impl AddonEntry {
+    fn to_json(&self) -> Value {
+        let mut map = self.probe.to_json_map();
+        map.insert("subcommand".into(), json!(self.subcommand));
+        map.insert("optional".into(), json!(true));
+        map.insert("version_match".into(), json!(self.version_match));
+        Value::Object(map)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ExternalToolMeta {
+    name: &'static str,
+    category: ExternalToolCategory,
+    hint: &'static str,
+    binary: Option<&'static str>,
 }
 
 #[derive(Debug, Clone)]
 struct ExternalToolEntry {
-    name: &'static str,
-    category: &'static str,
-    hint: &'static str,
-    binary: Option<&'static str>,
-    status: CheckStatus,
-    path: Option<PathBuf>,
-    source: Option<DiscoverySource>,
-    executable: bool,
-    version: Option<String>,
-    detail: Option<String>,
+    meta: ExternalToolMeta,
+    probe: ProbeBase,
+}
+
+impl ExternalToolEntry {
+    fn to_json(&self) -> Value {
+        let mut map = self.probe.to_json_map();
+        map.insert("category".into(), json!(self.meta.category.as_str()));
+        map.insert("binary".into(), json!(self.meta.binary));
+        map.insert("optional".into(), json!(true));
+        Value::Object(map)
+    }
+}
+
+struct RowFormatter<'a> {
+    probe: &'a ProbeBase,
+    missing_hint: Option<&'a str>,
+    ok_fallback_label: Option<&'a str>,
+    show_version_on_issue: bool,
+}
+
+impl RowFormatter<'_> {
+    fn write_to(&self, out: &mut String) {
+        let p = self.probe;
+        let _ = write!(out, "  {} {:<13}", p.status.badge(), p.name);
+        match p.status {
+            CheckStatus::Missing => {
+                let msg = p.detail.as_deref().unwrap_or("missing (optional)");
+                if let Some(hint) = self.missing_hint {
+                    let _ = writeln!(out, " {msg} — {hint}");
+                } else {
+                    let _ = writeln!(out, " {msg}");
+                }
+            }
+            CheckStatus::Ok => {
+                if let Some(ver) = p.version.as_deref() {
+                    let _ = write!(out, " {ver}");
+                } else if let Some(label) = self.ok_fallback_label {
+                    let _ = write!(out, " {label}");
+                }
+                if let Some(path) = p.path.as_deref() {
+                    let _ = write!(out, "  {}", path.display());
+                }
+                if let Some(src) = p.source {
+                    let _ = write!(out, " ({})", src.as_str());
+                }
+                out.push('\n');
+            }
+            CheckStatus::Warn | CheckStatus::Error => {
+                if self.show_version_on_issue {
+                    if let Some(ver) = p.version.as_deref() {
+                        let _ = write!(out, " {ver}");
+                    }
+                    if let Some(path) = p.path.as_deref() {
+                        let _ = write!(out, "  {}", path.display());
+                    }
+                } else if let Some(path) = p.path.as_deref() {
+                    let _ = write!(out, " {}", path.display());
+                }
+                if let Some(src) = p.source {
+                    let _ = write!(out, " ({})", src.as_str());
+                }
+                if let Some(detail) = p.detail.as_deref() {
+                    let _ = write!(out, " — {detail}");
+                }
+                out.push('\n');
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -166,7 +359,9 @@ pub fn run(args: &[String], version: &'static str) -> ! {
                 process::exit(2);
             }
             other => {
-                eprintln!("ERR: unexpected argument '{other}' for `forma doctor`. Run `forma --help`.");
+                eprintln!(
+                    "ERR: unexpected argument '{other}' for `forma doctor`. Run `forma --help`."
+                );
                 process::exit(2);
             }
         }
@@ -191,9 +386,10 @@ fn collect_report(version: &'static str) -> DoctorReport {
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf));
 
-    let forma_entry = check_core_forma(&current_exe, version);
-    let mcp_entry = check_core_mcp(exe_dir.as_deref(), version);
-    let core = vec![forma_entry, mcp_entry];
+    let core = vec![
+        check_core_forma(&current_exe, version),
+        check_core_mcp(exe_dir.as_deref(), version),
+    ];
 
     let addon_specs: [(&str, Option<&str>); 4] = [
         ("forma-print", Some("print")),
@@ -213,25 +409,13 @@ fn collect_report(version: &'static str) -> DoctorReport {
         check_openfoam(),
     ];
 
-    let mut errors = Vec::new();
-    for entry in &core {
-        if entry.status == CheckStatus::Error {
-            errors.push(format_error_line(
-                entry.name,
-                entry.path.as_deref(),
-                entry.detail.as_deref(),
-            ));
-        }
-    }
-    for entry in &addons {
-        if entry.status == CheckStatus::Error {
-            errors.push(format_error_line(
-                entry.name,
-                entry.path.as_deref(),
-                entry.detail.as_deref(),
-            ));
-        }
-    }
+    let errors = core
+        .iter()
+        .map(|e| &e.probe)
+        .chain(addons.iter().map(|e| &e.probe))
+        .filter(|p| p.status == CheckStatus::Error)
+        .map(ProbeBase::format_error_line)
+        .collect();
 
     DoctorReport {
         forma_version: version,
@@ -242,195 +426,194 @@ fn collect_report(version: &'static str) -> DoctorReport {
     }
 }
 
-fn format_error_line(name: &str, path: Option<&Path>, detail: Option<&str>) -> String {
-    let msg = detail.unwrap_or("diagnostic check failed");
-    match path {
-        Some(p) => format!("{name} ({}): {msg}", p.display()),
-        None => format!("{name}: {msg}"),
-    }
-}
-
 fn check_core_forma(
     current_exe: &Result<PathBuf, std::io::Error>,
     version: &'static str,
 ) -> CoreEntry {
-    match current_exe {
-        Ok(path) => {
-            if is_executable_file(path) {
-                CoreEntry {
-                    name: "forma",
-                    role: "core_cli",
-                    required: true,
-                    status: CheckStatus::Ok,
-                    path: Some(path.clone()),
-                    source: Some(DiscoverySource::SelfExe),
-                    executable: true,
-                    version: Some(version.to_string()),
-                    version_match: Some(true),
-                    detail: None,
-                }
-            } else {
-                CoreEntry {
-                    name: "forma",
-                    role: "core_cli",
-                    required: true,
-                    status: CheckStatus::Error,
-                    path: Some(path.clone()),
-                    source: Some(DiscoverySource::SelfExe),
-                    executable: false,
-                    version: Some(version.to_string()),
-                    version_match: Some(true),
-                    detail: Some("core binary is missing or not executable".to_string()),
-                }
-            }
-        }
-        Err(e) => CoreEntry {
-            name: "forma",
-            role: "core_cli",
-            required: true,
-            status: CheckStatus::Error,
-            path: None,
-            source: Some(DiscoverySource::SelfExe),
-            executable: false,
-            version: Some(version.to_string()),
-            version_match: Some(true),
-            detail: Some(format!("failed to locate running `forma` binary: {e}")),
-        },
+    let probe = match current_exe {
+        Ok(path) if is_executable_file(path) => ProbeBase::ok(
+            "forma",
+            path.clone(),
+            DiscoverySource::SelfExe,
+            Some(version.to_string()),
+        ),
+        Ok(path) => ProbeBase::issue(
+            "forma",
+            CheckStatus::Error,
+            Some(path.clone()),
+            Some(DiscoverySource::SelfExe),
+            false,
+            Some(version.to_string()),
+            "core binary is missing or not executable",
+        ),
+        Err(e) => ProbeBase::issue(
+            "forma",
+            CheckStatus::Error,
+            None,
+            Some(DiscoverySource::SelfExe),
+            false,
+            Some(version.to_string()),
+            format!("failed to locate running `forma` binary: {e}"),
+        ),
+    };
+    CoreEntry {
+        role: CoreRole::CoreCli,
+        required: true,
+        version_match: Some(true),
+        probe,
     }
 }
 
-fn check_core_mcp(exe_dir: Option<&Path>, expected_version: &str) -> CoreEntry {
-    match locate_forma_binary("forma-mcp", exe_dir) {
-        LocatedBinary::Missing => CoreEntry {
-            name: "forma-mcp",
-            role: "core_mcp",
-            required: false,
-            status: CheckStatus::Missing,
-            path: None,
-            source: None,
-            executable: false,
-            version: None,
-            version_match: None,
-            detail: Some(
-                "missing (optional) — CLI-only / Offline Sandbox Kit; required for MCP hosts"
-                    .to_string(),
+struct FormaBinaryProbe<'a> {
+    name: &'static str,
+    exe_dir: Option<&'a Path>,
+    missing_detail: &'static str,
+    probe_args: &'static [&'static str],
+    stdin_bytes: Option<&'static [u8]>,
+    probe_label: &'static str,
+    expected_version: &'a str,
+}
+
+fn probe_forma_binary(
+    spec: &FormaBinaryProbe<'_>,
+    parse_version: impl FnOnce(&str) -> Result<String, String>,
+) -> (ProbeBase, Option<bool>) {
+    let name = spec.name;
+    match locate_forma_binary(name, spec.exe_dir) {
+        LocatedBinary::Missing => (ProbeBase::missing(name, spec.missing_detail), None),
+        LocatedBinary::BrokenSymlink { path, source } => (
+            ProbeBase::issue(
+                name,
+                CheckStatus::Error,
+                Some(path),
+                Some(source),
+                false,
+                None,
+                "broken symlink",
             ),
-        },
-        LocatedBinary::BrokenSymlink { path, source } => CoreEntry {
-            name: "forma-mcp",
-            role: "core_mcp",
-            required: false,
-            status: CheckStatus::Error,
-            path: Some(path),
-            source: Some(source),
-            executable: false,
-            version: None,
-            version_match: None,
-            detail: Some("broken symlink".to_string()),
-        },
+            None,
+        ),
         LocatedBinary::Found { path, source } => {
             if !is_executable_file(&path) {
-                return CoreEntry {
-                    name: "forma-mcp",
-                    role: "core_mcp",
-                    required: false,
-                    status: CheckStatus::Error,
-                    path: Some(path),
-                    source: Some(source),
-                    executable: false,
-                    version: None,
-                    version_match: None,
-                    detail: Some("file is not executable (missing execute permission)".to_string()),
-                };
+                return (
+                    ProbeBase::issue(
+                        name,
+                        CheckStatus::Error,
+                        Some(path),
+                        Some(source),
+                        false,
+                        None,
+                        "file is not executable (missing execute permission)",
+                    ),
+                    None,
+                );
             }
 
-            match run_probe(&path, &[], Some(MCP_INIT_REQUEST), PROBE_TIMEOUT) {
-                ProbeOutcome::SpawnFailed(e) => CoreEntry {
-                    name: "forma-mcp",
-                    role: "core_mcp",
-                    required: false,
-                    status: CheckStatus::Error,
-                    path: Some(path),
-                    source: Some(source),
-                    executable: false,
-                    version: None,
-                    version_match: None,
-                    detail: Some(format!("failed to execute: {e}")),
-                },
-                ProbeOutcome::TimedOut => CoreEntry {
-                    name: "forma-mcp",
-                    role: "core_mcp",
-                    required: false,
-                    status: CheckStatus::Error,
-                    path: Some(path),
-                    source: Some(source),
-                    executable: true,
-                    version: None,
-                    version_match: None,
-                    detail: Some("MCP initialize probe timed out (5s)".to_string()),
-                },
+            match run_probe(&path, spec.probe_args, spec.stdin_bytes, PROBE_TIMEOUT) {
+                ProbeOutcome::SpawnFailed(e) => (
+                    ProbeBase::issue(
+                        name,
+                        CheckStatus::Error,
+                        Some(path),
+                        Some(source),
+                        false,
+                        None,
+                        format!("failed to execute: {e}"),
+                    ),
+                    None,
+                ),
+                ProbeOutcome::TimedOut => (
+                    ProbeBase::issue(
+                        name,
+                        CheckStatus::Error,
+                        Some(path),
+                        Some(source),
+                        true,
+                        None,
+                        format!("{} probe timed out (5s)", spec.probe_label),
+                    ),
+                    None,
+                ),
                 ProbeOutcome::Completed {
                     exit_code,
                     stdout,
                     stderr,
                 } => {
                     if exit_code != Some(0) {
-                        return CoreEntry {
-                            name: "forma-mcp",
-                            role: "core_mcp",
-                            required: false,
-                            status: CheckStatus::Error,
-                            path: Some(path),
-                            source: Some(source),
-                            executable: true,
-                            version: None,
-                            version_match: None,
-                            detail: Some(format_exit_error(exit_code, &stderr, &stdout)),
-                        };
+                        return (
+                            ProbeBase::issue(
+                                name,
+                                CheckStatus::Error,
+                                Some(path),
+                                Some(source),
+                                true,
+                                None,
+                                format_exit_error(exit_code, &stderr, &stdout),
+                            ),
+                            None,
+                        );
                     }
-                    match parse_mcp_initialize_version(&stdout) {
+                    match parse_version(&stdout) {
+                        Ok(found_version) if found_version == spec.expected_version => (
+                            ProbeBase::ok(name, path, source, Some(found_version)),
+                            Some(true),
+                        ),
                         Ok(found_version) => {
-                            let matches = found_version == expected_version;
-                            let detail = if matches {
-                                None
-                            } else {
-                                Some(format!(
-                                    "version mismatch: found {found_version}, expected {expected_version}"
-                                ))
-                            };
-                            CoreEntry {
-                                name: "forma-mcp",
-                                role: "core_mcp",
-                                required: false,
-                                status: if matches {
-                                    CheckStatus::Ok
-                                } else {
-                                    CheckStatus::Error
-                                },
-                                path: Some(path),
-                                source: Some(source),
-                                executable: true,
-                                version: Some(found_version),
-                                version_match: Some(matches),
-                                detail,
-                            }
+                            let detail = format!(
+                                "version mismatch: found {found_version}, expected {}",
+                                spec.expected_version
+                            );
+                            (
+                                ProbeBase::issue(
+                                    name,
+                                    CheckStatus::Error,
+                                    Some(path),
+                                    Some(source),
+                                    true,
+                                    Some(found_version),
+                                    detail,
+                                ),
+                                Some(false),
+                            )
                         }
-                        Err(reason) => CoreEntry {
-                            name: "forma-mcp",
-                            role: "core_mcp",
-                            required: false,
-                            status: CheckStatus::Error,
-                            path: Some(path),
-                            source: Some(source),
-                            executable: true,
-                            version: None,
-                            version_match: None,
-                            detail: Some(reason),
-                        },
+                        Err(reason) => (
+                            ProbeBase::issue(
+                                name,
+                                CheckStatus::Error,
+                                Some(path),
+                                Some(source),
+                                true,
+                                None,
+                                reason,
+                            ),
+                            None,
+                        ),
                     }
                 }
             }
         }
+    }
+}
+
+fn check_core_mcp(exe_dir: Option<&Path>, expected_version: &str) -> CoreEntry {
+    let (probe, version_match) = probe_forma_binary(
+        &FormaBinaryProbe {
+            name: "forma-mcp",
+            exe_dir,
+            missing_detail:
+                "missing (optional) — CLI-only / Offline Sandbox Kit; required for MCP hosts",
+            probe_args: &[],
+            stdin_bytes: Some(MCP_INIT_REQUEST),
+            probe_label: "MCP initialize",
+            expected_version,
+        },
+        parse_mcp_initialize_version,
+    );
+    CoreEntry {
+        role: CoreRole::CoreMcp,
+        required: false,
+        version_match,
+        probe,
     }
 }
 
@@ -440,129 +623,82 @@ fn check_addon(
     exe_dir: Option<&Path>,
     expected_version: &str,
 ) -> AddonEntry {
-    match locate_forma_binary(name, exe_dir) {
-        LocatedBinary::Missing => AddonEntry {
+    let (probe, version_match) = probe_forma_binary(
+        &FormaBinaryProbe {
             name,
-            subcommand,
-            status: CheckStatus::Missing,
-            path: None,
-            source: None,
-            executable: false,
-            version: None,
-            version_match: None,
-            detail: Some("missing (optional)".to_string()),
+            exe_dir,
+            missing_detail: "missing (optional)",
+            probe_args: &["--version"],
+            stdin_bytes: None,
+            probe_label: "`--version`",
+            expected_version,
         },
-        LocatedBinary::BrokenSymlink { path, source } => AddonEntry {
-            name,
-            subcommand,
-            status: CheckStatus::Error,
-            path: Some(path),
-            source: Some(source),
-            executable: false,
-            version: None,
-            version_match: None,
-            detail: Some("broken symlink".to_string()),
+        |stdout| {
+            parse_forma_version(name, stdout)
+                .ok_or_else(|| "could not parse version from `--version` output".to_string())
         },
-        LocatedBinary::Found { path, source } => {
-            if !is_executable_file(&path) {
-                return AddonEntry {
-                    name,
-                    subcommand,
-                    status: CheckStatus::Error,
-                    path: Some(path),
-                    source: Some(source),
-                    executable: false,
-                    version: None,
-                    version_match: None,
-                    detail: Some("file is not executable (missing execute permission)".to_string()),
-                };
-            }
+    );
+    AddonEntry {
+        subcommand,
+        version_match,
+        probe,
+    }
+}
 
-            match run_probe(&path, &["--version"], None, PROBE_TIMEOUT) {
-                ProbeOutcome::SpawnFailed(e) => AddonEntry {
-                    name,
-                    subcommand,
-                    status: CheckStatus::Error,
-                    path: Some(path),
-                    source: Some(source),
-                    executable: false,
-                    version: None,
-                    version_match: None,
-                    detail: Some(format!("failed to execute: {e}")),
-                },
-                ProbeOutcome::TimedOut => AddonEntry {
-                    name,
-                    subcommand,
-                    status: CheckStatus::Error,
-                    path: Some(path),
-                    source: Some(source),
-                    executable: true,
-                    version: None,
-                    version_match: None,
-                    detail: Some("`--version` probe timed out (5s)".to_string()),
-                },
-                ProbeOutcome::Completed {
-                    exit_code,
-                    stdout,
-                    stderr,
-                } => {
-                    if exit_code != Some(0) {
-                        return AddonEntry {
-                            name,
-                            subcommand,
-                            status: CheckStatus::Error,
-                            path: Some(path),
-                            source: Some(source),
-                            executable: true,
-                            version: None,
-                            version_match: None,
-                            detail: Some(format_exit_error(exit_code, &stderr, &stdout)),
-                        };
-                    }
-                    match parse_forma_version(name, &stdout) {
-                        Some(found_version) => {
-                            let matches = found_version == expected_version;
-                            let detail = if matches {
-                                None
-                            } else {
-                                Some(format!(
-                                    "version mismatch: found {found_version}, expected {expected_version}"
-                                ))
-                            };
-                            AddonEntry {
-                                name,
-                                subcommand,
-                                status: if matches {
-                                    CheckStatus::Ok
-                                } else {
-                                    CheckStatus::Error
-                                },
-                                path: Some(path),
-                                source: Some(source),
-                                executable: true,
-                                version: Some(found_version),
-                                version_match: Some(matches),
-                                detail,
-                            }
-                        }
-                        None => AddonEntry {
-                            name,
-                            subcommand,
-                            status: CheckStatus::Error,
-                            path: Some(path),
-                            source: Some(source),
-                            executable: true,
-                            version: None,
-                            version_match: None,
-                            detail: Some(
-                                "could not parse version from `--version` output".to_string(),
-                            ),
-                        },
-                    }
-                }
+fn probe_external_tool(
+    meta: ExternalToolMeta,
+    found: Option<(PathBuf, DiscoverySource)>,
+    missing_detail: Option<String>,
+    probe_arg: &str,
+    fallback_version: Option<String>,
+    eval: impl FnOnce(Option<i32>, &str, &str) -> (CheckStatus, Option<String>, Option<String>),
+) -> ExternalToolEntry {
+    let Some((path, source)) = found else {
+        let detail = missing_detail.unwrap_or_else(|| "missing (optional)".to_string());
+        return ExternalToolEntry {
+            meta,
+            probe: ProbeBase::missing(meta.name, detail),
+        };
+    };
+
+    let probe = match run_probe(&path, &[probe_arg], None, PROBE_TIMEOUT) {
+        ProbeOutcome::SpawnFailed(e) => ProbeBase::issue(
+            meta.name,
+            CheckStatus::Warn,
+            Some(path),
+            Some(source),
+            false,
+            fallback_version,
+            format!("failed to execute: {e}"),
+        ),
+        ProbeOutcome::TimedOut => ProbeBase::issue(
+            meta.name,
+            CheckStatus::Warn,
+            Some(path),
+            Some(source),
+            true,
+            fallback_version,
+            format!("`{probe_arg}` probe timed out (5s)"),
+        ),
+        ProbeOutcome::Completed {
+            exit_code,
+            stdout,
+            stderr,
+        } => {
+            let (status, version, detail) = eval(exit_code, &stdout, &stderr);
+            ProbeBase {
+                name: meta.name,
+                status,
+                path: Some(path),
+                source: Some(source),
+                executable: true,
+                version,
+                detail,
             }
         }
-    }
+    };
+
+    ExternalToolEntry { meta, probe }
 }
 
 fn check_blender() -> ExternalToolEntry {
@@ -595,243 +731,95 @@ fn check_blender() -> ExternalToolEntry {
         }
     }
 
-    let Some((path, source)) = found else {
-        let detail = if explicit_env {
-            "missing (optional) — BLENDER_BIN not found or not executable".to_string()
-        } else {
-            "missing (optional)".to_string()
-        };
-        return ExternalToolEntry {
-            name: "blender",
-            category: "companion_app",
-            hint: "Companion App for .blend export",
-            binary: Some("blender"),
-            status: CheckStatus::Missing,
-            path: None,
-            source: None,
-            executable: false,
-            version: None,
-            detail: Some(detail),
-        };
+    let missing_detail = explicit_env
+        .then(|| "missing (optional) — BLENDER_BIN not found or not executable".to_string());
+    let meta = ExternalToolMeta {
+        name: "blender",
+        category: ExternalToolCategory::CompanionApp,
+        hint: "Companion App for .blend export",
+        binary: Some("blender"),
     };
 
-    match run_probe(&path, &["--version"], None, PROBE_TIMEOUT) {
-        ProbeOutcome::SpawnFailed(e) => ExternalToolEntry {
-            name: "blender",
-            category: "companion_app",
-            hint: "Companion App for .blend export",
-            binary: Some("blender"),
-            status: CheckStatus::Warn,
-            path: Some(path),
-            source: Some(source),
-            executable: false,
-            version: None,
-            detail: Some(format!("failed to execute: {e}")),
-        },
-        ProbeOutcome::TimedOut => ExternalToolEntry {
-            name: "blender",
-            category: "companion_app",
-            hint: "Companion App for .blend export",
-            binary: Some("blender"),
-            status: CheckStatus::Warn,
-            path: Some(path),
-            source: Some(source),
-            executable: true,
-            version: None,
-            detail: Some("`--version` probe timed out (5s)".to_string()),
-        },
-        ProbeOutcome::Completed {
-            exit_code,
-            stdout,
-            stderr,
-        } => {
-            let ver = first_non_empty_line(&stdout).or_else(|| first_non_empty_line(&stderr));
+    probe_external_tool(
+        meta,
+        found,
+        missing_detail,
+        "--version",
+        None,
+        |exit_code, stdout, stderr| {
+            let ver = first_non_empty_line(stdout).or_else(|| first_non_empty_line(stderr));
             if exit_code == Some(0) {
-                ExternalToolEntry {
-                    name: "blender",
-                    category: "companion_app",
-                    hint: "Companion App for .blend export",
-                    binary: Some("blender"),
-                    status: CheckStatus::Ok,
-                    path: Some(path),
-                    source: Some(source),
-                    executable: true,
-                    version: ver,
-                    detail: None,
-                }
+                (CheckStatus::Ok, ver, None)
             } else {
-                ExternalToolEntry {
-                    name: "blender",
-                    category: "companion_app",
-                    hint: "Companion App for .blend export",
-                    binary: Some("blender"),
-                    status: CheckStatus::Warn,
-                    path: Some(path),
-                    source: Some(source),
-                    executable: true,
-                    version: ver,
-                    detail: Some(format_exit_error(exit_code, &stderr, &stdout)),
-                }
+                (
+                    CheckStatus::Warn,
+                    ver,
+                    Some(format_exit_error(exit_code, stderr, stdout)),
+                )
             }
-        }
-    }
+        },
+    )
 }
 
 fn check_ccx() -> ExternalToolEntry {
-    let Some(path) = find_executable_in_path("ccx") else {
-        return ExternalToolEntry {
-            name: "ccx",
-            category: "reference_solver",
-            hint: "CalculiX Reference Solver for forma-fea",
-            binary: Some("ccx"),
-            status: CheckStatus::Missing,
-            path: None,
-            source: None,
-            executable: false,
-            version: None,
-            detail: Some("missing (optional)".to_string()),
-        };
+    let found = find_executable_in_path("ccx").map(|p| (p, DiscoverySource::Path));
+    let meta = ExternalToolMeta {
+        name: "ccx",
+        category: ExternalToolCategory::ReferenceSolver,
+        hint: "CalculiX Reference Solver for forma-fea",
+        binary: Some("ccx"),
     };
 
-    match run_probe(&path, &["-v"], None, PROBE_TIMEOUT) {
-        ProbeOutcome::SpawnFailed(e) => ExternalToolEntry {
-            name: "ccx",
-            category: "reference_solver",
-            hint: "CalculiX Reference Solver for forma-fea",
-            binary: Some("ccx"),
-            status: CheckStatus::Warn,
-            path: Some(path),
-            source: Some(DiscoverySource::Path),
-            executable: false,
-            version: None,
-            detail: Some(format!("failed to execute: {e}")),
-        },
-        ProbeOutcome::TimedOut => ExternalToolEntry {
-            name: "ccx",
-            category: "reference_solver",
-            hint: "CalculiX Reference Solver for forma-fea",
-            binary: Some("ccx"),
-            status: CheckStatus::Warn,
-            path: Some(path),
-            source: Some(DiscoverySource::Path),
-            executable: true,
-            version: None,
-            detail: Some("`-v` probe timed out (5s)".to_string()),
-        },
-        ProbeOutcome::Completed {
-            exit_code,
-            stdout,
-            stderr,
-        } => {
-            let ver = extract_ccx_version(&stdout, &stderr);
+    probe_external_tool(
+        meta,
+        found,
+        None,
+        "-v",
+        None,
+        |exit_code, stdout, stderr| {
+            let ver = extract_ccx_version(stdout, stderr);
             if exit_code == Some(0) || ver.is_some() {
-                ExternalToolEntry {
-                    name: "ccx",
-                    category: "reference_solver",
-                    hint: "CalculiX Reference Solver for forma-fea",
-                    binary: Some("ccx"),
-                    status: CheckStatus::Ok,
-                    path: Some(path),
-                    source: Some(DiscoverySource::Path),
-                    executable: true,
-                    version: ver,
-                    detail: None,
-                }
+                (CheckStatus::Ok, ver, None)
             } else {
-                ExternalToolEntry {
-                    name: "ccx",
-                    category: "reference_solver",
-                    hint: "CalculiX Reference Solver for forma-fea",
-                    binary: Some("ccx"),
-                    status: CheckStatus::Warn,
-                    path: Some(path),
-                    source: Some(DiscoverySource::Path),
-                    executable: true,
-                    version: None,
-                    detail: Some(format_exit_error(exit_code, &stderr, &stdout)),
-                }
+                (
+                    CheckStatus::Warn,
+                    None,
+                    Some(format_exit_error(exit_code, stderr, stdout)),
+                )
             }
-        }
-    }
+        },
+    )
 }
 
 fn check_docker() -> ExternalToolEntry {
-    let Some(path) = find_executable_in_path("docker") else {
-        return ExternalToolEntry {
-            name: "docker",
-            category: "reference_solver",
-            hint: "container runtime for CFD/FEA Reference Solvers",
-            binary: Some("docker"),
-            status: CheckStatus::Missing,
-            path: None,
-            source: None,
-            executable: false,
-            version: None,
-            detail: Some("missing (optional)".to_string()),
-        };
+    let found = find_executable_in_path("docker").map(|p| (p, DiscoverySource::Path));
+    let meta = ExternalToolMeta {
+        name: "docker",
+        category: ExternalToolCategory::ReferenceSolver,
+        hint: "container runtime for CFD/FEA Reference Solvers",
+        binary: Some("docker"),
     };
 
     // Strictly use `docker --version` (client-only, zero daemon/network contact).
-    match run_probe(&path, &["--version"], None, PROBE_TIMEOUT) {
-        ProbeOutcome::SpawnFailed(e) => ExternalToolEntry {
-            name: "docker",
-            category: "reference_solver",
-            hint: "container runtime for CFD/FEA Reference Solvers",
-            binary: Some("docker"),
-            status: CheckStatus::Warn,
-            path: Some(path),
-            source: Some(DiscoverySource::Path),
-            executable: false,
-            version: None,
-            detail: Some(format!("failed to execute: {e}")),
-        },
-        ProbeOutcome::TimedOut => ExternalToolEntry {
-            name: "docker",
-            category: "reference_solver",
-            hint: "container runtime for CFD/FEA Reference Solvers",
-            binary: Some("docker"),
-            status: CheckStatus::Warn,
-            path: Some(path),
-            source: Some(DiscoverySource::Path),
-            executable: true,
-            version: None,
-            detail: Some("`--version` probe timed out (5s)".to_string()),
-        },
-        ProbeOutcome::Completed {
-            exit_code,
-            stdout,
-            stderr,
-        } => {
-            let ver = first_non_empty_line(&stdout).or_else(|| first_non_empty_line(&stderr));
+    probe_external_tool(
+        meta,
+        found,
+        None,
+        "--version",
+        None,
+        |exit_code, stdout, stderr| {
+            let ver = first_non_empty_line(stdout).or_else(|| first_non_empty_line(stderr));
             if exit_code == Some(0) {
-                ExternalToolEntry {
-                    name: "docker",
-                    category: "reference_solver",
-                    hint: "container runtime for CFD/FEA Reference Solvers",
-                    binary: Some("docker"),
-                    status: CheckStatus::Ok,
-                    path: Some(path),
-                    source: Some(DiscoverySource::Path),
-                    executable: true,
-                    version: ver,
-                    detail: None,
-                }
+                (CheckStatus::Ok, ver, None)
             } else {
-                ExternalToolEntry {
-                    name: "docker",
-                    category: "reference_solver",
-                    hint: "container runtime for CFD/FEA Reference Solvers",
-                    binary: Some("docker"),
-                    status: CheckStatus::Warn,
-                    path: Some(path),
-                    source: Some(DiscoverySource::Path),
-                    executable: true,
-                    version: ver,
-                    detail: Some(format_exit_error(exit_code, &stderr, &stdout)),
-                }
+                (
+                    CheckStatus::Warn,
+                    ver,
+                    Some(format_exit_error(exit_code, stderr, stdout)),
+                )
             }
-        }
-    }
+        },
+    )
 }
 
 fn check_openfoam() -> ExternalToolEntry {
@@ -839,19 +827,9 @@ fn check_openfoam() -> ExternalToolEntry {
         .map(|p| ("simpleFoam", p))
         .or_else(|| find_executable_in_path("openfoam").map(|p| ("openfoam", p)));
 
-    let Some((bin_name, path)) = resolved else {
-        return ExternalToolEntry {
-            name: "openfoam",
-            category: "reference_solver",
-            hint: "OpenFOAM Reference Solver for forma-cfd",
-            binary: None,
-            status: CheckStatus::Missing,
-            path: None,
-            source: None,
-            executable: false,
-            version: None,
-            detail: Some("missing (optional)".to_string()),
-        };
+    let (bin_name, found) = match resolved {
+        Some((bin, path)) => (Some(bin), Some((path, DiscoverySource::Path))),
+        None => (None, None),
     };
 
     let wm_version = std::env::var("WM_PROJECT_VERSION")
@@ -860,77 +838,48 @@ fn check_openfoam() -> ExternalToolEntry {
         .filter(|v| !v.is_empty())
         .map(|v| format_openfoam_wm_version(&v));
 
-    let probe_arg = if bin_name == "simpleFoam" {
+    let probe_arg = if bin_name == Some("simpleFoam") {
         "-help"
     } else {
         "--version"
     };
 
-    match run_probe(&path, &[probe_arg], None, PROBE_TIMEOUT) {
-        ProbeOutcome::SpawnFailed(e) => ExternalToolEntry {
-            name: "openfoam",
-            category: "reference_solver",
-            hint: "OpenFOAM Reference Solver for forma-cfd",
-            binary: Some(bin_name),
-            status: CheckStatus::Warn,
-            path: Some(path),
-            source: Some(DiscoverySource::Path),
-            executable: false,
-            version: wm_version,
-            detail: Some(format!("failed to execute: {e}")),
-        },
-        ProbeOutcome::TimedOut => ExternalToolEntry {
-            name: "openfoam",
-            category: "reference_solver",
-            hint: "OpenFOAM Reference Solver for forma-cfd",
-            binary: Some(bin_name),
-            status: CheckStatus::Warn,
-            path: Some(path),
-            source: Some(DiscoverySource::Path),
-            executable: true,
-            version: wm_version,
-            detail: Some(format!("`{probe_arg}` probe timed out (5s)")),
-        },
-        ProbeOutcome::Completed {
-            exit_code,
-            stdout,
-            stderr,
-        } => {
-            let probed_version = if bin_name == "simpleFoam" {
-                extract_openfoam_version(&stdout, &stderr, exit_code == Some(0))
+    let meta = ExternalToolMeta {
+        name: "openfoam",
+        category: ExternalToolCategory::ReferenceSolver,
+        hint: "OpenFOAM Reference Solver for forma-cfd",
+        binary: bin_name,
+    };
+
+    let is_simple_foam = bin_name == Some("simpleFoam");
+    probe_external_tool(
+        meta,
+        found,
+        None,
+        probe_arg,
+        wm_version.clone(),
+        |exit_code, stdout, stderr| {
+            let probed_version = if is_simple_foam {
+                extract_openfoam_version(stdout, stderr, exit_code == Some(0))
+            } else if exit_code == Some(0) {
+                first_non_empty_line(stdout).or_else(|| first_non_empty_line(stderr))
             } else {
-                first_non_empty_line(&stdout).or_else(|| first_non_empty_line(&stderr))
+                None
             };
             let version = wm_version.or(probed_version);
-            if bin_name == "simpleFoam" || exit_code == Some(0) || version.is_some() {
-                ExternalToolEntry {
-                    name: "openfoam",
-                    category: "reference_solver",
-                    hint: "OpenFOAM Reference Solver for forma-cfd",
-                    binary: Some(bin_name),
-                    status: CheckStatus::Ok,
-                    path: Some(path),
-                    source: Some(DiscoverySource::Path),
-                    executable: true,
-                    version,
-                    detail: None,
-                }
+            let looks_like_help =
+                is_simple_foam && help_output_looks_like_openfoam(stdout, stderr);
+            if exit_code == Some(0) || version.is_some() || looks_like_help {
+                (CheckStatus::Ok, version, None)
             } else {
-                ExternalToolEntry {
-                    name: "openfoam",
-                    category: "reference_solver",
-                    hint: "OpenFOAM Reference Solver for forma-cfd",
-                    binary: Some(bin_name),
-                    status: CheckStatus::Warn,
-                    path: Some(path),
-                    source: Some(DiscoverySource::Path),
-                    executable: true,
-                    version: None,
-                    detail: Some(format_exit_error(exit_code, &stderr, &stdout)),
-                }
+                (
+                    CheckStatus::Warn,
+                    None,
+                    Some(format_exit_error(exit_code, stderr, stdout)),
+                )
             }
-        }
-    }
+        },
+    )
 }
 
 fn locate_forma_binary(base_name: &str, exe_dir: Option<&Path>) -> LocatedBinary {
@@ -1065,12 +1014,14 @@ fn run_probe(
         }
     }
 
-    let stdout_handle = child.stdout.take().map(|r| {
-        std::thread::spawn(move || read_capped(r, MAX_CAPTURE_BYTES))
-    });
-    let stderr_handle = child.stderr.take().map(|r| {
-        std::thread::spawn(move || read_capped(r, MAX_CAPTURE_BYTES))
-    });
+    let stdout_handle = child
+        .stdout
+        .take()
+        .map(|r| std::thread::spawn(move || read_capped(r, MAX_CAPTURE_BYTES)));
+    let stderr_handle = child
+        .stderr
+        .take()
+        .map(|r| std::thread::spawn(move || read_capped(r, MAX_CAPTURE_BYTES)));
 
     let start = Instant::now();
     let status = loop {
@@ -1181,9 +1132,7 @@ fn parse_mcp_initialize_version(stdout: &str) -> Result<String, String> {
     let val: Value = serde_json::from_str(line)
         .map_err(|e| format!("invalid JSON from MCP initialize probe: {e}"))?;
     let Some(server_info) = val.get("result").and_then(|r| r.get("serverInfo")) else {
-        return Err(
-            "invalid MCP initialize response (missing result.serverInfo)".to_string(),
-        );
+        return Err("invalid MCP initialize response (missing result.serverInfo)".to_string());
     };
     if let Some(name) = server_info.get("name").and_then(Value::as_str) {
         if name != "forma-mcp" {
@@ -1238,12 +1187,20 @@ fn format_openfoam_wm_version(ver: &str) -> String {
     }
 }
 
+fn looks_like_linker_error(lower: &str) -> bool {
+    lower.contains("libopenfoam")
+        || lower.contains("error while loading")
+        || lower.contains("cannot open shared object")
+        || lower.contains("dyld:")
+}
+
 fn extract_openfoam_version(stdout: &str, stderr: &str, exited_ok: bool) -> Option<String> {
     for line in stdout.lines().chain(stderr.lines()).map(str::trim) {
         if line.is_empty() {
             continue;
         }
-        if line.to_ascii_lowercase().contains("openfoam") {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("openfoam") && !looks_like_linker_error(&lower) {
             return Some(truncate_line(line));
         }
     }
@@ -1252,6 +1209,27 @@ fn extract_openfoam_version(stdout: &str, stderr: &str, exited_ok: bool) -> Opti
     } else {
         None
     }
+}
+
+fn help_output_looks_like_openfoam(stdout: &str, stderr: &str) -> bool {
+    let mut has_usage = false;
+    let mut has_of_hint = false;
+    for line in stdout.lines().chain(stderr.lines()) {
+        let lower = line.to_ascii_lowercase();
+        if looks_like_linker_error(&lower) {
+            continue;
+        }
+        if lower.contains("openfoam") {
+            return true;
+        }
+        if lower.contains("usage:") {
+            has_usage = true;
+        }
+        if lower.contains("simplefoam") || lower.contains("-case") {
+            has_of_hint = true;
+        }
+    }
+    has_usage && has_of_hint
 }
 
 impl DoctorReport {
@@ -1263,79 +1241,30 @@ impl DoctorReport {
         let core_ok = self
             .core
             .iter()
-            .filter(|e| e.status == CheckStatus::Ok)
+            .filter(|e| e.probe.status == CheckStatus::Ok)
             .count();
         let addons_installed = self
             .addons
             .iter()
-            .filter(|e| e.status != CheckStatus::Missing)
+            .filter(|e| e.probe.status != CheckStatus::Missing)
             .count();
         let addons_ok = self
             .addons
             .iter()
-            .filter(|e| e.status == CheckStatus::Ok)
+            .filter(|e| e.probe.status == CheckStatus::Ok)
             .count();
         let external_available = self
             .external_tools
             .iter()
-            .filter(|e| e.status == CheckStatus::Ok)
+            .filter(|e| e.probe.status == CheckStatus::Ok)
             .count();
 
-        let core_json: Vec<Value> = self
-            .core
-            .iter()
-            .map(|e| {
-                json!({
-                    "name": e.name,
-                    "role": e.role,
-                    "status": e.status.as_str(),
-                    "required": e.required,
-                    "path": e.path.as_ref().map(|p| p.display().to_string()),
-                    "source": e.source.map(DiscoverySource::as_str),
-                    "executable": e.executable,
-                    "version": e.version,
-                    "version_match": e.version_match,
-                    "detail": e.detail,
-                })
-            })
-            .collect();
-
-        let addons_json: Vec<Value> = self
-            .addons
-            .iter()
-            .map(|e| {
-                json!({
-                    "name": e.name,
-                    "subcommand": e.subcommand,
-                    "status": e.status.as_str(),
-                    "optional": true,
-                    "path": e.path.as_ref().map(|p| p.display().to_string()),
-                    "source": e.source.map(DiscoverySource::as_str),
-                    "executable": e.executable,
-                    "version": e.version,
-                    "version_match": e.version_match,
-                    "detail": e.detail,
-                })
-            })
-            .collect();
-
+        let core_json: Vec<Value> = self.core.iter().map(CoreEntry::to_json).collect();
+        let addons_json: Vec<Value> = self.addons.iter().map(AddonEntry::to_json).collect();
         let external_json: Vec<Value> = self
             .external_tools
             .iter()
-            .map(|e| {
-                json!({
-                    "name": e.name,
-                    "category": e.category,
-                    "binary": e.binary,
-                    "status": e.status.as_str(),
-                    "optional": true,
-                    "path": e.path.as_ref().map(|p| p.display().to_string()),
-                    "source": e.source.map(DiscoverySource::as_str),
-                    "executable": e.executable,
-                    "version": e.version,
-                    "detail": e.detail,
-                })
-            })
+            .map(ExternalToolEntry::to_json)
             .collect();
 
         json!({
@@ -1376,52 +1305,54 @@ impl DoctorReport {
 
         out.push_str("Core:\n");
         for e in &self.core {
-            write_forma_row(
-                &mut out,
-                e.status,
-                e.name,
-                e.version.as_deref(),
-                e.path.as_deref(),
-                e.source,
-                e.detail.as_deref(),
-            );
+            RowFormatter {
+                probe: &e.probe,
+                missing_hint: None,
+                ok_fallback_label: None,
+                show_version_on_issue: true,
+            }
+            .write_to(&mut out);
         }
         out.push('\n');
 
         out.push_str("Optional Addons:\n");
         for e in &self.addons {
-            write_forma_row(
-                &mut out,
-                e.status,
-                e.name,
-                e.version.as_deref(),
-                e.path.as_deref(),
-                e.source,
-                e.detail.as_deref(),
-            );
+            RowFormatter {
+                probe: &e.probe,
+                missing_hint: None,
+                ok_fallback_label: None,
+                show_version_on_issue: true,
+            }
+            .write_to(&mut out);
         }
         out.push('\n');
 
         out.push_str("Optional External Tools (Companion App / Reference Solvers):\n");
         for e in &self.external_tools {
-            write_external_row(&mut out, e);
+            RowFormatter {
+                probe: &e.probe,
+                missing_hint: Some(e.meta.hint),
+                ok_fallback_label: Some("available"),
+                show_version_on_issue: false,
+            }
+            .write_to(&mut out);
         }
         out.push('\n');
 
         let core_ok = self
             .core
             .iter()
-            .filter(|e| e.status == CheckStatus::Ok)
+            .filter(|e| e.probe.status == CheckStatus::Ok)
             .count();
         let addons_ok = self
             .addons
             .iter()
-            .filter(|e| e.status == CheckStatus::Ok)
+            .filter(|e| e.probe.status == CheckStatus::Ok)
             .count();
         let external_ok = self
             .external_tools
             .iter()
-            .filter(|e| e.status == CheckStatus::Ok)
+            .filter(|e| e.probe.status == CheckStatus::Ok)
             .count();
 
         if self.is_ok() {
@@ -1442,85 +1373,5 @@ impl DoctorReport {
             }
         }
         out
-    }
-}
-
-fn write_forma_row(
-    out: &mut String,
-    status: CheckStatus,
-    name: &str,
-    version: Option<&str>,
-    path: Option<&Path>,
-    source: Option<DiscoverySource>,
-    detail: Option<&str>,
-) {
-    let _ = write!(out, "  {} {:<13}", status.badge(), name);
-    match status {
-        CheckStatus::Missing => {
-            let _ = writeln!(out, " {}", detail.unwrap_or("missing (optional)"));
-        }
-        CheckStatus::Ok => {
-            if let Some(ver) = version {
-                let _ = write!(out, " {ver}");
-            }
-            if let Some(p) = path {
-                let _ = write!(out, "  {}", p.display());
-            }
-            if let Some(src) = source {
-                let _ = write!(out, " ({})", src.as_str());
-            }
-            out.push('\n');
-        }
-        CheckStatus::Warn | CheckStatus::Error => {
-            if let Some(ver) = version {
-                let _ = write!(out, " {ver}");
-            }
-            if let Some(p) = path {
-                let _ = write!(out, "  {}", p.display());
-            }
-            if let Some(src) = source {
-                let _ = write!(out, " ({})", src.as_str());
-            }
-            if let Some(d) = detail {
-                let _ = write!(out, " — {d}");
-            }
-            out.push('\n');
-        }
-    }
-}
-
-fn write_external_row(out: &mut String, e: &ExternalToolEntry) {
-    let _ = write!(out, "  {} {:<13}", e.status.badge(), e.name);
-    match e.status {
-        CheckStatus::Missing => {
-            let msg = e.detail.as_deref().unwrap_or("missing (optional)");
-            let _ = writeln!(out, " {msg} — {}", e.hint);
-        }
-        CheckStatus::Ok => {
-            if let Some(ref ver) = e.version {
-                let _ = write!(out, " {ver}");
-            } else {
-                let _ = write!(out, " available");
-            }
-            if let Some(ref p) = e.path {
-                let _ = write!(out, "  {}", p.display());
-            }
-            if let Some(src) = e.source {
-                let _ = write!(out, " ({})", src.as_str());
-            }
-            out.push('\n');
-        }
-        CheckStatus::Warn | CheckStatus::Error => {
-            if let Some(ref p) = e.path {
-                let _ = write!(out, " {}", p.display());
-            }
-            if let Some(src) = e.source {
-                let _ = write!(out, " ({})", src.as_str());
-            }
-            if let Some(ref d) = e.detail {
-                let _ = write!(out, " — {d}");
-            }
-            out.push('\n');
-        }
     }
 }

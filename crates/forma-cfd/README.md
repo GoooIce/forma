@@ -72,7 +72,7 @@ Measured completely offline on the built-in pure-Rust `Screening Solver` (3D col
 
 #### Option A — Prebuilt Native Binaries (Recommended)
 
-Download checksum-verified standalone `forma-cfd` archives directly from [GitHub Releases](https://github.com/wrong-nebula/forma/releases/latest) (no Rust toolchain, no Visual C++ Redistributable, and zero footprint added to Forma's `Desktop Core Bundle` or `WASM Distribution`; shared internal library crate `forma-cae` is statically compiled in with no standalone archive):
+Download checksum-verified standalone `forma-cfd` archives directly from [`GoooIce/forma` GitHub Releases](https://github.com/GoooIce/forma/releases/latest) (`forma-cfd` is a `GoooIce/forma`-exclusive `Optional Addon`; no Rust toolchain, no Visual C++ Redistributable, and zero footprint added to Forma's `Desktop Core Bundle` or `WASM Distribution`; shared internal library crate `forma-cae` is statically compiled in with no standalone archive):
 
 | Platform | Archive | Notes |
 |---|---|---|
@@ -84,7 +84,7 @@ Download checksum-verified standalone `forma-cfd` archives directly from [GitHub
 **macOS Apple Silicon (`curl` + `shasum -a 256` + `tar`):**
 
 ```bash
-BASE="https://github.com/wrong-nebula/forma/releases/latest/download"
+BASE="https://github.com/GoooIce/forma/releases/latest/download"
 curl -fLO "$BASE/forma-cfd-macos-arm64.tar.gz"
 curl -fLO "$BASE/SHA256SUMS.txt"
 grep ' forma-cfd-macos-arm64\.tar\.gz$' SHA256SUMS.txt | shasum -a 256 -c -
@@ -97,7 +97,7 @@ tar -xzf forma-cfd-macos-arm64.tar.gz -C "$HOME/.local/bin"
 **Windows x64 PowerShell (`Invoke-WebRequest` + `Get-FileHash` + `Expand-Archive`):**
 
 ```powershell
-$base = "https://github.com/wrong-nebula/forma/releases/latest/download"
+$base = "https://github.com/GoooIce/forma/releases/latest/download"
 $archive = "forma-cfd-windows-x86_64.zip"
 Invoke-WebRequest "$base/$archive" -OutFile $archive
 Invoke-WebRequest "$base/SHA256SUMS.txt" -OutFile SHA256SUMS.txt
@@ -117,7 +117,7 @@ Expand-Archive -Path $archive -DestinationPath $dest -Force
 
 ```bash
 ARCH=$(uname -m) # x86_64 or aarch64
-BASE="https://github.com/wrong-nebula/forma/releases/latest/download"
+BASE="https://github.com/GoooIce/forma/releases/latest/download"
 curl -fLO "$BASE/forma-cfd-linux-${ARCH}-musl.tar.gz"
 curl -fLO "$BASE/SHA256SUMS.txt"
 grep " forma-cfd-linux-${ARCH}-musl\.tar\.gz$" SHA256SUMS.txt | sha256sum -c -

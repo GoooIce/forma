@@ -11,6 +11,7 @@ Python dependencies required.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import math
 import os
@@ -2084,21 +2085,18 @@ def run_benchmark_suite(
 
     if work_root is not None:
         work_root.mkdir(parents=True, exist_ok=True)
+        root_ctx: contextlib.AbstractContextManager[Any] = contextlib.nullcontext(work_root)
+    else:
+        root_ctx = tempfile.TemporaryDirectory(prefix="forma_sim_bench_")
+
+    with root_ctx as raw_base:
+        base = Path(raw_base)
         for idx, (track, fn) in enumerate(TASK_REGISTRY, start=1):
             if track not in selected:
                 continue
-            tdir = work_root / f"{idx:02d}_{fn.__name__}"
+            tdir = base / f"{idx:02d}_{fn.__name__}"
             tdir.mkdir(parents=True, exist_ok=True)
             task_results.append(fn(preflight.binaries, tdir, tokenizer))
-    else:
-        with tempfile.TemporaryDirectory(prefix="forma_sim_bench_") as tmp:
-            base = Path(tmp)
-            for idx, (track, fn) in enumerate(TASK_REGISTRY, start=1):
-                if track not in selected:
-                    continue
-                tdir = base / f"{idx:02d}_{fn.__name__}"
-                tdir.mkdir(parents=True, exist_ok=True)
-                task_results.append(fn(preflight.binaries, tdir, tokenizer))
 
     report = build_benchmark_report(
         preflight, tokenizer, server_schemas, spec_budgets, task_results

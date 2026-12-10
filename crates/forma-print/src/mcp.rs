@@ -2,7 +2,7 @@
 
 use crate::dfm::{DfmCheckStatus, DfmIssue, DfmOptions, DfmReport, PrintStats};
 use crate::export_3mf::Export3mfOptions;
-use crate::handoff::{paths_refer_to_same_file, PrintHandoffManifest};
+use crate::handoff::{validate_handoff_target, write_orient_handoff};
 use crate::orient::OrientCandidate;
 use crate::profiles::{
     default_material_for_printer, get_material, get_printer, list_heat_inserts, list_materials,
@@ -294,21 +294,13 @@ fn handle_print_prep(args: &Value) -> (bool, String) {
         Ok(v) => v.map(str::to_string),
         Err(e) => return (true, format!("ERR: {e}")),
     };
-    if let Some(ref handoff_str) = handoff_out {
-        let Some(ref out_str) = out_path else {
-            return (
-                true,
-                "ERR: 'handoff_out' requires 'out' so the handoff manifest references a written oriented mesh"
-                    .to_string(),
-            );
-        };
-        if paths_refer_to_same_file(Path::new(out_str), Path::new(handoff_str)) {
-            return (
-                true,
-                "ERR: 'handoff_out' must differ from 'out' so the oriented mesh is not overwritten"
-                    .to_string(),
-            );
-        }
+    if let Err(msg) = validate_handoff_target(
+        out_path.as_deref(),
+        handoff_out.as_deref(),
+        "'out'",
+        "'handoff_out'",
+    ) {
+        return (true, format!("ERR: {msg}"));
     }
     let resolved = match resolve_common(args) {
         Ok(r) => r,
@@ -343,23 +335,17 @@ fn handle_print_prep(args: &Value) -> (bool, String) {
     }
 
     if let (Some(ref out_str), Some(ref handoff_str)) = (&out_path, &handoff_out) {
-        let manifest = PrintHandoffManifest::from_orient_result(
+        if let Err(e) = write_orient_handoff(
             &orient_res,
             resolved.printer.id,
             resolved.material.id,
             Path::new(out_str),
             Path::new(handoff_str),
-        );
-        match serde_json::to_string_pretty(&manifest) {
-            Ok(json) => {
-                if let Err(e) = std::fs::write(handoff_str, json) {
-                    return (
-                        true,
-                        format!("ERR: failed writing handoff manifest '{handoff_str}': {e}"),
-                    );
-                }
-            }
-            Err(e) => return (true, format!("ERR: handoff json serialization failed: {e}")),
+        ) {
+            return (
+                true,
+                format!("ERR: failed writing handoff manifest '{handoff_str}': {e}"),
+            );
         }
     }
 

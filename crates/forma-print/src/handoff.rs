@@ -328,11 +328,59 @@ pub fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// Validate that an optional handoff manifest target pairs with a distinct oriented mesh output path.
+pub fn validate_handoff_target(
+    out_path: Option<&str>,
+    handoff_path: Option<&str>,
+    out_label: &str,
+    handoff_label: &str,
+) -> std::result::Result<(), String> {
+    let Some(handoff_str) = handoff_path else {
+        return Ok(());
+    };
+    if handoff_str.trim().is_empty() {
+        return Err(format!("{handoff_label} requires a non-empty path"));
+    }
+    let Some(out_str) = out_path.filter(|p| !p.trim().is_empty()) else {
+        return Err(format!(
+            "{handoff_label} requires {out_label} so the handoff manifest references a written oriented mesh"
+        ));
+    };
+    if paths_refer_to_same_file(Path::new(out_str), Path::new(handoff_str)) {
+        return Err(format!(
+            "{handoff_label} must differ from {out_label} so the oriented mesh is not overwritten"
+        ));
+    }
+    Ok(())
+}
+
+/// Build, serialize, and write a `forma.print-handoff.v1` JSON manifest alongside an oriented mesh.
+pub fn write_orient_handoff(
+    orient_res: &OrientResult,
+    printer_id: &str,
+    material_id: &str,
+    mesh_path: &Path,
+    manifest_path: &Path,
+) -> crate::Result<PrintHandoffManifest> {
+    let manifest = PrintHandoffManifest::from_orient_result(
+        orient_res,
+        printer_id,
+        material_id,
+        mesh_path,
+        manifest_path,
+    );
+    let json = serde_json::to_string_pretty(&manifest)
+        .map_err(|e| crate::PrintError::Export(format!("handoff json serialization failed: {e}")))?;
+    std::fs::write(manifest_path, json)?;
+    Ok(manifest)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        compute_manifest_mesh_path, paths_refer_to_same_file, PrintHandoffManifest,
-        PRINT_HANDOFF_AXIS_Z, PRINT_HANDOFF_SCHEMA_V1, PRINT_HANDOFF_UNITS_MM,
+        compute_manifest_mesh_path, paths_refer_to_same_file, validate_handoff_target,
+        write_orient_handoff, PrintHandoffManifest, PRINT_HANDOFF_AXIS_Z, PRINT_HANDOFF_SCHEMA_V1,
+        PRINT_HANDOFF_UNITS_MM,
     };
     use crate::dfm::DfmOptions;
     use crate::orient::auto_orient;
@@ -459,5 +507,46 @@ mod tests {
             bare.resolve_mesh_path(&abs_path("var/work/handoff.json")),
             abs_flat
         );
+    }
+
+    #[test]
+    fn test_validate_handoff_target_and_write_orient_handoff() {
+        assert!(validate_handoff_target(None, None, "--out", "--handoff").is_ok());
+        assert!(
+            validate_handoff_target(Some("part.stl"), Some("handoff.json"), "--out", "--handoff")
+                .is_ok()
+        );
+        let no_out = validate_handoff_target(None, Some("handoff.json"), "--out", "--handoff")
+            .expect_err("missing out must fail");
+        assert!(no_out.contains("--handoff") && no_out.contains("--out"));
+
+        let same = validate_handoff_target(Some("part.stl"), Some("./part.stl"), "'out'", "'handoff_out'")
+            .expect_err("same path must fail");
+        assert!(same.contains("'handoff_out'") && same.contains("'out'"));
+
+        let mut flat = make_box(20.0, 20.0, 10.0, 1);
+        flat.translate(Vec3::new(0.0, 0.0, 5.0));
+        let printer = get_printer("bambu_p1s").expect("bambu_p1s profile");
+        let material = get_material("PLA").expect("PLA profile");
+        let res = auto_orient(&flat, printer, material, &DfmOptions::default())
+            .expect("auto_orient flat box");
+
+        let dir = std::env::temp_dir().join(format!(
+            "forma_print_write_handoff_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let mesh_path = dir.join("oriented.stl");
+        let manifest_path = dir.join("handoff.json");
+        let manifest = write_orient_handoff(&res, printer.id, material.id, &mesh_path, &manifest_path)
+            .expect("write_orient_handoff");
+        assert_eq!(manifest.mesh_path, "oriented.stl");
+        let read_back: PrintHandoffManifest = serde_json::from_str(
+            &std::fs::read_to_string(&manifest_path).expect("read manifest"),
+        )
+        .expect("parse written manifest");
+        assert_eq!(read_back, manifest);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

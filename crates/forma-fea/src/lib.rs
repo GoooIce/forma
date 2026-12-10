@@ -45,8 +45,8 @@ pub use gci::{
 };
 pub use handoff::{
     load_print_handoff, map_print_material_id, parse_handoff_print_axis,
-    unsupported_print_material_error, PrintHandoffInfo, ResolvedPrintHandoff,
-    PRINT_HANDOFF_SCHEMA_V1, PRINT_HANDOFF_UNITS_MM,
+    unsupported_print_material_error, validate_print_handoff_info, verify_handoff_mesh_extent,
+    PrintHandoffInfo, ResolvedPrintHandoff, PRINT_HANDOFF_SCHEMA_V1, PRINT_HANDOFF_UNITS_MM,
 };
 pub use lint_inp::{
     lint_calculix_inp, lint_calculix_inp_file, InpDeckSummary, InpLintIssue, InpLintReport,

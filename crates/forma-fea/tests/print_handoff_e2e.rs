@@ -877,7 +877,38 @@ force = [0.0, 0.0, 4000.0]
     let exp_val: Value = serde_json::from_slice(&exp_out.stdout).expect("parse export json");
     assert_eq!(exp_val["ok"], true);
     assert_eq!(exp_val["inp_lint"]["passed"], true);
+    assert_eq!(exp_val["print_handoff"]["material_id"], "PLA");
+    assert_eq!(exp_val["print_handoff"]["printer_id"], "bambu_p1s");
+    assert_eq!(exp_val["print_handoff"]["print_axis"], "z");
+    assert!(
+        exp_val["print_handoff"]["size_mm"].is_array(),
+        "export report print_handoff must retain size_mm: {exp_val}"
+    );
     assert!(exp_dir.join("calculix/printed_PLA.inp").is_file());
+
+    // Compact text output of `forma-fea export` must include handoff traceability line.
+    let exp_text_dir = tmp.join("export_pla_text");
+    let exp_text_out = Command::new(fea_bin())
+        .args([
+            "export",
+            pla_case.to_str().expect("utf8"),
+            "--target",
+            "stl",
+            "--out-dir",
+            exp_text_dir.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("spawn forma-fea export text");
+    assert!(
+        exp_text_out.status.success(),
+        "forma-fea export text failed: {}",
+        String::from_utf8_lossy(&exp_text_out.stderr)
+    );
+    let exp_text = String::from_utf8_lossy(&exp_text_out.stdout);
+    assert!(
+        exp_text.contains("handoff: printer=bambu_p1s mat=PLA axis=z"),
+        "forma-fea export compact text must emit handoff summary line, got:\n{exp_text}"
+    );
 
     // 3. Explicit print_axis="x" override changes physical interlayer SF_z under Z-tension!
     let pla_axis_x_case = cases_dir.join("run_PLA_axis_x.toml");
@@ -1352,4 +1383,294 @@ fn spec_fea_documents_print_handoff_within_strict_byte_and_mcp_token_budgets() {
         compact.len(),
         compact.len().div_ceil(3)
     );
+}
+
+#[test]
+fn print_handoff_verifies_mesh_extent_against_size_mm_and_rejects_rescaled_or_stale_mesh() {
+    let tmp = TempDirGuard::new("mesh_extent_check");
+
+    // 1. 1000x metre-vs-mm rescaled STL (0.06 x 0.012 x 0.008 instead of 60 x 12 x 8 mm)
+    let mut metre_box = make_box(0.06, 0.012, 0.008, 1);
+    metre_box.translate(Vec3::new(0.03, 0.006, 0.004));
+    let rescaled_stl = tmp.join("rescaled_m.stl");
+    std::fs::write(&rescaled_stl, export_mesh_bytes(&metre_box, "stl").expect("stl"))
+        .expect("write rescaled stl");
+    let rescaled_manifest = tmp.join("handoff_rescaled.json");
+    write_handoff_manifest(&rescaled_manifest, "rescaled_m.stl", "PLA", "bambu_p1s", "z");
+
+    let rescaled_case = tmp.join("case_rescaled.toml");
+    std::fs::write(
+        &rescaled_case,
+        r#"
+name = "rescaled_stl"
+print_handoff = "handoff_rescaled.json"
+[bc.bed]
+selector = "min_z"
+fixed = true
+"#,
+    )
+    .expect("write rescaled case");
+
+    let spec = CaseSpec::from_file(&rescaled_case).expect("parse case with rescaled stl");
+    let err = bind_case_surface(&spec, rescaled_case.parent())
+        .expect_err("1000x rescaled STL must fail print_handoff size_mm verification");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("size_mm") && msg.contains("60.000"),
+        "expected actionable size_mm mismatch diagnostic, got: {msg}"
+    );
+
+    // 2. Stale/replaced STL with mismatched dimensions (80 x 12 x 8 instead of 60 x 12 x 8 mm)
+    let mut stale_box = make_box(80.0, 12.0, 8.0, 1);
+    stale_box.translate(Vec3::new(40.0, 6.0, 4.0));
+    let stale_stl = tmp.join("stale.stl");
+    std::fs::write(&stale_stl, export_mesh_bytes(&stale_box, "stl").expect("stl"))
+        .expect("write stale stl");
+    let stale_manifest = tmp.join("handoff_stale.json");
+    write_handoff_manifest(&stale_manifest, "stale.stl", "PLA", "bambu_p1s", "z");
+    let stale_case = tmp.join("case_stale.toml");
+    std::fs::write(
+        &stale_case,
+        r#"
+name = "stale_stl"
+print_handoff = "handoff_stale.json"
+[bc.bed]
+selector = "min_z"
+fixed = true
+"#,
+    )
+    .expect("write stale case");
+    let stale_spec = CaseSpec::from_file(&stale_case).expect("parse stale case");
+    let stale_err = bind_case_surface(&stale_spec, stale_case.parent())
+        .expect_err("stale replaced STL must fail print_handoff size_mm verification");
+    assert!(
+        stale_err.to_string().contains("size_mm") && stale_err.to_string().contains("80.000"),
+        "expected stale mesh extent mismatch diagnostic, got: {stale_err}"
+    );
+}
+
+#[test]
+fn partial_material_override_inherits_mapped_fdm_preset_and_rejects_unmapped_tpu() {
+    let tmp = TempDirGuard::new("partial_material_override");
+    let mesh_path = tmp.join("oriented.stl");
+    write_test_box_mesh(&mesh_path, "stl");
+
+    let pla_manifest = tmp.join("handoff_PLA.json");
+    write_handoff_manifest(&pla_manifest, "oriented.stl", "PLA", "bambu_p1s", "z");
+    let petg_manifest = tmp.join("handoff_PETG.json");
+    write_handoff_manifest(&petg_manifest, "oriented.stl", "PETG", "bambu_p1s", "z");
+    let tpu_manifest = tmp.join("handoff_TPU.json");
+    write_handoff_manifest(&tpu_manifest, "oriented.stl", "TPU", "bambu_p1s", "z");
+
+    let pla_base = forma_fea::case_spec::MaterialSpec::from_preset("pla_fdm").expect("pla_fdm");
+    let petg_base = forma_fea::case_spec::MaterialSpec::from_preset("petg_fdm").expect("petg_fdm");
+
+    // 1. Overriding E alone on PLA handoff succeeds and inherits remaining PLA properties.
+    let pla_e_case = tmp.join("case_pla_e_only.toml");
+    std::fs::write(
+        &pla_e_case,
+        r#"
+name = "pla_e_only"
+print_handoff = "handoff_PLA.json"
+
+[material]
+E = 2.5e9
+
+[bc.bed]
+selector = "min_z"
+fixed = true
+"#,
+    )
+    .expect("write pla_e_only");
+    let spec_pla = CaseSpec::from_file(&pla_e_case)
+        .expect("overriding E alone on mapped PLA handoff must succeed");
+    assert!((spec_pla.material.youngs_modulus - 2.5e9).abs() < 1.0);
+    assert!((spec_pla.material.poissons_ratio - pla_base.poissons_ratio).abs() < 1e-12);
+    assert!((spec_pla.material.density - pla_base.density).abs() < 1e-12);
+    assert!((spec_pla.material.yield_strength_xy - pla_base.yield_strength_xy).abs() < 1e-6);
+    assert_eq!(spec_pla.material.yield_strength_z, pla_base.yield_strength_z);
+    assert!(spec_pla.material.is_fdm);
+    assert_eq!(spec_pla.material.print_axis, PrintAxis::Z);
+
+    // 2. Overriding a mixed subset (nu, yield_xy, k, print_axis) on PETG handoff inherits remaining PETG fields.
+    let petg_subset_case = tmp.join("case_petg_subset.toml");
+    std::fs::write(
+        &petg_subset_case,
+        r#"
+name = "petg_subset"
+print_handoff = "handoff_PETG.json"
+
+[material]
+nu = 0.36
+yield_xy = 42.0e6
+k = 0.25
+print_axis = "x"
+
+[bc.bed]
+selector = "min_z"
+fixed = true
+"#,
+    )
+    .expect("write petg_subset");
+    let spec_petg = CaseSpec::from_file(&petg_subset_case)
+        .expect("overriding subset of fields on mapped PETG handoff must succeed");
+    assert!((spec_petg.material.youngs_modulus - petg_base.youngs_modulus).abs() < 1.0);
+    assert!((spec_petg.material.poissons_ratio - 0.36).abs() < 1e-12);
+    assert!((spec_petg.material.density - petg_base.density).abs() < 1e-12);
+    assert!((spec_petg.material.yield_strength_xy - 42.0e6).abs() < 1e-6);
+    assert_eq!(spec_petg.material.yield_strength_z, petg_base.yield_strength_z);
+    assert!((spec_petg.material.thermal_conductivity - 0.25).abs() < 1e-12);
+    assert_eq!(spec_petg.material.print_axis, PrintAxis::X);
+
+    // 3. Overriding E alone on unsupported TPU handoff MUST still fail loudly!
+    let tpu_e_case = tmp.join("case_tpu_e_only.toml");
+    std::fs::write(
+        &tpu_e_case,
+        r#"
+name = "tpu_e_only"
+print_handoff = "handoff_TPU.json"
+
+[material]
+E = 26.0e6
+
+[bc.bed]
+selector = "min_z"
+fixed = true
+"#,
+    )
+    .expect("write tpu_e_only");
+    let err = CaseSpec::from_file(&tpu_e_case)
+        .expect_err("overriding E alone on unsupported TPU handoff must still fail");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("TPU") && msg.contains("E") && msg.contains("nu") && msg.contains("yield_xy"),
+        "expected actionable TPU missing-property error, got: {msg}"
+    );
+}
+
+#[test]
+fn inline_print_handoff_map_validates_schema_units_axis_mesh_existence_and_extension() {
+    let tmp = TempDirGuard::new("inline_handoff_validation");
+    let mesh_path = tmp.join("oriented.stl");
+    write_test_box_mesh(&mesh_path, "stl");
+    let bad_3mf = tmp.join("part.3mf");
+    std::fs::write(&bad_3mf, b"PK\x03\x04dummy").expect("write dummy 3mf");
+
+    // 1. Bad schema version in inline print_handoff map must fail fast.
+    let bad_schema = json!({
+        "name": "inline_bad_schema",
+        "print_handoff": {
+            "schema": "forma.print-handoff.v2",
+            "manifest_path": "",
+            "mesh_path": mesh_path.to_str().expect("utf8"),
+            "units": "mm",
+            "print_axis": "z",
+            "printer_id": "bambu_p1s",
+            "material_id": "PLA"
+        },
+        "bc": {
+            "bed": { "selector": "min_z", "fixed": true }
+        }
+    })
+    .to_string();
+    let err = CaseSpec::from_json_str(&bad_schema)
+        .expect_err("inline print_handoff with bad schema must fail fast");
+    assert!(
+        err.to_string().contains("forma.print-handoff.v2")
+            && err.to_string().contains("forma.print-handoff.v1"),
+        "expected schema mismatch error, got: {err}"
+    );
+
+    // 2. Missing mesh file in inline print_handoff map must fail fast.
+    let missing_mesh = json!({
+        "name": "inline_missing_mesh",
+        "print_handoff": {
+            "schema": "forma.print-handoff.v1",
+            "manifest_path": "",
+            "mesh_path": tmp.join("does_not_exist.stl").to_str().expect("utf8"),
+            "units": "mm",
+            "print_axis": "z",
+            "printer_id": "bambu_p1s",
+            "material_id": "PLA"
+        },
+        "bc": {
+            "bed": { "selector": "min_z", "fixed": true }
+        }
+    })
+    .to_string();
+    let err = CaseSpec::from_json_str(&missing_mesh)
+        .expect_err("inline print_handoff with missing mesh must fail fast");
+    assert!(
+        err.to_string().contains("does_not_exist.stl"),
+        "expected missing mesh file error, got: {err}"
+    );
+
+    // 3. Unsupported mesh extension (.3mf) in inline print_handoff map must fail fast.
+    let bad_ext = json!({
+        "name": "inline_bad_ext",
+        "print_handoff": {
+            "schema": "forma.print-handoff.v1",
+            "manifest_path": "",
+            "mesh_path": bad_3mf.to_str().expect("utf8"),
+            "units": "mm",
+            "print_axis": "z",
+            "printer_id": "bambu_p1s",
+            "material_id": "PLA"
+        },
+        "bc": {
+            "bed": { "selector": "min_z", "fixed": true }
+        }
+    })
+    .to_string();
+    let err = CaseSpec::from_json_str(&bad_ext)
+        .expect_err("inline print_handoff with .3mf mesh must fail fast");
+    assert!(
+        err.to_string().contains(".3mf") && err.to_string().contains(".stl"),
+        "expected unsupported mesh extension error, got: {err}"
+    );
+
+    // 4. Invalid print_axis in inline print_handoff map must fail fast.
+    let bad_axis = json!({
+        "name": "inline_bad_axis",
+        "print_handoff": {
+            "schema": "forma.print-handoff.v1",
+            "manifest_path": "",
+            "mesh_path": mesh_path.to_str().expect("utf8"),
+            "units": "mm",
+            "print_axis": "diagonal",
+            "printer_id": "bambu_p1s",
+            "material_id": "PLA"
+        },
+        "bc": {
+            "bed": { "selector": "min_z", "fixed": true }
+        }
+    })
+    .to_string();
+    let _ = CaseSpec::from_json_str(&bad_axis)
+        .expect_err("inline print_handoff with invalid print_axis must fail fast");
+
+    // 5. Valid inline print_handoff map succeeds cleanly.
+    let valid_inline = json!({
+        "name": "inline_valid",
+        "print_handoff": {
+            "schema": "forma.print-handoff.v1",
+            "manifest_path": "",
+            "mesh_path": mesh_path.to_str().expect("utf8"),
+            "units": "mm",
+            "print_axis": "z",
+            "printer_id": "bambu_p1s",
+            "material_id": "PLA",
+            "size_mm": [60.0, 12.0, 8.0]
+        },
+        "bc": {
+            "bed": { "selector": "min_z", "fixed": true }
+        }
+    })
+    .to_string();
+    let spec = CaseSpec::from_json_str(&valid_inline)
+        .expect("valid inline print_handoff map must succeed");
+    assert_eq!(spec.unit, LengthUnit::Millimeter);
+    assert_eq!(spec.material.name, "pla_fdm");
+    let surf = bind_case_surface(&spec, None).expect("valid inline handoff binds cleanly");
+    assert_eq!(surf.source_unit, LengthUnit::Millimeter);
 }

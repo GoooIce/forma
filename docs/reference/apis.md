@@ -1,13 +1,13 @@
 # MCP, JS/TS/Edge, and HTTP API reference
 
-Exact interface contracts verified against `wrong-nebula/forma` `v0.4.5` (`crates/forma-mcp/src/main.rs`, `bin/forma-mcp.mjs`, `lib/edge.mjs`, `lib/workerd.mjs`, `lib/index.mjs`, `lib/index.d.ts`, and `crates/forma-server/src/main.rs`).
+Exact interface contracts verified against Forma `v0.4.6` (`crates/forma-mcp/src/main.rs`, `bin/forma-mcp.mjs`, `lib/edge.mjs`, `lib/workerd.mjs`, `lib/index.mjs`, `lib/index.d.ts`, and `crates/forma-server/src/main.rs`).
 
 ## MCP stdio JSON-RPC 2.0 API
 
 - **Executables**: native `forma-mcp` (`crates/forma-mcp`) or npm WASM `forma-3d-mcp` / `forma-3d mcp` (`bin/forma-mcp.mjs`).
 - **Transport**: newline-delimited JSON-RPC 2.0 over stdin/stdout.
 - **Protocol version**: `"2024-11-05"`.
-- **Server identity**: `{ "name": "forma-mcp", "version": "0.4.5" }`.
+- **Server identity**: `{ "name": "forma-mcp", "version": "0.4.6" }`.
 - **Supported methods**: `initialize`, `ping`, `tools/list`, `tools/call`.
 - **Token footprint**: `<= 1,000` `o200k` tokens across all 4 tool definitions (enforced by automated tests per [`ADR-0006`](../adr/0006-optional-addon-governance-and-scope-boundaries.md)).
 
@@ -87,7 +87,7 @@ Binary built with `cargo build --profile static-release -p forma-server` (exclud
 
 | Method and path | Request | Response |
 | --- | --- | --- |
-| `GET /health` | None | `200 OK` JSON: `{"status":"ok","version":"0.4.5","workers":N}` |
+| `GET /health` | None | `200 OK` JSON: `{"status":"ok","version":"0.4.6","workers":N}` |
 | `GET /spec` | Optional query `gbnf=1`, `dialect=compact`, or `topic=<name>` | `200 OK` `text/plain; charset=utf-8` |
 | `POST /v1/eval` | JSON `{ code, strict?, dialect?, format?, size?, part?, unit?, assets? }` | `format="json"` (default) returns JSON (`ok`, `elapsed_ms`, `text`, `parts`, `diff`, `warnings`); `format="text"` returns `text/plain`; `glb`, `obj`, `stl`, `3mf`, `step`/`stp`, `png`, `svg` return binary + `X-Forma-*` headers. |
 | `POST /v1/process` | JSON `{ asset_base64, input_format?, output_format?, size?, yup?, scale?, center_z0?, decimate?, target_faces?, unit? }` | `scale` accepts a uniform number or `[sx, sy, sz]`; `target_faces` works with or without `decimate`. Returns binary mesh/render (`output_format` defaults to `"glb"`) + `X-Forma-*` headers. |

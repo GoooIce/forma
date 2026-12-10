@@ -1,6 +1,6 @@
 # CLI reference (forma and forma-3d)
 
-Forma ships two command-line executables backed by the same `forma-lang` and `forma-core` crates (`v0.4.5`):
+Forma ships two command-line executables backed by the same `forma-lang` and `forma-core` crates (`v0.4.6`):
 
 - `forma`: native Rust binary compiled from `crates/forma-cli/src/main.rs`.
 - `forma-3d` (alias `forma` inside the npm package): Node.js (`>=18.0.0`) WebAssembly wrapper at `bin/forma.mjs`.
@@ -15,8 +15,9 @@ Forma ships two command-line executables backed by the same `forma-lang` and `fo
 | `render` | Yes | Yes | Evaluate a script and render a software PNG preview (`--out preview.png` required; pass `--scene` for all parts). |
 | `draw` | Yes | Yes | Evaluate a script and generate a 3-view orthographic SVG blueprint (`--out blueprint.svg` required; pass `--scene` for all parts). |
 | `spec` | Yes | Yes | Print the compiled `Forma-Pipe` or `Forma-DSL` specification, a progressive `--topic` spec, or the `--gbnf` grammar. |
+| `doctor` | Yes | No | Strictly offline three-tier environment diagnostics (core `forma`/`forma-mcp`, `Optional Addons`, and optional external `Companion App`/`Reference Solver` tools); pass `--json` for machine-readable output. |
 | `mcp` | Separate binary (`forma-mcp`) | Yes (`forma-3d mcp` / `forma-3d-mcp`) | Start the stdio JSON-RPC 2.0 MCP server. |
-| `version` / `--version` / `-V` | Yes | Yes | Print the CLI version string (`forma 0.4.5`). |
+| `version` / `--version` / `-V` | Yes | Yes | Print the CLI version string (`forma 0.4.6`). |
 | `help` / `--help` / `-h` | Yes | Yes | Print usage summary. |
 
 ## `eval` options
@@ -37,7 +38,7 @@ Forma ships two command-line executables backed by the same `forma-lang` and `fo
 | `--draw <path.svg>` | None | Yes | Yes | Emit 3-view orthographic SVG engineering drawing. |
 | `[file\|-]` | stdin | Yes | Yes | Script file path; reads stdin when omitted or `-`. |
 
-## `render`, `draw`, and `spec` options
+## `render`, `draw`, `spec`, and `doctor` options
 
 ### `render`
 
@@ -52,6 +53,12 @@ Forma ships two command-line executables backed by the same `forma-lang` and `fo
 ### `spec`
 
 - Both CLIs: `spec [--dialect pipe|compact] [--topic <deform|curves|uv|normals|remesh|scene>] [--gbnf]` (also accepts topic as a positional argument, e.g. `forma spec deform`).
+
+### `doctor`
+
+- Native: `forma doctor [--json]`
+- Runs strictly offline across three tiers: core binaries (`forma`, `forma-mcp`), `Optional Addons` (`forma-print`, `forma-cfd`, `forma-fea`, `forma-server`), and optional external `Companion App` / `Reference Solver` tools (`blender`, `ccx`, `docker`, `openfoam`).
+- Exit codes: `0` when core binaries and installed addons are healthy (missing optional addons or external tools are non-fatal), `1` on corrupted/unexecutable core or addon binaries or version mismatch, `2` on invalid CLI flags or arguments.
 
 ## Exit codes
 
