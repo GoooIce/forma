@@ -355,6 +355,7 @@ def t4_06() -> None:
 
     geom_checks = (
         "watertight",
+        "self_intersections",
         "build_volume",
         "overhangs",
         "floating_islands",
@@ -538,6 +539,7 @@ def t4_11() -> None:
                     assert abs(payload["unit_scale"]["scale_to_mm"] - 1000.0) < 1e-6
                     assert set(payload["checks"].keys()) == {
                         "watertight",
+                        "self_intersections",
                         "build_volume",
                         "overhangs",
                         "floating_islands",
