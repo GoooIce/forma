@@ -4,7 +4,7 @@ Use this guide to connect an AI coding agent, cloud VM, or local LLM to Forma ov
 
 ## Option A: Connect via MCP (recommended for interactive agents)
 
-Forma exposes a stdio JSON-RPC 2.0 MCP server (`protocolVersion: "2024-11-05"`) with four tools (`eval`, `inspect`, `tx`, `export`) totaling `721` `o200k` tokens.
+Forma exposes a stdio JSON-RPC 2.0 MCP server (`protocolVersion: "2024-11-05"`) with four tools (`eval`, `inspect`, `tx`, `export`) gated at `<= 1,000` `o200k` tokens ([`ADR-0006`](../adr/0006-optional-addon-governance-and-scope-boundaries.md)).
 
 ### Prebuilt native binary setup (`forma-mcp` / `forma-mcp.exe` — recommended)
 

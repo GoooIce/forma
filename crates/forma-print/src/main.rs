@@ -3,9 +3,9 @@
 
 use forma_print::{
     default_material_for_printer, get_material, get_printer, list_heat_inserts, list_materials,
-    list_printers, load_input_path, mcp, parse_tech, DfmCheckStatus, DfmOptions, DfmReport,
-    Export3mfOptions, MaterialProfile, OrientCandidate, PrintError, PrinterProfile, Tech,
-    UnitMode, UnitScale, DEFAULT_PRINTER_ID,
+    list_printers, load_input_path, mcp, parse_tech, paths_refer_to_same_file, DfmCheckStatus,
+    DfmOptions, DfmReport, Export3mfOptions, MaterialProfile, OrientCandidate, PrintError,
+    PrintHandoffManifest, PrinterProfile, Tech, UnitMode, UnitScale, DEFAULT_PRINTER_ID,
 };
 use serde::Serialize;
 use std::path::Path;
@@ -63,7 +63,7 @@ fn print_help() {
          \n\
          USAGE:\n\
            forma-print check <input|-> [--printer <id>] [--material <id>] [--unit m|mm|auto] [--scale <f64>] [--heatmap <path.png>] [--skip-wall-thickness] [--layer-height <f64>] [--nozzle <f64>] [--json]\n\
-           forma-print orient <input|-> [--printer <id>] [--material <id>] [--unit m|mm|auto] [--scale <f64>] [--layer-height <f64>] [--nozzle <f64>] [--out <path>] [--json]\n\
+           forma-print orient <input|-> [--printer <id>] [--material <id>] [--unit m|mm|auto] [--scale <f64>] [--layer-height <f64>] [--nozzle <f64>] [--out <path>] [--handoff <path.json>] [--json]\n\
            forma-print export <input|-> --out <path.(3mf|step|stl|obj|glb)> [--printer <id>] [--material <id>] [--unit m|mm|auto] [--scale <f64>] [--layer-height <f64>] [--nozzle <f64>] [--orient] [--no-thumbnail] [--modifier <part>] [--json]\n\
            forma-print profiles [--tech fdm|sla|msla|sls] [--json]\n\
            forma-print --mcp\n\
@@ -95,6 +95,8 @@ struct OrientJson<'a> {
     purge_grams: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     out_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    handoff_path: Option<String>,
     candidates: &'a [OrientCandidate],
 }
 
@@ -372,6 +374,7 @@ fn run_check(args: &[String]) -> Result<ExitCode, CliErr> {
 fn run_orient(args: &[String]) -> Result<ExitCode, CliErr> {
     let mut common = CommonFlags::default();
     let mut out_path: Option<String> = None;
+    let mut handoff_path: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -383,6 +386,9 @@ fn run_orient(args: &[String]) -> Result<ExitCode, CliErr> {
         match flag {
             "--out" | "-o" => {
                 out_path = Some(next_value(args, &mut i, inline, flag)?.to_string());
+            }
+            "--handoff" => {
+                handoff_path = Some(next_value(args, &mut i, inline, flag)?.to_string());
             }
             _ if raw != "-" && raw.starts_with('-') => {
                 return Err(CliErr::usage(format!("unknown flag '{raw}' for orient")));
@@ -403,6 +409,24 @@ fn run_orient(args: &[String]) -> Result<ExitCode, CliErr> {
         .input
         .as_deref()
         .ok_or_else(|| CliErr::usage("missing <input> path (or '-' for stdin)"))?;
+    if out_path.as_deref().is_some_and(|p| p.trim().is_empty()) {
+        return Err(CliErr::usage("--out requires a non-empty path"));
+    }
+    if handoff_path.as_deref().is_some_and(|p| p.trim().is_empty()) {
+        return Err(CliErr::usage("--handoff requires a non-empty path"));
+    }
+    if let Some(ref handoff_str) = handoff_path {
+        let Some(ref out_str) = out_path else {
+            return Err(CliErr::usage(
+                "--handoff requires --out <path> so the handoff manifest references a written oriented mesh",
+            ));
+        };
+        if paths_refer_to_same_file(Path::new(out_str), Path::new(handoff_str)) {
+            return Err(CliErr::usage(
+                "--handoff path must differ from --out path so the oriented mesh is not overwritten",
+            ));
+        }
+    }
     let (printer, material) =
         resolve_printer_and_material(&common.printer, common.material.as_deref())?;
 
@@ -431,6 +455,19 @@ fn run_orient(args: &[String]) -> Result<ExitCode, CliErr> {
         std::fs::write(p, &bytes).map_err(PrintError::Io)?;
     }
 
+    if let (Some(ref out_str), Some(ref handoff_str)) = (&out_path, &handoff_path) {
+        let manifest = PrintHandoffManifest::from_orient_result(
+            &orient_res,
+            printer.id,
+            material.id,
+            Path::new(out_str),
+            Path::new(handoff_str),
+        );
+        let json = serde_json::to_string_pretty(&manifest)
+            .map_err(|e| PrintError::Export(format!("handoff json serialization failed: {e}")))?;
+        std::fs::write(handoff_str, json).map_err(PrintError::Io)?;
+    }
+
     if common.json {
         let payload = OrientJson {
             printer_id: printer.id,
@@ -443,6 +480,7 @@ fn run_orient(args: &[String]) -> Result<ExitCode, CliErr> {
             ams_swaps: orient_res.report.stats.ams_swap_count,
             purge_grams: orient_res.report.stats.purge_mass_g,
             out_path,
+            handoff_path,
             candidates: &orient_res.candidates,
         };
         let s = serde_json::to_string_pretty(&payload)
@@ -465,6 +503,9 @@ fn run_orient(args: &[String]) -> Result<ExitCode, CliErr> {
         );
         if let Some(ref p) = out_path {
             println!("  out: {p}");
+        }
+        if let Some(ref h) = handoff_path {
+            println!("  handoff: {h}");
         }
     }
 

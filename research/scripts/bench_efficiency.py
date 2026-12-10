@@ -1462,7 +1462,7 @@ def print_human_summary(report: dict[str, Any]) -> None:
     print("\n[2] MCP Schema & Tool-Call Tokens (o200k_base)")
     print(
         f"  core forma-mcp:        {core_m['tool_count']} tools | "
-        f"{core_m['tools_compact_o200k_tokens']} tok (<800) | handshake {core_m['handshake_total_ms']} ms"
+        f"{core_m['tools_compact_o200k_tokens']} tok (<=1000) | handshake {core_m['handshake_total_ms']} ms"
     )
     print(
         f"  opt-in forma-print:    {print_m['tool_count']} tools | "
