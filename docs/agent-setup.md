@@ -1,6 +1,6 @@
 # Set up Forma for the person you work with
 
-You are a coding agent with a shell, and the person is in this chat. Forma is a pure-Rust (~1.7 MB native / ~0.8 MB WASM) headless 3D polyhedral modeling engine with strict watertightness verification, a minimal 4-tool MCP server (`< 800` tokens), and a zero-GPU studio preview renderer. Follow these steps in order, and run each **Check** before moving on.
+You are a coding agent with a shell, and the person is in this chat. Forma is a pure-Rust (~1.7 MB native / ~0.8 MB WASM) headless 3D polyhedral modeling engine with strict watertightness verification, a minimal 4-tool MCP server (`<= 1,000 o200k` tokens), and a zero-GPU studio preview renderer. Follow these steps in order, and run each **Check** before moving on.
 
 **Check you have all of it.** This file has six numbered steps, and its last line is `End of setup file.` If you see fewer steps or no such line, you were given a summary or a truncated copy. Do not start. Fetch the exact file with `curl -fsSL https://raw.githubusercontent.com/wrong-nebula/forma/main/docs/agent-setup.md` (or PowerShell `(Invoke-WebRequest https://raw.githubusercontent.com/wrong-nebula/forma/main/docs/agent-setup.md).Content`) and read all of it.
 
@@ -189,7 +189,7 @@ Prints `forma <version>` and the `Forma-Pipe` header.
 
 ## 4. Wire up the MCP server (if requested)
 
-Forma's MCP server exposes **4 tools** (`eval`, `inspect`, `tx`, `export`) in under 800 tokens.
+Forma's MCP server exposes **4 tools** (`eval`, `inspect`, `tx`, `export`) within a strict `<= 1,000 o200k` token ceiling.
 
 Choose the command matching Step 3:
 - **Native binary (Path A / Path C — recommended on Windows, macOS, and Linux):**
