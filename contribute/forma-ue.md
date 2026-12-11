@@ -1,13 +1,16 @@
 # `forma-ue`: Optional Unreal Engine 5.4–5.6 & OpenUSD Addon Specification
 
-- **Status:** Approved Technical Spec — Implementation Tracked in [#87](https://github.com/wrong-nebula/forma/issues/87)
+- **Status:** Deferred / Upstream-Tracked per [`ADR-0006`](../docs/adr/0006-optional-addon-governance-and-scope-boundaries.md) — Not planned for implementation in `GoooIce/forma`; upstream proposal tracked in [`wrong-nebula/forma#87`](https://github.com/wrong-nebula/forma/issues/87)
 - **Target Crate:** `crates/forma-ue` (opt-in workspace member, excluded from `default-members`)
 - **Core Impact:** `0 bytes` on core `forma` / `forma.wasm`, `0 tokens` on core `forma-mcp`, `0` new external crates
 - **Default Profile:** `classic` (universal UE 5.4–5.6 compatibility: LOD chain + lightmap UV1 + collision + tangents), with `--profile nanite` and `--profile mobile`
-- **Tracks:** [Milestone #3](https://github.com/wrong-nebula/forma/milestone/3) · Proposal [#87](https://github.com/wrong-nebula/forma/issues/87) · Bridges [#65](https://github.com/wrong-nebula/forma/issues/65) (`COLOR_0`), [#67](https://github.com/wrong-nebula/forma/issues/67) (`box_uv`), [#68](https://github.com/wrong-nebula/forma/issues/68) (non-boolean merge & hierarchies)
+- **Upstream Tracks (`wrong-nebula/forma`):** [Milestone #3](https://github.com/wrong-nebula/forma/milestone/3) · Proposal [#87](https://github.com/wrong-nebula/forma/issues/87) · Bridges [#65](https://github.com/wrong-nebula/forma/issues/65) (`COLOR_0`), [#67](https://github.com/wrong-nebula/forma/issues/67) (`box_uv`), [#68](https://github.com/wrong-nebula/forma/issues/68) (non-boolean merge & hierarchies)
+
+> [!NOTE]
+> **Deferred in `GoooIce/forma` ([`ADR-0006`](../docs/adr/0006-optional-addon-governance-and-scope-boundaries.md)):** This document is preserved as a reference technical specification for upstream tracking (`wrong-nebula/forma#87`). `GoooIce/forma` does not plan to implement `forma-ue` because Unreal Engine 5 ships built-in Nanite and Auto Convex Collision pipelines, UE 5.4–5.6 Interchange glTF collision/LOD contracts remain version-fragile, and offline verification without Unreal Editor is limited.
 
 > [!IMPORTANT]
-> **Zero-Bloat Guarantee:** `crates/forma-ue` sits in `workspace.members` but is excluded from `default-members` (the exact same pattern proven by `crates/forma-print` and `crates/forma-server`). When not built or enabled, it adds **`0 bytes`** to core `forma` / `forma-mcp` / `forma.wasm` and **`0 tokens`** to `forma-mcp`'s `<800`-token schema.
+> **Zero-Bloat Guarantee:** `crates/forma-ue` sits in `workspace.members` but is excluded from `default-members` (the exact same pattern proven by `crates/forma-print` and `crates/forma-server`). When not built or enabled, it adds **`0 bytes`** to core `forma` / `forma-mcp` / `forma.wasm` and **`0 tokens`** to `forma-mcp`'s `<= 1,000 o200k`-token schema. Per [`ADR-0006`](../docs/adr/0006-optional-addon-governance-and-scope-boundaries.md), core-crate edits made on behalf of an `Optional Addon` are restricted to `forma-cli` subcommand dispatch hints plus ADR-approved domain-neutral primitives.
 
 ---
 
@@ -18,7 +21,7 @@
 | Constraint | Requirement |
 |---|---|
 | **Workspace isolation** | Listed in root `Cargo.toml` under `workspace.members`, **excluded** from `default-members`. `cargo build --release` (default) adds `0 bytes`. |
-| **Zero core edits (Tier 1)** | Zero edits to `forma-core`, `forma-lang`, `forma-cli`, `forma-mcp`, `forma-wasm`, or `package.json` in Tier 1. |
+| **Core-touch boundary (ADR-0006)** | Zero edits to `forma-core`, `forma-lang`, `forma-cli`, `forma-mcp`, `forma-wasm`, or `package.json` in Tier 1; any core edits for an `Optional Addon` are restricted to `forma-cli` subcommand dispatch hints plus ADR-approved domain-neutral primitives. |
 | **Zero new external crates** | Only workspace-existing deps: `forma-core`, `forma-lang`, `serde`, `serde_json`, `thiserror`. No C++ USD SDK, no FBX SDK, no C/C++ FFI. |
 | **Deterministic & headless** | Pure-Rust, bit-reproducible `.glb`, `.usda`, and JSON manifests/reports in milliseconds without booting Unreal Editor. |
 | **Opt-in MCP budget** | `forma-ue --mcp` exposes 3 compact tools totaling **`<= 350 o200k` tokens** (`0` tokens on core `forma-mcp`). |
@@ -275,7 +278,7 @@ forma-ue --mcp
    - Modular kit split mode (`--split-parts`), `SOCKET_` helpers, and grid-snap checks.
    - Opt-in `forma-ue --mcp` server with automated `<= 350 o200k` token-budget test.
 3. **PR 3 (Optional Follow-Up) — CLI Dispatch & Validation Harness:**
-   - Optional `forma ue ...` subcommand dispatch in `crates/forma-cli` (or `--features ue`) once `forma-ue` is proven.
+   - Optional `forma ue ...` subcommand dispatch hint in `crates/forma-cli` (no static Cargo feature merging, per `ADR-0006`) once `forma-ue` is proven.
    - Optional CI fixture validation with Khronos `glTF-Validator` / OpenUSD `usdchecker` and sample UE5 Interchange Python import script.
 
 ---

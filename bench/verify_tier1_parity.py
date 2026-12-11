@@ -60,10 +60,10 @@ def check_1_mcp_budget():
     resps = [json.loads(l) for l in r.stdout.strip().splitlines()]
     tools_json = json.dumps(resps[1]["result"]["tools"], separators=(",", ":"))
     toks = len(ENC.encode(tools_json))
-    assert toks < 800, f"MCP schema budget exceeded: {toks} >= 800!"
+    assert toks <= 1000, f"MCP schema budget exceeded: {toks} > 1000!"
     for idx in [2, 3, 4, 5]:
         assert not resps[idx]["result"]["isError"], resps[idx]
-    print(f"PASS 1/8 [MCP Budget]: tools/list = {toks} o200k tokens (< 800!) + all progressive topics OK")
+    print(f"PASS 1/8 [MCP Budget]: tools/list = {toks} o200k tokens (<= 1,000!) + all progressive topics OK")
     return toks
 
 

@@ -19,6 +19,7 @@ use crate::element_mesh::{
 use crate::error::{FeaError, Result};
 use crate::export_calculix::{export_calculix_inp, CalculixExportSummary};
 use crate::gci::{run_fea_gci_on_surface, FeaGciOptions, FeaGciReport, GciStatus};
+use crate::handoff::PrintHandoffInfo;
 use crate::linear_solver::{LinearBackendUsed, LinearSolveReport};
 use crate::lint_inp::{lint_calculix_inp, InpLintReport};
 use crate::patches::{bind_case_surface, BoundSurface};
@@ -477,6 +478,8 @@ pub struct FeaPipelineReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gci: Option<FeaGciReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub print_handoff: Option<PrintHandoffInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub out_dir: Option<String>,
     pub artifacts: Vec<FeaArtifactRecord>,
     pub warnings: Vec<String>,
@@ -630,6 +633,9 @@ impl FeaPipelineReport {
         if !footer_parts.is_empty() {
             let _ = write!(out, "\n  {}", footer_parts.join(" | "));
         }
+        if let Some(ref h) = self.print_handoff {
+            let _ = write!(out, "\n  {}", h.compact_line());
+        }
         if !self.warnings.is_empty() {
             let _ = write!(out, "\n  warn: {}", self.warnings.join("; "));
         }
@@ -743,6 +749,7 @@ pub fn run_case(
                 calculix_export: None,
                 inp_lint: None,
                 gci: None,
+                print_handoff: spec.print_handoff.clone(),
                 out_dir: out_dir_str,
                 artifacts,
                 warnings,
@@ -939,6 +946,7 @@ pub fn run_case(
         calculix_export,
         inp_lint,
         gci: gci_report,
+        print_handoff: spec.print_handoff.clone(),
         out_dir: out_dir_str,
         artifacts,
         warnings,
@@ -1154,6 +1162,8 @@ pub struct FeaInspectReport {
     pub charts: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stl_out: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub print_handoff: Option<PrintHandoffInfo>,
     pub binding: FeaSurfaceBindingSummary,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mesh: Option<FeaMeshReportSummary>,
@@ -1224,6 +1234,9 @@ impl FeaInspectReport {
                 );
             }
         }
+        if let Some(ref h) = self.print_handoff {
+            let _ = write!(out, "\n  {}", h.compact_line());
+        }
         if let Some(ref stl) = self.stl_out {
             let _ = write!(out, "\n  stl: {stl}");
         }
@@ -1279,6 +1292,7 @@ pub fn inspect_case(spec: &CaseSpec, opts: &FeaInspectOptions) -> Result<FeaInsp
         hooks: spec.hooks.len(),
         charts: spec.charts.len(),
         stl_out: opts.stl_out.as_ref().map(|p| p.display().to_string()),
+        print_handoff: spec.print_handoff.clone(),
         binding: FeaSurfaceBindingSummary::from_surface(&surface),
         mesh,
     })
@@ -1342,6 +1356,8 @@ pub struct FeaExportReport {
     pub calculix_export: Option<CalculixExportSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inp_lint: Option<InpLintReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub print_handoff: Option<PrintHandoffInfo>,
     pub artifacts: Vec<FeaArtifactRecord>,
 }
 
@@ -1371,6 +1387,9 @@ impl FeaExportReport {
         }
         if let Some(ref lint) = self.inp_lint {
             let _ = write!(out, "\n  {}", lint.format_compact());
+        }
+        if let Some(ref h) = self.print_handoff {
+            let _ = write!(out, "\n  {}", h.compact_line());
         }
         out
     }
@@ -1403,6 +1422,7 @@ pub fn export_case(
             mesh: None,
             calculix_export: None,
             inp_lint: None,
+            print_handoff: spec.print_handoff.clone(),
             artifacts,
         });
     }
@@ -1430,6 +1450,7 @@ pub fn export_case(
             mesh: None,
             calculix_export: None,
             inp_lint: None,
+            print_handoff: spec.print_handoff.clone(),
             artifacts,
         });
     }
@@ -1458,6 +1479,7 @@ pub fn export_case(
                 }),
                 calculix_export: None,
                 inp_lint: None,
+                print_handoff: spec.print_handoff.clone(),
                 artifacts,
             });
         }
@@ -1497,6 +1519,7 @@ pub fn export_case(
         }),
         calculix_export: Some(bundle.summary),
         inp_lint: Some(lint),
+        print_handoff: spec.print_handoff.clone(),
         artifacts,
     })
 }

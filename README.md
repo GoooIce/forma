@@ -15,7 +15,7 @@ Forma replaces headless Blender's 3D mesh modeling, boolean, and studio-preview 
 | **Pass Rate (12 models / 9 labs)** | 79.1% (`bpy`) | **95.5% – 100%** | **+16.4 pp** |
 | **Binary / Install Footprint** | 953 MB | **~1.7–1.8 MB** native (**~0.8–0.99 MB** WASM) | **~530× smaller** |
 | **Peak Memory RSS** | 223 MB | **~6–14 MB** (`6.1 MB` macOS / `13.5 MB` Linux) | **~16×–36× less RAM** |
-| **MCP Tool Schema Budget** | — | **900 `o200k` tokens** (4 tools, Native = WASM) | Fused 1-turn `eval+out[]` |
+| **MCP Tool Schema Budget** | — | **<= 1,000 `o200k` tokens** (4 tools, Native = WASM) | Fused 1-turn `eval+out[]` |
 
 ---
 
@@ -26,7 +26,7 @@ Forma replaces headless Blender's 3D mesh modeling, boolean, and studio-preview 
 - **Spatial Constraints, Feature Queries & Deterministic Craftsmanship Lint:** Relational placement (`| on(base)`, `| align(axis, min|center|max, val)`), BVH-accelerated 3D `clearance(a, b)`, 2D `section(part, z)` loop/area queries, deterministic `features(part)` geometric fact extraction (planes, bores/bosses, symmetry, `min`/`p01`/`med` wall thickness — cached lazily per part and available via `forma inspect <mesh>` or MCP `inspect(part=...)`), Euler genus (`g`) diagnostics, and `forma lint` / `--critique` / MCP `inspect({ lint: true })` (zero-ML-weight craftsmanship checks + pairwise assembly contact graph: `INTERSECTING`, `CONTACT`, `NEAR_GAP`, `DISJOINT`; emits 0 extra tokens on clean builds).
 - **Zero-GPU Rendering & Blueprints:** Built-in 4-view (`quad`) or single-view (`front|back|right|left|top|iso`) studio PNG renderer with branchless SSAO-lite + depth silhouettes + L1-streaming pure-Rust Deflate compression (`~20–75 KB` PNG in ~2.8 ms), plus dimensioned 1200×900 vector SVG technical blueprints (`forma draw`).
 - **Universal Import, Decimation & Export:** Pure-Rust `.glb` (glTF 2.0 Y-up), `.obj`, and `.stl` importers (`load("item.glb")`), topology-preserving QEM mesh decimation (`| decimate(0.5)`), native `.glb` (PBR + LSCM/triplanar UVs), faceted ISO 10303-21 `.step` (watertight planar-face solid; no analytic cylinders/NURBS), `.3mf`, `.stl`, `.obj`, `.svg`, `.png`, and `.blend` (via optional Blender `Companion App` bridge with macOS and Windows auto-discovery). Declare your model unit with `units("mm")` (or `forma eval --unit mm`; default metres) and `.3mf`/`.step` carry it, `.glb` is scaled to metres.
-- **Prebuilt Cross-Platform Releases & Optional Addons:** Unified GitHub Releases ship prebuilt `Desktop Core Bundle` archives (`forma` + `forma-mcp`) for macOS Apple Silicon and Windows x64 (static CRT, no Visual C++ Redistributable required), static `musl` archives for Linux (`x86_64` and `aarch64`), `SHA256SUMS.txt` checksums, and opt-in `Optional Addon` archives — `forma-print` (3D printing printability auditing & multi-color `.3mf`) and `forma-server` (HTTP/1.1 worker, `< 5 MB` scratch `Dockerfile`) — with zero footprint added to core installs or the `WASM Distribution`.
+- **Prebuilt Cross-Platform Releases & Optional Addons:** Unified GitHub Releases ship prebuilt `Desktop Core Bundle` archives (`forma` + `forma-mcp`) for macOS Apple Silicon and Windows x64 (static CRT, no Visual C++ Redistributable required), static `musl` archives for Linux (`x86_64` and `aarch64`), `SHA256SUMS.txt` checksums, and opt-in `Optional Addon` archives — `forma-print` (3D printing printability auditing & multi-color `.3mf`), `forma-server` (HTTP/1.1 worker, `< 5 MB` scratch `Dockerfile`), `forma-cfd` (pure-Rust CFD `Screening Solver` + Fluent/OpenFOAM export), and `forma-fea` (pure-Rust structural & thermal FEA `Screening Solver` + CalculiX export) — with zero footprint added to core installs or the `WASM Distribution`.
 
 ---
 
@@ -34,13 +34,13 @@ Forma replaces headless Blender's 3D mesh modeling, boolean, and studio-preview 
 
 ### Option 1 — Prebuilt Native Binaries (`Desktop Core Bundle` & Linux `musl`)
 
-Download checksum-verified native executables directly from [GitHub Releases](https://github.com/wrong-nebula/forma/releases/latest) — no Rust toolchain, no Visual C++ Redistributable, and no remote installer script required:
+Download checksum-verified native executables directly from [GitHub Releases](https://github.com/wrong-nebula/forma/releases/latest) (or [`GoooIce/forma` GitHub Releases](https://github.com/GoooIce/forma/releases/latest) for the `GoooIce/forma`-exclusive `forma-cfd` and `forma-fea` simulation addons) — no Rust toolchain, no Visual C++ Redistributable, and no remote installer script required:
 
-| Platform | Core Archive | Optional Addons (`forma-print`, `forma-server`) | Notes |
+| Platform | Core Archive | Optional Addons (`forma-print`, `forma-server`; `forma-cfd`, `forma-fea` via `GoooIce/forma`) | Notes |
 |---|---|---|---|
-| **macOS Apple Silicon** (`arm64`) | `forma-macos-arm64.tar.gz` (`Desktop Core Bundle`: `forma` + `forma-mcp`) | `forma-print-macos-arm64.tar.gz`, `forma-server-macos-arm64.tar.gz` | Ad-hoc signed (`aarch64-apple-darwin`) |
-| **Windows x64** (`x86_64`) | `forma-windows-x86_64.zip` (`Desktop Core Bundle`: `forma.exe` + `forma-mcp.exe`) | `forma-print-windows-x86_64.zip`, `forma-server-windows-x86_64.zip` | Static MSVC CRT (`+crt-static`, unsigned) |
-| **Linux static `musl`** (`x86_64`, `aarch64`) | `forma-linux-{arch}-musl.tar.gz`, `forma-mcp-linux-{arch}-musl.tar.gz` | `forma-print-linux-{arch}-musl.tar.gz`, `forma-server-linux-{arch}-musl.tar.gz` | Plus Linux-only `Offline Sandbox Kit` (`forma-sandbox-linux-{arch}.zip`) |
+| **macOS Apple Silicon** (`arm64`) | `forma-macos-arm64.tar.gz` (`Desktop Core Bundle`: `forma` + `forma-mcp`) | `forma-print-macos-arm64.tar.gz`, `forma-server-macos-arm64.tar.gz`, `forma-cfd-macos-arm64.tar.gz`, `forma-fea-macos-arm64.tar.gz` | Ad-hoc signed (`aarch64-apple-darwin`) |
+| **Windows x64** (`x86_64`) | `forma-windows-x86_64.zip` (`Desktop Core Bundle`: `forma.exe` + `forma-mcp.exe`) | `forma-print-windows-x86_64.zip`, `forma-server-windows-x86_64.zip`, `forma-cfd-windows-x86_64.zip`, `forma-fea-windows-x86_64.zip` | Static MSVC CRT (`+crt-static`, unsigned) |
+| **Linux static `musl`** (`x86_64`, `aarch64`) | `forma-linux-{arch}-musl.tar.gz`, `forma-mcp-linux-{arch}-musl.tar.gz` | `forma-print-linux-{arch}-musl.tar.gz`, `forma-server-linux-{arch}-musl.tar.gz`, `forma-cfd-linux-{arch}-musl.tar.gz`, `forma-fea-linux-{arch}-musl.tar.gz` | Plus Linux-only `Offline Sandbox Kit` (`forma-sandbox-linux-{arch}.zip`) |
 | **Checksums** | `SHA256SUMS.txt` | Covered in `SHA256SUMS.txt` | Verify before extracting |
 
 > **Intel macOS (`x86_64`) & Windows on ARM (`arm64`):** Prebuilt native archives target macOS Apple Silicon, Windows x64, and Linux `musl`. Use Option 2 (`WASM Distribution`: `npx -y forma-3d`) or Option 3 (build from source with Cargo).
@@ -97,7 +97,7 @@ tar -xzf "forma-mcp-linux-${ARCH}-musl.tar.gz" -C "$HOME/.local/bin"
 > - **macOS Gatekeeper:** Clear quarantine on the verified binaries (`xattr -d com.apple.quarantine "$HOME/.local/bin/forma" "$HOME/.local/bin/forma-mcp"`) or approve via **System Settings → Privacy & Security → Open Anyway**.
 > - **Windows SmartScreen:** Unblock the verified archive before extracting (`Unblock-File -Path .\forma-windows-x86_64.zip`) or select **More info → Run anyway** if SmartScreen prompts.
 
-To install an `Optional Addon` (`forma-print` or `forma-server`), substitute its archive name from the table above using the same download, `SHA256SUMS.txt` check, and extract commands.
+To install an `Optional Addon` (`forma-print`, `forma-server`, `forma-cfd`, or `forma-fea`), substitute its archive name from the table above using the same download, `SHA256SUMS.txt` check, and extract commands — note that `forma-cfd` and `forma-fea` are `GoooIce/forma`-exclusive `Optional Addons` not published on `wrong-nebula/forma/releases`, so download them (and their matching `SHA256SUMS.txt`) from `BASE="https://github.com/GoooIce/forma/releases/latest/download"` ([`GoooIce/forma` Releases](https://github.com/GoooIce/forma/releases/latest)). Placing `forma-print`, `forma-cfd`, or `forma-fea` alongside `forma` (or on `PATH`) enables `forma print`, `forma cfd`, and `forma fea` dispatch automatically. (Internal library crate `forma-cae` is compiled into `forma-cfd` and `forma-fea` with no standalone archive.) See [`crates/forma-cfd/README.md`](crates/forma-cfd/README.md) and [`crates/forma-fea/README.md`](crates/forma-fea/README.md) for copy-paste addon install commands.
 
 ### Option 2 — Zero-Install `WASM Distribution` via npm (`forma-3d`)
 
@@ -119,7 +119,7 @@ EOF
 git clone https://github.com/wrong-nebula/forma.git
 cd forma
 cargo build --release
-# Optional addons: cargo build --release -p forma-print -p forma-server
+# Optional addons: cargo build --release -p forma-print -p forma-server -p forma-cfd -p forma-fea
 ./target/release/forma eval --strict --out flange.glb --render flange.png --draw flange.svg <<'EOF'
 flange = box(4, 2, 0.4)
   | mat("brushed_steel", color=(0.55, 0.68, 0.85), metallic=0.9, roughness=0.25)
@@ -149,15 +149,15 @@ Forma is designed for drop-in agent use via **MCP**, **CLI**, **Agent Skills**, 
 - **Full agent integration guide:** [`AGENTS.md`](AGENTS.md)
 - **Constrained-decoding grammar:** [`grammar/forma_pipe.gbnf`](grammar/forma_pipe.gbnf) (`forma spec --gbnf`)
 
-### Cross-engine goal planner
+### Cross-engine goal planner (upstream `Companion App` orchestration example)
 
-Use a single Forma producer for a CAD export, or pass its mesh directly to a renderer. Conditioning and animation are available when a goal calls for them. The goal planner works backward from the requested outputs, selects producers and reuses shared prerequisites. Rigid assembly is one available recipe. [Goal planner guide](https://github.com/wrong-nebula/forma/blob/main/examples/goal-planner/README.md)
+`examples/goal-planner` is an optional upstream Python orchestration example that coordinates separate downstream `Companion Apps` outside Forma core—working backward from requested outputs to select producers and reuse shared prerequisites (such as rigid-assembly or animation workflows). See the [Goal planner guide](https://github.com/wrong-nebula/forma/blob/main/examples/goal-planner/README.md).
 
-Available engines include Forma for geometry and CAD export, [Hullyeah](https://github.com/wrong-nebula/hullyeah) for mesh conditioning and collision hulls, [BoneDry](https://github.com/wrong-nebula/bonedry) for rigging and animation, [Jolteon](https://github.com/wrong-nebula/jolteon) for lighting and rendering, and [RootCause](https://github.com/wrong-nebula/forma/blob/main/examples/goal-planner/README.md#rootcause-environments) for optional world generation.
+Available engines in that upstream example include Forma for geometry and CAD export, [Hullyeah](https://github.com/wrong-nebula/hullyeah) for mesh conditioning and collision hulls, [BoneDry](https://github.com/wrong-nebula/bonedry) for rigging and animation, [Jolteon](https://github.com/wrong-nebula/jolteon) for lighting and rendering, and [RootCause](https://github.com/wrong-nebula/forma/blob/main/examples/goal-planner/README.md#rootcause-environments) for optional world generation. Per [`ADR-0006`](docs/adr/0006-optional-addon-governance-and-scope-boundaries.md), this `Companion App` example is distinct from `GoooIce/forma`'s pure-Rust `Optional Addons` (`forma-print`, `forma-cfd`, `forma-fea`, `forma-server`), which run as standalone zero-Python workspace binaries and opt-in stdio MCP servers.
 
 ### MCP Server Setup (`forma-mcp` / `npx -p forma-3d forma-3d-mcp`)
 
-Add Forma's MCP server (4 tools: `eval`, `inspect`, `tx`, `export` — **900 `o200k` tokens** total, with fused `eval(out=[])`, batched `export(paths=[])`, named `view`, `inspect(part/lint)`, delta-first `observe()`, staleness `sync:`, and opt-in `--log` JSONL session journaling across native & WASM) to any MCP client:
+Add Forma's MCP server (4 tools: `eval`, `inspect`, `tx`, `export` — **<= 1,000 `o200k` tokens** ceiling enforced by automated tests per [`ADR-0006`](docs/adr/0006-optional-addon-governance-and-scope-boundaries.md), with fused `eval(out=[])`, batched `export(paths=[])`, named `view`, `inspect(part/lint)`, delta-first `observe()`, staleness `sync:`, and opt-in `--log` JSONL session journaling across native & WASM) to any MCP client:
 
 **Native binary (recommended on Windows, macOS Apple Silicon, and Linux):**
 
@@ -273,7 +273,7 @@ const engine = await loadForma(fetch("/forma.wasm"));
 
 ### No-Network Sandboxes (Linux-only: ChatGPT VM & AWS Lambda Python)
 
-GitHub Releases include static `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` binaries (`forma`, `forma-mcp`, `forma-print`, and `forma-server`) plus the Linux-only `Offline Sandbox Kit` (`forma-sandbox-linux-x86_64.zip` and `forma-sandbox-linux-aarch64.zip`, containing `forma`, [`sandbox/forma.py`](sandbox/forma.py), and `SKILL.md`). `sandbox/forma.py` automatically copies the binary to `/tmp/forma` with `chmod +x` when mounted on a `noexec` volume (such as `/mnt/data` in ChatGPT's VM):
+GitHub Releases include static `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` binaries (`forma`, `forma-mcp`, `forma-print`, `forma-server`, plus `forma-cfd` and `forma-fea` on [`GoooIce/forma` Releases](https://github.com/GoooIce/forma/releases/latest)) plus the Linux-only `Offline Sandbox Kit` (`forma-sandbox-linux-x86_64.zip` and `forma-sandbox-linux-aarch64.zip`, containing `forma`, [`sandbox/forma.py`](sandbox/forma.py), and `SKILL.md`). `sandbox/forma.py` automatically copies the binary to `/tmp/forma` with `chmod +x` when mounted on a `noexec` volume (such as `/mnt/data` in ChatGPT's VM):
 
 ```python
 import sys, zipfile
@@ -304,7 +304,7 @@ Start from the [**Documentation Hub (`docs/README.md`)**](docs/README.md) or jum
 | CLI flags, exit codes, and native vs WASM parity | [Reference: CLI (`forma` and `forma-3d`)](docs/reference/cli.md) |
 | `Forma-Pipe`, `Forma-DSL`, units, and format matrix | [Reference: Language, units, and formats](docs/reference/language-and-formats.md) |
 | MCP schemas, JS/TS/Edge API, and HTTP endpoints & limits | [Reference: MCP, JS/TS/Edge, and HTTP APIs](docs/reference/apis.md) |
-| Design rationale, 6-crate workspace, and transactional kernel | [Why Forma exists](docs/explanation/why-forma.md) · [Architecture](docs/explanation/architecture.md) |
+| Design rationale, 10-crate workspace, and transactional kernel | [Why Forma exists](docs/explanation/why-forma.md) · [Architecture](docs/explanation/architecture.md) |
 
 ---
 
@@ -380,9 +380,9 @@ Full logs and methodology: [`docs/EXTENDED_BENCHMARK_REPORT.md`](docs/EXTENDED_B
 
 Contributions are welcome! Start here:
 
-- **Contributor Guide:** [`CONTRIBUTING.md`](CONTRIBUTING.md) — build/test commands, crate layout, non-negotiable binary/token/manifold budgets, and design-review process.
-- **Public Roadmap:** [`ROADMAP.md`](ROADMAP.md) — what works today, planned core improvements, opt-in zero-bloat addons, and companion-app boundaries.
-- **Blueprints & RFCs:** [`contribute/`](contribute/README.md) — detailed specs for [`forma-print`](contribute/forma-print.md) (3D printing DFM & multi-color `.3mf`), [`forma-ue`](contribute/forma-ue.md) (UE5 / OpenUSD), [`craftsmanship`](contribute/craftsmanship.md), and [`retopo`](contribute/retopo.md).
+- **Contributor Guide:** [`CONTRIBUTING.md`](CONTRIBUTING.md) — build/test commands, crate layout, non-negotiable binary/token (`<= 1,000 o200k` core MCP) and manifold budgets, [`ADR-0006`](docs/adr/0006-optional-addon-governance-and-scope-boundaries.md) `Optional Addon` core-touch allowlist (`forma-cli` subcommand dispatch hints plus ADR-approved domain-neutral primitives), and design-review process.
+- **Public Roadmap:** [`ROADMAP.md`](ROADMAP.md) — `GoooIce/forma`'s `v0.4.6` engineering simulation roadmap (`forma-cae`, `forma-cfd`, `forma-fea`, `forma-print`), active closure phase, `Upstream-Tracked` tracks, and `Companion App` boundaries.
+- **Blueprints & ADRs:** [`contribute/`](contribute/README.md) — delivered pure-Rust simulation/print crates and blueprints for [`forma-print`](contribute/forma-print.md), [`craftsmanship`](contribute/craftsmanship.md), `Deferred / Upstream-Tracked` [`forma-ue`](contribute/forma-ue.md), and [`retopo`](contribute/retopo.md), governed by [`GLOSSARY.md`](GLOSSARY.md) and [`ADR-0001`–`0006`](docs/adr/0006-optional-addon-governance-and-scope-boundaries.md).
 
 ---
 

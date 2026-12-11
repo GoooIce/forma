@@ -1,8 +1,12 @@
-//! Pure-Rust Design for Manufacturing (DFM) audit covering 9 physical printability
+//! Pure-Rust Design for Manufacturing (DFM) audit covering 10 physical printability
 //! checks with per-face severity classification (`FaceSeverity`).
 
 use crate::bvh::TriBvh;
 use crate::profiles::{MaterialProfile, PrinterProfile, Tech};
+use forma_core::boolean::{
+    check_overlapping_components, check_self_intersections_with_witness, OverlapCheck,
+    SELF_INTERSECTION_BUDGET,
+};
 use forma_core::math::{Aabb, Vec3};
 use forma_core::mesh::{edge_key, EdgeAdjacency};
 use forma_core::spatial::clearance;
@@ -40,6 +44,8 @@ pub struct DfmOptions {
     pub infill_ratio: f64,
     pub wall_loops: u8,
     pub skip_wall_thickness: bool,
+    #[serde(default)]
+    pub skip_self_intersections: bool,
     pub plate_center_xy: bool,
     pub slice_step_mm: Option<f64>,
 }
@@ -56,6 +62,7 @@ impl Default for DfmOptions {
             infill_ratio: 0.15,
             wall_loops: 2,
             skip_wall_thickness: false,
+            skip_self_intersections: false,
             plate_center_xy: true,
             slice_step_mm: None,
         }
@@ -185,6 +192,7 @@ pub fn audit_mesh(
         face_severities.fill(FaceSeverity::Critical);
         checks.insert("watertight".into(), DfmCheckStatus::Fail);
         for key in [
+            "self_intersections",
             "build_volume",
             "overhangs",
             "floating_islands",
@@ -1706,6 +1714,24 @@ pub fn audit_mesh(
     }
     checks.insert("material_and_swaps".into(), mat_status);
 
+    // -------------------------------------------------------------------------
+    // Check 10: Self-Intersections & Interpenetrating Shells
+    // -------------------------------------------------------------------------
+    let self_ix_status = if options.skip_self_intersections {
+        DfmCheckStatus::Skipped
+    } else {
+        evaluate_mesh_self_intersections(
+            mesh,
+            &inv,
+            is_watertight_ok,
+            0,
+            None,
+            &mut face_severities,
+            &mut issues,
+        )
+    };
+    checks.insert("self_intersections".into(), self_ix_status);
+
     let printable = !issues.iter().any(|iss| iss.severity == FaceSeverity::Critical);
 
     DfmReport {
@@ -1745,6 +1771,7 @@ pub fn audit_scene(
         let mut checks = BTreeMap::new();
         checks.insert("watertight".into(), DfmCheckStatus::Fail);
         for key in [
+            "self_intersections",
             "build_volume",
             "overhangs",
             "floating_islands",
@@ -1791,7 +1818,47 @@ pub fn audit_scene(
         parts.push((name, part, start..end, part.aabb()));
     }
 
-    let mut report = audit_mesh(&merged, printer, material, options);
+    let mut merged_opts = options.clone();
+    merged_opts.skip_self_intersections = true;
+    let mut report = audit_mesh(&merged, printer, material, &merged_opts);
+
+    // Check self-intersections per individual part so inter-part collisions stay isolated to
+    // `clearance` while preserving merged face offsets for scene diagnostic heatmaps.
+    if !options.skip_self_intersections && !parts.is_empty() {
+        let mut scene_si_status = DfmCheckStatus::Pass;
+        let show_part_name = parts.len() > 1;
+        for &(name, part, ref range, _) in &parts {
+            let part_inv = MeshInvariants::compute(part);
+            let part_watertight_ok = part_inv.watertight
+                && part_inv.consistent_winding
+                && part_inv.non_manifold_edges == 0
+                && part_inv.boundary_edges == 0
+                && part_inv.nan_verts == 0
+                && !part_inv.has_negligible_volume();
+            let part_status = evaluate_mesh_self_intersections(
+                part,
+                &part_inv,
+                part_watertight_ok,
+                range.start,
+                if show_part_name { Some(name) } else { None },
+                &mut report.face_severities,
+                &mut report.issues,
+            );
+            match part_status {
+                DfmCheckStatus::Fail => scene_si_status = DfmCheckStatus::Fail,
+                DfmCheckStatus::Warn if scene_si_status == DfmCheckStatus::Pass => {
+                    scene_si_status = DfmCheckStatus::Warn;
+                }
+                _ => {}
+            }
+        }
+        report
+            .checks
+            .insert("self_intersections".into(), scene_si_status);
+        if scene_si_status == DfmCheckStatus::Fail {
+            report.printable = false;
+        }
+    }
     if !empty_part_names.is_empty() {
         report.checks.insert("watertight".into(), DfmCheckStatus::Fail);
         report.issues.push(DfmIssue {
@@ -2072,6 +2139,485 @@ fn collect_overlapping_faces(
             out.push(offset + local_fi);
         }
     }
+}
+
+fn evaluate_mesh_self_intersections(
+    mesh: &PolyMesh,
+    inv: &MeshInvariants,
+    is_watertight_ok: bool,
+    face_offset: usize,
+    part_name: Option<&str>,
+    face_severities: &mut [FaceSeverity],
+    issues: &mut Vec<DfmIssue>,
+) -> DfmCheckStatus {
+    let prefix = match part_name {
+        Some(name) => format!("part '{name}' has "),
+        None => String::new(),
+    };
+    match check_self_intersections_with_witness(mesh, SELF_INTERSECTION_BUDGET) {
+        (OverlapCheck::Overlap, witness) => {
+            let local_faces = collect_self_intersecting_faces(mesh, witness);
+            let affected: Vec<usize> = local_faces.into_iter().map(|fi| face_offset + fi).collect();
+            for &fi in &affected {
+                bump(face_severities, fi, FaceSeverity::Critical);
+            }
+            let loc_mm = witness.filter(|p| p.is_finite()).map(|p| p.to_array());
+            let count = affected.len().max(1);
+            let loc_desc = match loc_mm {
+                Some([x, y, z]) => format!(" near ({x:.2}, {y:.2}, {z:.2}) mm"),
+                None => String::new(),
+            };
+            issues.push(DfmIssue {
+                check: "self_intersections".into(),
+                severity: FaceSeverity::Critical,
+                message: format!(
+                    "{prefix}self-intersecting mesh surface detected{loc_desc} ({count} affected faces); boolean-union overlapping shells or fix folded geometry before slicing"
+                ),
+                count,
+                affected_faces: affected,
+                location_mm: loc_mm,
+                measured_value: Some(count as f64),
+                threshold_value: Some(0.0),
+            });
+            DfmCheckStatus::Fail
+        }
+        (OverlapCheck::Unverified, _) => {
+            issues.push(DfmIssue {
+                check: "self_intersections".into(),
+                severity: FaceSeverity::Warning,
+                message: format!(
+                    "{prefix}self-intersection check exceeded its work budget (mesh too dense to fully verify); inspect or simplify geometry before slicing"
+                ),
+                count: 1,
+                affected_faces: Vec::new(),
+                location_mm: None,
+                measured_value: None,
+                threshold_value: None,
+            });
+            DfmCheckStatus::Warn
+        }
+        (OverlapCheck::Clear, _) => {
+            if is_watertight_ok && inv.components > 1 {
+                match check_overlapping_components(mesh) {
+                    OverlapCheck::Clear => DfmCheckStatus::Pass,
+                    OverlapCheck::Unverified => {
+                        issues.push(DfmIssue {
+                            check: "self_intersections".into(),
+                            severity: FaceSeverity::Warning,
+                            message: format!(
+                                "{prefix}multi-shell overlap check exceeded its work budget ({} shells too dense to fully verify)",
+                                inv.components
+                            ),
+                            count: 1,
+                            affected_faces: Vec::new(),
+                            location_mm: None,
+                            measured_value: None,
+                            threshold_value: None,
+                        });
+                        DfmCheckStatus::Warn
+                    }
+                    OverlapCheck::Overlap => {
+                        let (local_faces, loc_mm) = collect_nested_positive_shell_faces(mesh);
+                        let affected: Vec<usize> =
+                            local_faces.into_iter().map(|fi| face_offset + fi).collect();
+                        for &fi in &affected {
+                            bump(face_severities, fi, FaceSeverity::Critical);
+                        }
+                        let count = affected.len().max(1);
+                        issues.push(DfmIssue {
+                            check: "self_intersections".into(),
+                            severity: FaceSeverity::Critical,
+                            message: format!(
+                                "{prefix}overlapping or nested solid shells detected ({} components, {count} affected faces); boolean-union or separate into distinct parts before slicing",
+                                inv.components
+                            ),
+                            count,
+                            affected_faces: affected,
+                            location_mm: loc_mm,
+                            measured_value: Some(count as f64),
+                            threshold_value: Some(0.0),
+                        });
+                        DfmCheckStatus::Fail
+                    }
+                }
+            } else {
+                DfmCheckStatus::Pass
+            }
+        }
+    }
+}
+
+fn collect_self_intersecting_faces(mesh: &PolyMesh, witness: Option<Vec3>) -> Vec<usize> {
+    const COLLECT_WORK_BUDGET: u64 = 4_000_000;
+    let bb = mesh.aabb();
+    let extent = if bb.is_valid() {
+        bb.size().x.max(bb.size().y).max(bb.size().z)
+    } else {
+        0.0
+    };
+    let bvh = TriBvh::build(mesh);
+    let mut affected = BTreeSet::new();
+
+    if extent.is_finite() && extent > 0.0 && !bvh.is_empty() {
+        let center = (bb.min + bb.max) * 0.5;
+        let shift = if center.x.abs().max(center.y.abs()).max(center.z.abs()) > 2.0 * extent {
+            center
+        } else {
+            Vec3::ZERO
+        };
+        let inv_scale = 1.0 / extent;
+        let weld_sq = 1e-10_f64;
+        let aabb_eps = 1e-6 * extent;
+        let tris = bvh.tris();
+
+        let norm_v: Vec<[Vec3; 3]> = tris
+            .iter()
+            .map(|t| {
+                [
+                    (t.v0 - shift) * inv_scale,
+                    (t.v1 - shift) * inv_scale,
+                    (t.v2 - shift) * inv_scale,
+                ]
+            })
+            .collect();
+        let norm_w: Vec<f64> = tris
+            .iter()
+            .zip(norm_v.iter())
+            .map(|(t, nv)| t.normal.dot(nv[0]))
+            .collect();
+
+        let mut hits: Vec<usize> = Vec::with_capacity(32);
+        let mut work: u64 = 0;
+        'outer: for (i, ti) in tris.iter().enumerate() {
+            bvh.query_aabb(&ti.aabb, aabb_eps, &mut hits);
+            work = work.saturating_add(hits.len() as u64 + 1);
+            if work > COLLECT_WORK_BUDGET {
+                break 'outer;
+            }
+            let nvi = &norm_v[i];
+            for &j in &hits {
+                if j <= i {
+                    continue;
+                }
+                let tj = &tris[j];
+                if ti.face_idx == tj.face_idx {
+                    continue;
+                }
+                let nvj = &norm_v[j];
+                let mut shares_pos = false;
+                'pos_chk: for p in nvi {
+                    for q in nvj {
+                        if (*p - *q).len_sq() <= weld_sq {
+                            shares_pos = true;
+                            break 'pos_chk;
+                        }
+                    }
+                }
+                if shares_pos {
+                    continue;
+                }
+                if tris_overlap_normalized(nvi, ti.normal, norm_w[i], nvj, tj.normal, norm_w[j]) {
+                    affected.insert(ti.face_idx);
+                    affected.insert(tj.face_idx);
+                }
+            }
+        }
+    }
+
+    if affected.is_empty() {
+        if let Some(pt) = witness.filter(|p| p.is_finite()) {
+            if let Some(hit) = bvh.closest_point(pt) {
+                affected.insert(hit.face_idx);
+                let pad = (hit.dist + 1e-3 * extent.max(1.0)).max(1e-3);
+                let q = Aabb { min: pt, max: pt };
+                let mut near = Vec::new();
+                bvh.query_aabb(&q, pad, &mut near);
+                for ti in near {
+                    affected.insert(bvh.tris()[ti].face_idx);
+                }
+            }
+        }
+    }
+    if affected.is_empty() {
+        return (0..mesh.faces.len()).collect();
+    }
+    affected.into_iter().collect()
+}
+
+fn clip_poly_2d_halfplane(poly: &[(f64, f64)], e0: (f64, f64), e1: (f64, f64)) -> Vec<(f64, f64)> {
+    let mut out = Vec::with_capacity(poly.len() + 1);
+    if poly.is_empty() {
+        return out;
+    }
+    let ex = e1.0 - e0.0;
+    let ey = e1.1 - e0.1;
+    let signed = |p: (f64, f64)| -> f64 { ex * (p.1 - e0.1) - ey * (p.0 - e0.0) };
+    let mut prev = poly[poly.len() - 1];
+    let mut prev_s = signed(prev);
+    for &curr in poly {
+        let curr_s = signed(curr);
+        let prev_in = prev_s >= -1e-12;
+        let curr_in = curr_s >= -1e-12;
+        if curr_in {
+            if !prev_in {
+                let denom = prev_s - curr_s;
+                if denom.abs() > 1e-18 {
+                    let t = prev_s / denom;
+                    out.push((prev.0 + (curr.0 - prev.0) * t, prev.1 + (curr.1 - prev.1) * t));
+                }
+            }
+            out.push(curr);
+        } else if prev_in {
+            let denom = prev_s - curr_s;
+            if denom.abs() > 1e-18 {
+                let t = prev_s / denom;
+                out.push((prev.0 + (curr.0 - prev.0) * t, prev.1 + (curr.1 - prev.1) * t));
+            }
+        }
+        prev = curr;
+        prev_s = curr_s;
+    }
+    out
+}
+
+fn coplanar_tris_overlap_area(a: &[Vec3; 3], b: &[Vec3; 3], n: Vec3) -> f64 {
+    let drop_axis = if n.x.abs() >= n.y.abs() && n.x.abs() >= n.z.abs() {
+        0
+    } else if n.y.abs() >= n.z.abs() {
+        1
+    } else {
+        2
+    };
+    let proj = |p: Vec3| -> (f64, f64) {
+        match drop_axis {
+            0 => (p.y, p.z),
+            1 => (p.z, p.x),
+            _ => (p.x, p.y),
+        }
+    };
+    let mut pa = [proj(a[0]), proj(a[1]), proj(a[2])];
+    let mut pb = [proj(b[0]), proj(b[1]), proj(b[2])];
+    if cross2(pa[0], pa[1], pa[2]) < 0.0 {
+        pa.swap(1, 2);
+    }
+    if cross2(pb[0], pb[1], pb[2]) < 0.0 {
+        pb.swap(1, 2);
+    }
+    let mut poly: Vec<(f64, f64)> = pa.to_vec();
+    for i in 0..3 {
+        poly = clip_poly_2d_halfplane(&poly, pb[i], pb[(i + 1) % 3]);
+        if poly.len() < 3 {
+            return 0.0;
+        }
+    }
+    let mut area2 = 0.0;
+    for i in 0..poly.len() {
+        let p0 = poly[i];
+        let p1 = poly[(i + 1) % poly.len()];
+        area2 += p0.0 * p1.1 - p1.0 * p0.1;
+    }
+    0.5 * area2.abs()
+}
+
+fn tri_plane_overlap_interval(
+    tri: &[Vec3; 3],
+    dists: [f64; 3],
+    line_dir: Vec3,
+    eps: f64,
+) -> Option<(f64, f64)> {
+    let mut tmin = f64::INFINITY;
+    let mut tmax = f64::NEG_INFINITY;
+    let mut count = 0usize;
+    for k in 0..3 {
+        if dists[k].abs() <= eps {
+            let t = tri[k].dot(line_dir);
+            tmin = tmin.min(t);
+            tmax = tmax.max(t);
+            count += 1;
+        }
+        let kn = (k + 1) % 3;
+        if (dists[k] > eps && dists[kn] < -eps) || (dists[k] < -eps && dists[kn] > eps) {
+            let frac = dists[k] / (dists[k] - dists[kn]);
+            let p = tri[k] + (tri[kn] - tri[k]) * frac;
+            let t = p.dot(line_dir);
+            tmin = tmin.min(t);
+            tmax = tmax.max(t);
+            count += 1;
+        }
+    }
+    if count > 0 {
+        Some((tmin, tmax))
+    } else {
+        None
+    }
+}
+
+fn tris_overlap_normalized(
+    av: &[Vec3; 3],
+    an: Vec3,
+    aw: f64,
+    bv: &[Vec3; 3],
+    bn: Vec3,
+    bw: f64,
+) -> bool {
+    let plane_eps = 1e-7;
+    let da = [
+        bn.dot(av[0]) - bw,
+        bn.dot(av[1]) - bw,
+        bn.dot(av[2]) - bw,
+    ];
+    if (da[0] > plane_eps && da[1] > plane_eps && da[2] > plane_eps)
+        || (da[0] < -plane_eps && da[1] < -plane_eps && da[2] < -plane_eps)
+    {
+        return false;
+    }
+    let db = [
+        an.dot(bv[0]) - aw,
+        an.dot(bv[1]) - aw,
+        an.dot(bv[2]) - aw,
+    ];
+    if (db[0] > plane_eps && db[1] > plane_eps && db[2] > plane_eps)
+        || (db[0] < -plane_eps && db[1] < -plane_eps && db[2] < -plane_eps)
+    {
+        return false;
+    }
+    let line_dir = an.cross(bn);
+    if line_dir.len_sq() < 1e-6 {
+        if da.iter().any(|d| d.abs() > plane_eps) || db.iter().any(|d| d.abs() > plane_eps) {
+            return false;
+        }
+        return coplanar_tris_overlap_area(av, bv, an) > 1e-10;
+    }
+    if (da[0] > 0.0 && da[1] > 0.0 && da[2] > 0.0)
+        || (da[0] < 0.0 && da[1] < 0.0 && da[2] < 0.0)
+        || (db[0] > 0.0 && db[1] > 0.0 && db[2] > 0.0)
+        || (db[0] < 0.0 && db[1] < 0.0 && db[2] < 0.0)
+    {
+        return false;
+    }
+    let d = line_dir.normalized();
+    let Some((ta0, ta1)) = tri_plane_overlap_interval(av, da, d, 1e-12) else {
+        return false;
+    };
+    let Some((tb0, tb1)) = tri_plane_overlap_interval(bv, db, d, 1e-12) else {
+        return false;
+    };
+    ta0.max(tb0) < ta1.min(tb1) - plane_eps
+}
+
+fn collect_nested_positive_shell_faces(mesh: &PolyMesh) -> (Vec<usize>, Option<[f64; 3]>) {
+    let n_faces = mesh.faces.len();
+    if n_faces == 0 {
+        return (Vec::new(), None);
+    }
+    let mut parent: Vec<usize> = (0..n_faces).collect();
+    let mut edge_owner: HashMap<(usize, usize), usize> = HashMap::with_capacity(n_faces * 3);
+    for (fi, f) in mesh.faces.iter().enumerate() {
+        let n = f.verts.len();
+        for k in 0..n {
+            let u = f.verts[k];
+            let v = f.verts[(k + 1) % n];
+            if u == v {
+                continue;
+            }
+            let ek = edge_key(u, v);
+            if let Some(&prev) = edge_owner.get(&ek) {
+                dsu_union(&mut parent, prev, fi);
+            } else {
+                edge_owner.insert(ek, fi);
+            }
+        }
+    }
+
+    let mut groups_map: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for fi in 0..n_faces {
+        let root = dsu_find(&mut parent, fi);
+        groups_map.entry(root).or_default().push(fi);
+    }
+
+    struct ShellInfo {
+        faces: Vec<usize>,
+        bb: Aabb,
+        positive: bool,
+        vol: f64,
+    }
+
+    let mut shells: Vec<ShellInfo> = Vec::with_capacity(groups_map.len());
+    for faces in groups_map.into_values() {
+        let mut bb = Aabb::empty();
+        for &fi in &faces {
+            for &vi in &mesh.faces[fi].verts {
+                if vi < mesh.verts.len() {
+                    bb.include(mesh.verts[vi]);
+                }
+            }
+        }
+        let mut vol6 = 0.0;
+        if bb.is_valid() {
+            let origin = bb.min;
+            for &fi in &faces {
+                for [a, b, c] in mesh.triangulate_face(fi) {
+                    if a < mesh.verts.len() && b < mesh.verts.len() && c < mesh.verts.len() {
+                        let va = mesh.verts[a] - origin;
+                        let vb = mesh.verts[b] - origin;
+                        let vc = mesh.verts[c] - origin;
+                        vol6 += va.dot(vb.cross(vc));
+                    }
+                }
+            }
+        }
+        let vol = vol6 / 6.0;
+        shells.push(ShellInfo {
+            faces,
+            bb,
+            positive: vol.is_finite() && vol > 1e-12,
+            vol,
+        });
+    }
+
+    let mut affected = BTreeSet::new();
+    let mut best_loc: Option<(f64, [f64; 3])> = None;
+    for i in 0..shells.len() {
+        if !shells[i].positive || !shells[i].bb.is_valid() {
+            continue;
+        }
+        for j in (i + 1)..shells.len() {
+            if !shells[j].positive || !shells[j].bb.is_valid() {
+                continue;
+            }
+            if shells[i].bb.overlaps(&shells[j].bb, 1e-6) {
+                for &fi in &shells[i].faces {
+                    affected.insert(fi);
+                }
+                for &fi in &shells[j].faces {
+                    affected.insert(fi);
+                }
+                let smaller = if shells[i].vol <= shells[j].vol {
+                    &shells[i]
+                } else {
+                    &shells[j]
+                };
+                let center = smaller.bb.center();
+                if center.is_finite() {
+                    match best_loc {
+                        Some((prev_vol, _)) if smaller.vol >= prev_vol => {}
+                        _ => best_loc = Some((smaller.vol, center.to_array())),
+                    }
+                }
+            }
+        }
+    }
+
+    if affected.is_empty() {
+        let bb = mesh.aabb();
+        let loc = if bb.is_valid() && bb.center().is_finite() {
+            Some(bb.center().to_array())
+        } else {
+            None
+        };
+        return ((0..n_faces).collect(), loc);
+    }
+    (affected.into_iter().collect(), best_loc.map(|(_, c)| c))
 }
 
 // -----------------------------------------------------------------------------
@@ -4034,12 +4580,14 @@ mod tests {
         assert!(rep.printable, "issues: {:?}", rep.issues);
         assert_eq!(rep.face_severities.len(), box_m.faces.len());
         assert_eq!(rep.checks["watertight"], DfmCheckStatus::Pass);
+        assert_eq!(rep.checks["self_intersections"], DfmCheckStatus::Pass);
         assert_eq!(rep.checks["build_volume"], DfmCheckStatus::Pass);
         assert_eq!(rep.checks["overhangs"], DfmCheckStatus::Pass);
         assert_eq!(rep.checks["floating_islands"], DfmCheckStatus::Pass);
         assert_eq!(rep.checks["bridges"], DfmCheckStatus::Pass);
         assert_eq!(rep.checks["wall_thickness"], DfmCheckStatus::Pass);
         assert_eq!(rep.checks["bed_adhesion"], DfmCheckStatus::Pass);
+        assert_eq!(rep.checks.len(), 10);
         assert_eq!(rep.stats.thin_wall_face_count, 0);
         assert!((rep.stats.bed_contact_area_mm2 - 1600.0).abs() < 1e-4);
         assert!(rep.face_severities.contains(&FaceSeverity::BedContact));
@@ -5445,5 +5993,251 @@ p = box(0.010, 0.020, 0.020, at=(0.005, 0.010, 0.010))
             rep_broad_p.issues
         );
         assert_eq!(rep_broad_p.stats.thin_wall_face_count, 0);
+    }
+
+    #[test]
+    fn test_self_intersection_mesh_checks_and_heatmap_faces() {
+        use forma_core::primitives::make_loft;
+
+        let p1s = get_printer("bambu_p1s").expect("bambu_p1s profile");
+        let pla = get_material("PLA").expect("PLA material");
+
+        // 1. Empty / invalid mesh skips self_intersections and populates all 10 checks
+        let empty_rep = audit_mesh(&PolyMesh::new(), p1s, pla, &DfmOptions::default());
+        assert!(!empty_rep.printable);
+        assert_eq!(empty_rep.checks.len(), 10);
+        assert_eq!(
+            empty_rep.checks.get("self_intersections").copied(),
+            Some(DfmCheckStatus::Skipped)
+        );
+
+        // 2. Watertight interpenetrating two-shell mesh: watertight Pass, self_intersections Fail
+        let mut two_shells = make_box(20.0, 20.0, 20.0, 1);
+        two_shells.translate(Vec3::new(0.0, 0.0, 10.0));
+        let mut b = make_box(20.0, 20.0, 20.0, 1);
+        b.translate(Vec3::new(10.0, 4.0, 10.0));
+        two_shells.append_mesh(&b);
+
+        let inv_two = MeshInvariants::compute(&two_shells);
+        assert!(inv_two.watertight && inv_two.non_manifold_edges == 0 && inv_two.boundary_edges == 0);
+
+        let rep_two = audit_mesh(&two_shells, p1s, pla, &DfmOptions::default());
+        assert_eq!(rep_two.checks["watertight"], DfmCheckStatus::Pass);
+        assert_eq!(rep_two.checks["self_intersections"], DfmCheckStatus::Fail);
+        assert!(!rep_two.printable);
+        let si_issue = rep_two
+            .issues
+            .iter()
+            .find(|iss| iss.check == "self_intersections")
+            .expect("expected self_intersections issue");
+        assert_eq!(si_issue.severity, FaceSeverity::Critical);
+        assert!(si_issue.location_mm.is_some(), "expected witness location_mm");
+        assert!(!si_issue.affected_faces.is_empty(), "expected affected faces");
+        for &fi in &si_issue.affected_faces {
+            assert_eq!(rep_two.face_severities[fi], FaceSeverity::Critical);
+        }
+        // Non-intersecting outer end faces (x = -10 on box A, x = +20 on box B) must stay non-Critical
+        let non_crit_count = rep_two
+            .face_severities
+            .iter()
+            .filter(|&&sev| sev != FaceSeverity::Critical)
+            .count();
+        assert!(
+            non_crit_count >= 2,
+            "expected non-intersecting outer faces to remain non-Critical, severities={:?}",
+            rep_two.face_severities
+        );
+
+        // 3. skip_self_intersections skips check; legacy JSON without field defaults to false
+        let skip_opts = DfmOptions {
+            skip_self_intersections: true,
+            ..Default::default()
+        };
+        let rep_skip = audit_mesh(&two_shells, p1s, pla, &skip_opts);
+        assert_eq!(rep_skip.checks["self_intersections"], DfmCheckStatus::Skipped);
+
+        let mut legacy_val =
+            serde_json::to_value(DfmOptions::default()).expect("serialize DfmOptions");
+        legacy_val
+            .as_object_mut()
+            .expect("DfmOptions object")
+            .remove("skip_self_intersections");
+        let legacy_opts: DfmOptions =
+            serde_json::from_value(legacy_val).expect("deserialize legacy DfmOptions");
+        assert!(!legacy_opts.skip_self_intersections);
+
+        // 4. Single-shell watertight folded loft (1 component, positive volume, watertight Pass, self_intersections Fail)
+        let sq_big = vec![(-10.0, -10.0), (10.0, -10.0), (10.0, 10.0), (-10.0, 10.0)];
+        let sq_small = vec![(-5.0, -5.0), (5.0, -5.0), (5.0, 5.0), (-5.0, 5.0)];
+        let mut folded = make_loft(
+            &[(0.0, sq_big.clone()), (20.0, sq_big), (30.0, sq_small)],
+            4,
+            2,
+        )
+        .expect("3-ring loft");
+        for v in &mut folded.verts {
+            if v.z > 25.0 {
+                v.z = -4.0;
+            }
+        }
+        folded.translate(Vec3::new(0.0, 0.0, 4.0));
+        let inv_folded = MeshInvariants::compute(&folded);
+        assert!(
+            inv_folded.watertight && inv_folded.components == 1,
+            "expected single watertight folded shell: {inv_folded:?}"
+        );
+        let rep_folded = audit_mesh(&folded, p1s, pla, &DfmOptions::default());
+        assert_eq!(rep_folded.checks["watertight"], DfmCheckStatus::Pass);
+        assert_eq!(rep_folded.checks["self_intersections"], DfmCheckStatus::Fail);
+        assert!(!rep_folded.printable);
+        assert!(rep_folded.face_severities.contains(&FaceSeverity::Critical));
+
+        // 5. Nested positive-volume box completely inside larger positive box -> Fail
+        let mut nested = make_box(40.0, 40.0, 40.0, 1);
+        nested.translate(Vec3::new(0.0, 0.0, 20.0));
+        let mut inner_pos = make_box(15.0, 15.0, 15.0, 1);
+        inner_pos.translate(Vec3::new(0.0, 0.0, 20.0));
+        nested.append_mesh(&inner_pos);
+        let rep_nested = audit_mesh(&nested, p1s, pla, &DfmOptions::default());
+        assert_eq!(rep_nested.checks["watertight"], DfmCheckStatus::Pass);
+        assert_eq!(rep_nested.checks["self_intersections"], DfmCheckStatus::Fail);
+        assert!(!rep_nested.printable);
+        assert!(rep_nested.face_severities.contains(&FaceSeverity::Critical));
+
+        // 6. Valid closed hollow shell (negative inner cavity, 2 components) -> Pass
+        let mut solid = make_box(40.0, 40.0, 40.0, 1);
+        solid.translate(Vec3::new(0.0, 0.0, 20.0));
+        let hollow = shell_solid(&solid, 4.0, false, 1).expect("closed hollow shell");
+        let rep_hollow = audit_mesh(&hollow, p1s, pla, &DfmOptions::default());
+        assert_eq!(rep_hollow.checks["watertight"], DfmCheckStatus::Pass);
+        assert_eq!(
+            rep_hollow.checks["self_intersections"],
+            DfmCheckStatus::Pass,
+            "valid hollow cavity must pass self_intersections: {:?}",
+            rep_hollow.issues
+        );
+    }
+
+    #[test]
+    fn test_audit_scene_separates_self_intersections_from_part_clearance() {
+        let p1s = get_printer("bambu_p1s").expect("bambu_p1s profile");
+        let pla = get_material("PLA").expect("PLA material");
+
+        // 1. Two clean boxes colliding with each other -> clearance Fail, self_intersections Pass
+        let mut collide_scene = Scene::new();
+        collide_scene.strict_manifold = false;
+        let mut part_a = make_box(20.0, 20.0, 20.0, 1);
+        part_a.translate(Vec3::new(0.0, 0.0, 10.0));
+        let mut part_b = make_box(20.0, 20.0, 20.0, 2);
+        part_b.translate(Vec3::new(10.0, 0.0, 10.0));
+        collide_scene
+            .set_part("part_a", part_a)
+            .expect("insert part_a");
+        collide_scene
+            .set_part("part_b", part_b)
+            .expect("insert part_b");
+
+        let collide_rep = audit_scene(&collide_scene, p1s, pla, &DfmOptions::default());
+        assert!(!collide_rep.printable);
+        assert_eq!(collide_rep.checks["clearance"], DfmCheckStatus::Fail);
+        assert_eq!(
+            collide_rep.checks["self_intersections"],
+            DfmCheckStatus::Pass,
+            "inter-part collision must not falsely trip self_intersections: {:?}",
+            collide_rep.issues
+        );
+
+        // 2. Clean part 'alpha' + well-separated self-intersecting part 'zeta'
+        let mut mixed_scene = Scene::new();
+        mixed_scene.strict_manifold = false;
+        let mut alpha = make_box(20.0, 20.0, 20.0, 1);
+        alpha.translate(Vec3::new(-40.0, 0.0, 10.0));
+        let alpha_faces = alpha.faces.len();
+
+        let mut zeta = make_box(20.0, 20.0, 20.0, 2);
+        zeta.translate(Vec3::new(30.0, 0.0, 10.0));
+        let mut zeta_b = make_box(20.0, 20.0, 20.0, 2);
+        zeta_b.translate(Vec3::new(40.0, 4.0, 10.0));
+        zeta.append_mesh(&zeta_b);
+        let zeta_faces = zeta.faces.len();
+
+        // Insert out of alphabetical order to verify placed_nodes offset alignment
+        mixed_scene.set_part("zeta", zeta.clone()).expect("insert zeta");
+        mixed_scene.set_part("alpha", alpha).expect("insert alpha");
+
+        let mixed_rep = audit_scene(&mixed_scene, p1s, pla, &DfmOptions::default());
+        assert!(!mixed_rep.printable);
+        assert_eq!(mixed_rep.checks["clearance"], DfmCheckStatus::Pass);
+        assert_eq!(
+            mixed_rep.checks["self_intersections"],
+            DfmCheckStatus::Fail
+        );
+        let si_issue = mixed_rep
+            .issues
+            .iter()
+            .find(|iss| iss.check == "self_intersections")
+            .expect("expected self_intersections issue for zeta");
+        assert!(
+            si_issue.message.contains("zeta"),
+            "expected part name 'zeta' in message: {}",
+            si_issue.message
+        );
+        assert!(si_issue.location_mm.is_some());
+        assert!(!si_issue.affected_faces.is_empty());
+        for &fi in &si_issue.affected_faces {
+            assert!(
+                (alpha_faces..(alpha_faces + zeta_faces)).contains(&fi),
+                "affected face {fi} outside zeta range {}..{}",
+                alpha_faces,
+                alpha_faces + zeta_faces
+            );
+            assert_eq!(mixed_rep.face_severities[fi], FaceSeverity::Critical);
+        }
+        assert!(
+            mixed_rep.face_severities[..alpha_faces]
+                .iter()
+                .all(|&sev| sev != FaceSeverity::Critical),
+            "clean part 'alpha' must have no Critical faces: {:?}",
+            &mixed_rep.face_severities[..alpha_faces]
+        );
+        let hm_png = crate::heatmap::render_scene_heatmap_png(&mixed_scene, &mixed_rep, 128)
+            .expect("render scene heatmap");
+        assert!(hm_png.len() > 200);
+
+        // 3. Single-part scene with self-intersecting part -> Fail
+        let mut single_scene = Scene::new();
+        single_scene.strict_manifold = false;
+        single_scene.set_part("bad", zeta).expect("insert bad");
+        let single_rep = audit_scene(&single_scene, p1s, pla, &DfmOptions::default());
+        assert!(!single_rep.printable);
+        assert_eq!(
+            single_rep.checks["self_intersections"],
+            DfmCheckStatus::Fail
+        );
+
+        // 4. skip_self_intersections honored by audit_scene
+        let skip_opts = DfmOptions {
+            skip_self_intersections: true,
+            ..Default::default()
+        };
+        let skip_rep = audit_scene(&mixed_scene, p1s, pla, &skip_opts);
+        assert_eq!(
+            skip_rep.checks["self_intersections"],
+            DfmCheckStatus::Skipped
+        );
+
+        // 5. Invalid scene skips self_intersections and populates all 10 checks
+        let mut bad_part = make_box(10.0, 10.0, 10.0, 1);
+        bad_part.verts[0].x = f64::NAN;
+        let mut bad_scene = Scene::new();
+        bad_scene.strict_manifold = false;
+        bad_scene.set_part("nan_part", bad_part).expect("insert nan_part");
+        let bad_rep = audit_scene(&bad_scene, p1s, pla, &DfmOptions::default());
+        assert!(!bad_rep.printable);
+        assert_eq!(bad_rep.checks.len(), 10);
+        assert_eq!(
+            bad_rep.checks["self_intersections"],
+            DfmCheckStatus::Skipped
+        );
     }
 }

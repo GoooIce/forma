@@ -378,7 +378,7 @@ fn test_unit_bridge_and_input_formats_stl_obj_glb_forma() {
 }
 
 #[test]
-fn test_all_9_dfm_checks_pass_and_fail_e2e() {
+fn test_all_10_dfm_checks_pass_and_fail_e2e() {
     let x1c = get_printer("bambu_x1c").unwrap();
     let p1s = get_printer("bambu_p1s").unwrap();
     let a1_mini = get_printer("bambu_a1_mini").unwrap();
@@ -516,9 +516,14 @@ fn test_all_9_dfm_checks_pass_and_fail_e2e() {
         "collide",
     )
     .unwrap();
+    let collide_rep = collide.scaled_to_mm(1000.0).audit(x1c, pla, &DfmOptions::default());
     assert_eq!(
-        collide.scaled_to_mm(1000.0).audit(x1c, pla, &DfmOptions::default()).checks.get("clearance").copied(),
+        collide_rep.checks.get("clearance").copied(),
         Some(DfmCheckStatus::Fail)
+    );
+    assert_eq!(
+        collide_rep.checks.get("self_intersections").copied(),
+        Some(DfmCheckStatus::Pass)
     );
     let gap_03 = load_forma_script(
         "a = box(0.03, 0.03, 0.02, z0=0)\nb = box(0.03, 0.03, 0.02, at=(0.0303, 0, 0), z0=0)",
@@ -551,6 +556,41 @@ fn test_all_9_dfm_checks_pass_and_fail_e2e() {
     assert_eq!(rep_x1c.stats.unique_materials, 3);
     assert!(rep_x1c.stats.ams_swap_count > 0);
     assert!(rep_xl.stats.purge_mass_g < rep_x1c.stats.purge_mass_g);
+
+    // 10. Self-intersections (clean manifold passes; interpenetrating watertight two-shell STL fails)
+    let mut clean_box = make_box(30.0, 30.0, 20.0, 1);
+    clean_box.translate(Vec3::new(0.0, 0.0, 10.0));
+    let clean_stl = export_mesh_bytes(&clean_box, "stl").expect("export clean stl");
+    let clean_rep = load_mesh_bytes(&clean_stl, "stl", "clean")
+        .expect("load clean stl")
+        .audit(x1c, pla, &DfmOptions::default());
+    assert!(clean_rep.printable);
+    assert_eq!(
+        clean_rep.checks.get("self_intersections").copied(),
+        Some(DfmCheckStatus::Pass)
+    );
+
+    let mut self_ix = make_box(20.0, 20.0, 20.0, 1);
+    self_ix.translate(Vec3::new(0.0, 0.0, 10.0));
+    let mut other = make_box(20.0, 20.0, 20.0, 1);
+    other.translate(Vec3::new(10.0, 4.0, 10.0));
+    self_ix.append_mesh(&other);
+    let self_ix_stl = export_mesh_bytes(&self_ix, "stl").expect("export self_ix stl");
+    let self_ix_loaded = load_mesh_bytes(&self_ix_stl, "stl", "self_ix").expect("load self_ix stl");
+    let self_ix_rep = self_ix_loaded.audit(x1c, pla, &DfmOptions::default());
+    assert!(!self_ix_rep.printable);
+    assert_eq!(
+        self_ix_rep.checks.get("watertight").copied(),
+        Some(DfmCheckStatus::Pass)
+    );
+    assert_eq!(
+        self_ix_rep.checks.get("self_intersections").copied(),
+        Some(DfmCheckStatus::Fail)
+    );
+    let self_ix_png = self_ix_loaded
+        .render_heatmap_png(&self_ix_rep, 256)
+        .expect("render self_ix heatmap");
+    assert_eq!(check_png_valid(&self_ix_png), (256, 256));
 }
 
 #[test]

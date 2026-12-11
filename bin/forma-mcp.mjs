@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * forma-3d-mcp — Compact stdio JSON-RPC 2.0 MCP server (4 tools, ~1,000 o200k tokens).
+ * forma-3d-mcp — Compact stdio JSON-RPC 2.0 MCP server (4 tools, <= 1,000 o200k tokens).
  * Powered by Forma's bundled pure-Rust WebAssembly engine (zero external dependencies).
  * Full parity with native `forma-mcp`: fused `eval(out=[...])`, batched `export(paths=[...])`,
  * named `view`, single-part `inspect(part=...)`, staleness tracking, and `--log`/`FORMA_MCP_LOG`.
@@ -22,7 +22,7 @@ function buildToolsSchema(specPipe) {
   return [
     {
       name: "eval",
-      description: `Run Forma-Pipe (strict=true default auto-rolls back; auto-lints; out[] exports + inline PNG).\n${specPipe}`,
+      description: `Strict auto-rollback/lint; out[] exports + inline PNG.\n${specPipe}`,
       inputSchema: {
         type: "object",
         properties: {
@@ -31,10 +31,10 @@ function buildToolsSchema(specPipe) {
           out: {
             type: "array",
             items: { type: "string" },
-            description: "Export/render paths (.png returns inline).",
+            description: "Export paths (.png inline)",
           },
           part: { type: "string" },
-          scene: { type: "boolean", description: "All parts." },
+          scene: { type: "boolean" },
           size: { type: "integer" },
           view: {
             type: "string",
@@ -46,14 +46,14 @@ function buildToolsSchema(specPipe) {
     },
     {
       name: "inspect",
-      description: "Scene invariants, single-part features, full lint/contacts, or topic spec.",
+      description: "Scene invariants, part features, lint/contacts, or topic spec.",
       inputSchema: {
         type: "object",
         properties: {
           topic: {
             type: "string",
             enum: ["deform", "curves", "uv", "remesh", "scene"],
-            description: "Spec topic.",
+            description: "Topic",
           },
           part: { type: "string" },
           lint: { type: "boolean" },
@@ -62,7 +62,7 @@ function buildToolsSchema(specPipe) {
     },
     {
       name: "tx",
-      description: "CoW snapshot (eval strict=true already auto-rolls back errors).",
+      description: "CoW snapshot (strict eval auto-rollbacks).",
       inputSchema: {
         type: "object",
         properties: {
@@ -74,15 +74,15 @@ function buildToolsSchema(specPipe) {
     },
     {
       name: "export",
-      description: "Export .glb/.step/.3mf/.stl/.obj/.svg/.blend/.png (PNGs return inline).",
+      description: "Export glb/step/3mf/stl/obj/svg/blend/png (PNG inline).",
       inputSchema: {
         type: "object",
         properties: {
           path: { type: "string" },
           paths: { type: "array", items: { type: "string" } },
           part: { type: "string" },
-          scene: { type: "boolean", description: "All parts." },
-          size: { type: "integer", description: "PNG px." },
+          scene: { type: "boolean", description: "All parts" },
+          size: { type: "integer", description: "PNG px" },
           view: { type: "string", description: "quad|front|back|right|left|top|iso" },
         },
       },

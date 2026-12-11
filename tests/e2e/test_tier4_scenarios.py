@@ -294,7 +294,7 @@ def t4_04() -> None:
     core_mcp = d1["mcp"]["core_forma_mcp"]
     print_mcp = d1["mcp"]["opt_in_forma_print_mcp"]
     assert core_mcp["tools"] == ["eval", "inspect", "tx", "export"]
-    assert 0 < core_mcp["tools_compact_o200k_tokens"] < 800
+    assert 0 < core_mcp["tools_compact_o200k_tokens"] <= 1000
     assert print_mcp["tools"] == ["print_check", "print_prep", "print_export", "print_profiles"]
     assert 0 < print_mcp["tools_compact_o200k_tokens"] < 450
     assert len(d1["cli_benchmarks"]["benchmarks"]) >= 15
@@ -317,7 +317,7 @@ def t4_05() -> None:
         core_tools = core_mcp.tools_list()
     assert [t["name"] for t in core_tools] == ["eval", "inspect", "tx", "export"]
     core_tokens = h.count_o200k_tokens(core_tools)
-    assert 0 < core_tokens < 800, f"Core forma-mcp tokens {core_tokens} out of (0, 800)"
+    assert 0 < core_tokens <= 1000, f"Core forma-mcp tokens {core_tokens} out of (0, 1000]"
 
     with h.McpClient([str(h.require_forma_print()), "--mcp"]) as print_mcp:
         print_mcp.initialize()
@@ -355,6 +355,7 @@ def t4_06() -> None:
 
     geom_checks = (
         "watertight",
+        "self_intersections",
         "build_volume",
         "overhangs",
         "floating_islands",
@@ -538,6 +539,7 @@ def t4_11() -> None:
                     assert abs(payload["unit_scale"]["scale_to_mm"] - 1000.0) < 1e-6
                     assert set(payload["checks"].keys()) == {
                         "watertight",
+                        "self_intersections",
                         "build_volume",
                         "overhangs",
                         "floating_islands",

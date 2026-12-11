@@ -68,7 +68,68 @@ Measured completely offline on the built-in pure-Rust `Screening Solver` (3D col
 
 ## Quickstart
 
-### 1. Build the Optional Addon & Read the Zero-Shot Spec
+### 1. Install the Optional Addon & Read the Zero-Shot Spec
+
+#### Option A — Prebuilt Native Binaries (Recommended)
+
+Download checksum-verified standalone `forma-cfd` archives directly from [`GoooIce/forma` GitHub Releases](https://github.com/GoooIce/forma/releases/latest) (`forma-cfd` is a `GoooIce/forma`-exclusive `Optional Addon`; no Rust toolchain, no Visual C++ Redistributable, and zero footprint added to Forma's `Desktop Core Bundle` or `WASM Distribution`; shared internal library crate `forma-cae` is statically compiled in with no standalone archive):
+
+| Platform | Archive | Notes |
+|---|---|---|
+| **macOS Apple Silicon** (`arm64`) | `forma-cfd-macos-arm64.tar.gz` | Ad-hoc signed (`aarch64-apple-darwin`) |
+| **Windows x64** (`x86_64`) | `forma-cfd-windows-x86_64.zip` | Static MSVC CRT (`+crt-static`, unsigned) |
+| **Linux static `musl`** (`x86_64`, `aarch64`) | `forma-cfd-linux-{arch}-musl.tar.gz` | Zero dynamic libc dependencies |
+| **Checksums** | `SHA256SUMS.txt` | Verify before extracting |
+
+**macOS Apple Silicon (`curl` + `shasum -a 256` + `tar`):**
+
+```bash
+BASE="https://github.com/GoooIce/forma/releases/latest/download"
+curl -fLO "$BASE/forma-cfd-macos-arm64.tar.gz"
+curl -fLO "$BASE/SHA256SUMS.txt"
+grep ' forma-cfd-macos-arm64\.tar\.gz$' SHA256SUMS.txt | shasum -a 256 -c -
+
+mkdir -p "$HOME/.local/bin"
+tar -xzf forma-cfd-macos-arm64.tar.gz -C "$HOME/.local/bin"
+"$HOME/.local/bin/forma-cfd" --version
+```
+
+**Windows x64 PowerShell (`Invoke-WebRequest` + `Get-FileHash` + `Expand-Archive`):**
+
+```powershell
+$base = "https://github.com/GoooIce/forma/releases/latest/download"
+$archive = "forma-cfd-windows-x86_64.zip"
+Invoke-WebRequest "$base/$archive" -OutFile $archive
+Invoke-WebRequest "$base/SHA256SUMS.txt" -OutFile SHA256SUMS.txt
+
+$match = Select-String -Path SHA256SUMS.txt -Pattern "\s$([regex]::Escape($archive))$"
+if (-not $match) { throw "Missing checksum entry for $archive" }
+$expected = ($match.Line.Trim() -split '\s+')[0].ToLower()
+$actual = (Get-FileHash -Path $archive -Algorithm SHA256).Hash.ToLower()
+if ($actual -ne $expected) { throw "SHA-256 mismatch: expected $expected, got $actual" }
+
+$dest = Join-Path $env:LOCALAPPDATA "forma"
+Expand-Archive -Path $archive -DestinationPath $dest -Force
+& (Join-Path $dest "forma-cfd.exe") --version
+```
+
+**Linux static `musl` (`curl` + `sha256sum` + `tar`):**
+
+```bash
+ARCH=$(uname -m) # x86_64 or aarch64
+BASE="https://github.com/GoooIce/forma/releases/latest/download"
+curl -fLO "$BASE/forma-cfd-linux-${ARCH}-musl.tar.gz"
+curl -fLO "$BASE/SHA256SUMS.txt"
+grep " forma-cfd-linux-${ARCH}-musl\.tar\.gz$" SHA256SUMS.txt | sha256sum -c -
+
+mkdir -p "$HOME/.local/bin"
+tar -xzf "forma-cfd-linux-${ARCH}-musl.tar.gz" -C "$HOME/.local/bin"
+"$HOME/.local/bin/forma-cfd" --version
+```
+
+> Placing `forma-cfd` in the same directory as `forma` (or on `PATH`) enables `forma cfd ...` dispatch automatically. On Intel macOS (`x86_64`) or Windows on ARM (`arm64`), build from source below. If downloaded via a browser rather than CLI, see the Gatekeeper/SmartScreen notes in the [top-level README](../../README.md#option-1--prebuilt-native-binaries-desktop-core-bundle--linux-musl).
+
+#### Option B — Build from Source
 
 ```bash
 cargo build --locked --release -p forma-cfd
@@ -76,7 +137,7 @@ cargo build --locked --release -p forma-cfd
 cargo build --locked --release -p forma-cli
 
 # Print the ~350-token zero-shot Case Spec guide for agents or humans
-target/release/forma-cfd spec    # or: forma cfd spec
+forma-cfd spec                   # or: target/release/forma-cfd spec / forma cfd spec
 ```
 
 ### 2. Write a ~12-Line Minimal `Case Spec` (`heated_channel.toml`)

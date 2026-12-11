@@ -4,6 +4,7 @@
 pub mod bvh;
 pub mod dfm;
 pub mod export_3mf;
+pub mod handoff;
 pub mod heatmap;
 pub mod mcp;
 pub mod orient;
@@ -18,6 +19,11 @@ pub use dfm::{
 pub use export_3mf::{
     export_3mf_bytes, export_3mf_scene_bytes, export_step_mm_bytes, export_step_scaled_mm_bytes,
     Export3mfOptions,
+};
+pub use handoff::{
+    compute_manifest_mesh_path, paths_refer_to_same_file, validate_handoff_target,
+    write_orient_handoff, HandoffPrintability, HandoffRotation, PrintHandoffManifest,
+    PRINT_HANDOFF_AXIS_Z, PRINT_HANDOFF_SCHEMA_V1, PRINT_HANDOFF_UNITS_MM,
 };
 pub use heatmap::{
     build_heatmap_mesh, build_heatmap_scene_mesh, merge_scene_for_heatmap, render_heatmap_png,
@@ -296,12 +302,21 @@ impl LoadedInput {
             }
             LoadedGeometry::Scene(s) => {
                 let merged = merge_scene_for_heatmap(s);
-                let mut res = auto_orient(&merged, printer, material, opts)?;
+                let multi_node = s.placed_nodes().nth(1).is_some();
+                let orient_opts = if multi_node {
+                    DfmOptions {
+                        skip_self_intersections: true,
+                        ..opts.clone()
+                    }
+                } else {
+                    opts.clone()
+                };
+                let mut res = auto_orient(&merged, printer, material, &orient_opts)?;
                 let shift = compute_orient_shift(&merged, &res.best.rotation_matrix, printer, opts);
                 let oriented_scene = s.map_world_vertices(|point| {
                     apply_mat3(&res.best.rotation_matrix, point) + shift
                 });
-                if oriented_scene.part_names().len() >= 2 {
+                if multi_node {
                     res.report = audit_scene(&oriented_scene, printer, material, opts);
                 }
                 let oriented = LoadedInput {

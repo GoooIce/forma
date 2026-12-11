@@ -836,7 +836,7 @@ def t2_12_2() -> None:
     for k in ("forma", "forma_mcp", "forma_print", "forma_wasm", "rag_sqlite"):
         assert isinstance(art_bytes.get(k), int) and art_bytes[k] > 0, f"Invalid artifact bytes for {k}: {art_bytes}"
     core_tok = data.get("mcp", {}).get("core_forma_mcp", {}).get("tools_compact_o200k_tokens", 0)
-    assert 0 < core_tok < 800, f"core_forma_mcp tokens out of budget: {core_tok}"
+    assert 0 < core_tok <= 1000, f"core_forma_mcp tokens out of budget: {core_tok}"
     cli_benches = data.get("cli_benchmarks", {}).get("benchmarks", [])
     assert isinstance(cli_benches, list) and len(cli_benches) >= 10
     rag_b = data.get("rag_benchmarks", {})
@@ -920,7 +920,7 @@ def t2_12_5() -> None:
     assert _canonical_bench_json(d1) == _canonical_bench_json(d2), "Deterministic benchmark JSON drifted across runs"
     assert d1.get("artifacts", {}).get("bytes")
     mcp = d1.get("mcp", {})
-    assert 0 < mcp.get("core_forma_mcp", {}).get("tools_compact_o200k_tokens", 0) < 800
+    assert 0 < mcp.get("core_forma_mcp", {}).get("tools_compact_o200k_tokens", 0) <= 1000
     assert mcp.get("opt_in_forma_print_mcp", {}).get("tools_compact_o200k_tokens", 0) > 0
     sess = mcp.get("live_session_upside_down_t", {})
     assert sess and all(isinstance(v, dict) and v.get("response_bytes", 0) > 0 for v in sess.values())

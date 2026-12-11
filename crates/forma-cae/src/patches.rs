@@ -141,9 +141,22 @@ pub fn eval_geometry_source(
 ) -> Result<(PolyMesh, LengthUnit)> {
     if let Some(ref stl_rel) = geom.stl_file {
         let path = resolve_path(stl_rel, base_dir);
-        let mesh = import_mesh_with_opts(&path, None).map_err(|e| {
+        let mut mesh = import_mesh_with_opts(&path, None).map_err(|e| {
             CaeError::GeometryEval(format!("failed to import '{}': {e}", path.display()))
         })?;
+        // glTF 2.0 `.glb` vertex positions are physically defined in metres; rescale into
+        // `declared_unit` so coordinate-based FaceSelector predicates evaluate consistently
+        // in model units before `bind_surface_patches` scales back to SI metres.
+        let is_glb = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("glb"));
+        if is_glb && declared_unit != LengthUnit::Meter {
+            let meters_to_declared = 1.0 / declared_unit.meters_per_unit();
+            for v in &mut mesh.verts {
+                *v = *v * meters_to_declared;
+            }
+        }
         return Ok((mesh, declared_unit));
     }
 

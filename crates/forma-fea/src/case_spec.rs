@@ -4,6 +4,10 @@
 
 use crate::element_mesh::ElementKind;
 use crate::error::{FeaError, Result};
+use crate::handoff::{
+    load_print_handoff, map_print_material_id, unsupported_print_material_error,
+    validate_print_handoff_info, PrintHandoffInfo,
+};
 use crate::patches::DEFAULT_FREE_PATCH_NAME;
 use crate::presets::{
     solid_preset, solid_preset_names, PrintAxis, DEFAULT_REFERENCE_TEMPERATURE_K,
@@ -1139,6 +1143,9 @@ pub struct CaseSpec {
     pub default_free_patch: String,
     /// Canonical engineering display unit labels (`mm`, `MPa`, `SF`, `°C`).
     pub display_units: DisplayConventions,
+    /// Optional traceability summary populated when this `Case Spec` consumed a `forma.print-handoff.v1` manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub print_handoff: Option<PrintHandoffInfo>,
     pub geometry: GeometrySpec,
     pub material: MaterialSpec,
     #[serde(default)]
@@ -1641,21 +1648,65 @@ impl<'de> Deserialize<'de> for RawChartsInput {
     }
 }
 
+#[derive(Debug)]
+enum RawPrintHandoffInput {
+    Path(String),
+    Resolved(PrintHandoffInfo),
+}
+
+impl<'de> Deserialize<'de> for RawPrintHandoffInput {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct PrintHandoffVisitor;
+
+        impl<'de> Visitor<'de> for PrintHandoffVisitor {
+            type Value = RawPrintHandoffInput;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a path string to a forma.print-handoff.v1 JSON manifest")
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
+                Ok(RawPrintHandoffInput::Path(v.to_string()))
+            }
+
+            fn visit_string<E: de::Error>(self, v: String) -> std::result::Result<Self::Value, E> {
+                Ok(RawPrintHandoffInput::Path(v))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                PrintHandoffInfo::deserialize(de::value::MapAccessDeserializer::new(map))
+                    .map(RawPrintHandoffInput::Resolved)
+            }
+        }
+
+        deserializer.deserialize_any(PrintHandoffVisitor)
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawCaseSpec {
     #[serde(default = "default_case_name")]
     name: String,
     #[serde(default)]
-    unit: LengthUnit,
+    unit: Option<LengthUnit>,
     #[serde(default)]
     mode: Option<AnalysisMode>,
     #[serde(default = "default_free_patch")]
     default_free_patch: String,
     #[serde(default)]
     display_units: Option<Value>,
-    geometry: RawGeometryInput,
-    material: RawMaterialInput,
+    #[serde(default)]
+    print_handoff: Option<RawPrintHandoffInput>,
+    #[serde(default)]
+    print_axis: Option<PrintAxis>,
+    #[serde(default)]
+    geometry: Option<RawGeometryInput>,
+    #[serde(default)]
+    material: Option<RawMaterialInput>,
     #[serde(default)]
     thermal: ThermalConfig,
     #[serde(default)]
@@ -1712,7 +1763,7 @@ struct RawCaseSpec {
 impl<'de> Deserialize<'de> for CaseSpec {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
         let raw = RawCaseSpec::deserialize(deserializer)?;
-        normalize_raw_case_spec(raw).map_err(de::Error::custom)
+        normalize_raw_case_spec(raw, None).map_err(de::Error::custom)
     }
 }
 
@@ -1739,47 +1790,103 @@ fn check_selector_not_point_or_edge(sel: &str, context: &str) -> Result<()> {
     Ok(())
 }
 
-fn resolve_raw_material(raw: RawMaterialInput) -> Result<MaterialSpec> {
+fn apply_material_table_overrides(spec: &mut MaterialSpec, tbl: &RawMaterialTable) {
+    if let Some(ref name) = tbl.name {
+        spec.name.clone_from(name);
+    }
+    if let Some(e) = tbl.youngs_modulus {
+        spec.youngs_modulus = e;
+    }
+    if let Some(nu) = tbl.poissons_ratio {
+        spec.poissons_ratio = nu;
+    }
+    if let Some(rho) = tbl.density {
+        spec.density = rho;
+    }
+    if let Some(yxy) = tbl.yield_strength_xy {
+        spec.yield_strength_xy = yxy;
+    }
+    if let Some(yz) = tbl.yield_strength_z {
+        spec.yield_strength_z = Some(yz);
+    }
+    if let Some(k) = tbl.thermal_conductivity {
+        spec.thermal_conductivity = k;
+    }
+    if let Some(alpha) = tbl.thermal_expansion {
+        spec.thermal_expansion = alpha;
+    }
+    if let Some(t_ref) = tbl.reference_temperature {
+        spec.reference_temperature = t_ref;
+    }
+    if let Some(is_fdm) = tbl.is_fdm {
+        spec.is_fdm = is_fdm;
+    }
+    if let Some(axis) = tbl.print_axis {
+        spec.print_axis = axis;
+    }
+}
+
+fn resolve_handoff_base_material(material_id: &str) -> Result<MaterialSpec> {
+    let preset_name = map_print_material_id(material_id)
+        .ok_or_else(|| unsupported_print_material_error(material_id))?;
+    MaterialSpec::from_preset(preset_name)
+}
+
+fn resolve_raw_material(
+    raw: Option<RawMaterialInput>,
+    top_print_axis: Option<PrintAxis>,
+    handoff: Option<&PrintHandoffInfo>,
+) -> Result<MaterialSpec> {
+    let default_axis = handoff.map(|h| h.print_axis);
     match raw {
-        RawMaterialInput::PresetName(preset_name) => MaterialSpec::from_preset(&preset_name),
-        RawMaterialInput::Table(tbl) => {
+        None => {
+            let Some(h) = handoff else {
+                return Err(FeaError::InvalidCaseSpec(
+                    "Case Spec is missing required field 'material' (hint: set material = \"al_6061_t6\" or supply 'print_handoff')"
+                        .into(),
+                ));
+            };
+            let mut spec = resolve_handoff_base_material(&h.material_id)?;
+            spec.print_axis = top_print_axis.unwrap_or(h.print_axis);
+            Ok(spec)
+        }
+        Some(RawMaterialInput::PresetName(preset_name)) => {
+            let mut spec = MaterialSpec::from_preset(&preset_name)?;
+            if let Some(ax) = top_print_axis.or(default_axis) {
+                spec.print_axis = ax;
+            }
+            Ok(spec)
+        }
+        Some(RawMaterialInput::Table(tbl)) => {
+            if top_print_axis.is_some() && tbl.print_axis.is_some() {
+                return Err(FeaError::InvalidCaseSpec(
+                    "cannot specify both top-level 'print_axis' and 'material.print_axis'".into(),
+                ));
+            }
+            let explicit_axis = tbl.print_axis.or(top_print_axis);
             if let Some(ref preset_name) = tbl.preset {
                 let mut spec = MaterialSpec::from_preset(preset_name)?;
-                if let Some(name) = tbl.name {
-                    spec.name = name;
-                }
-                if let Some(e) = tbl.youngs_modulus {
-                    spec.youngs_modulus = e;
-                }
-                if let Some(nu) = tbl.poissons_ratio {
-                    spec.poissons_ratio = nu;
-                }
-                if let Some(rho) = tbl.density {
-                    spec.density = rho;
-                }
-                if let Some(yxy) = tbl.yield_strength_xy {
-                    spec.yield_strength_xy = yxy;
-                }
-                if let Some(yz) = tbl.yield_strength_z {
-                    spec.yield_strength_z = Some(yz);
-                }
-                if let Some(k) = tbl.thermal_conductivity {
-                    spec.thermal_conductivity = k;
-                }
-                if let Some(alpha) = tbl.thermal_expansion {
-                    spec.thermal_expansion = alpha;
-                }
-                if let Some(t_ref) = tbl.reference_temperature {
-                    spec.reference_temperature = t_ref;
-                }
-                if let Some(is_fdm) = tbl.is_fdm {
-                    spec.is_fdm = is_fdm;
-                }
-                if let Some(axis) = tbl.print_axis {
-                    spec.print_axis = axis;
+                apply_material_table_overrides(&mut spec, &tbl);
+                if let Some(ax) = explicit_axis.or(default_axis) {
+                    spec.print_axis = ax;
                 }
                 Ok(spec)
             } else {
+                if let Some(h) = handoff {
+                    if let Some(preset_name) = map_print_material_id(&h.material_id) {
+                        let mut spec = MaterialSpec::from_preset(preset_name)?;
+                        apply_material_table_overrides(&mut spec, &tbl);
+                        spec.print_axis = explicit_axis.unwrap_or(h.print_axis);
+                        return Ok(spec);
+                    }
+                    if tbl.youngs_modulus.is_none()
+                        || tbl.poissons_ratio.is_none()
+                        || tbl.density.is_none()
+                        || tbl.yield_strength_xy.is_none()
+                    {
+                        return Err(unsupported_print_material_error(&h.material_id));
+                    }
+                }
                 let missing_hint = format!(
                     "[material] requires 'E' (youngs_modulus), 'nu' (poissons_ratio), 'rho' (density), and 'yield_xy' (hint: or use a built-in Solid Preset like material = \"al_6061_t6\"; valid presets: {})",
                     solid_preset_names().join(", ")
@@ -1809,7 +1916,7 @@ fn resolve_raw_material(raw: RawMaterialInput) -> Result<MaterialSpec> {
                     thermal_expansion: tbl.thermal_expansion.unwrap_or_else(default_solid_alpha),
                     reference_temperature: tbl.reference_temperature.unwrap_or_else(default_t_ref),
                     is_fdm,
-                    print_axis: tbl.print_axis.unwrap_or_default(),
+                    print_axis: explicit_axis.or(default_axis).unwrap_or_default(),
                 })
             }
         }
@@ -1976,7 +2083,7 @@ fn parse_raw_bc_mechanics_and_thermal(
     Ok((mechanical, thermal))
 }
 
-fn normalize_raw_case_spec(raw: RawCaseSpec) -> Result<CaseSpec> {
+fn normalize_raw_case_spec(raw: RawCaseSpec, base_dir: Option<&Path>) -> Result<CaseSpec> {
     let display_units = resolve_display_units(raw.display_units.as_ref())?;
     for (label, val) in [
         ("point_loads", &raw.point_loads),
@@ -1997,18 +2104,61 @@ fn normalize_raw_case_spec(raw: RawCaseSpec) -> Result<CaseSpec> {
         }
     }
 
-    let geometry = match raw.geometry {
-        RawGeometryInput::InlineScript(script) => GeometrySpec {
-            script: Some(script),
-            script_file: None,
-            stl_file: None,
-            dialect: ScriptDialect::Pipe,
-            part: None,
-        },
-        RawGeometryInput::Table(tbl) => tbl,
+    let (print_handoff, handoff_unit) = match raw.print_handoff {
+        Some(RawPrintHandoffInput::Path(path_str)) => {
+            let resolved = load_print_handoff(&path_str, base_dir)?;
+            (Some(resolved.info), Some(resolved.unit))
+        }
+        Some(RawPrintHandoffInput::Resolved(info)) => {
+            let resolved = validate_print_handoff_info(info, base_dir)?;
+            (Some(resolved.info), Some(resolved.unit))
+        }
+        None => (None, None),
     };
 
-    let material = resolve_raw_material(raw.material)?;
+    let (geometry, unit) = match raw.geometry {
+        Some(RawGeometryInput::InlineScript(script)) => (
+            GeometrySpec {
+                script: Some(script),
+                script_file: None,
+                stl_file: None,
+                dialect: ScriptDialect::Pipe,
+                part: None,
+            },
+            raw.unit.or(handoff_unit).unwrap_or_default(),
+        ),
+        Some(RawGeometryInput::Table(tbl)) => (tbl, raw.unit.or(handoff_unit).unwrap_or_default()),
+        None => {
+            let Some(ref h) = print_handoff else {
+                return Err(FeaError::InvalidCaseSpec(
+                    "Case Spec is missing required field 'geometry' (hint: set geometry = '''...''', [geometry], or 'print_handoff')"
+                        .into(),
+                ));
+            };
+            let hu = handoff_unit.unwrap_or(LengthUnit::Millimeter);
+            if let Some(declared) = raw.unit {
+                if declared != hu {
+                    return Err(FeaError::InvalidCaseSpec(format!(
+                        "Case Spec declares unit = '{}' which conflicts with print_handoff units = '{}'",
+                        declared.symbol(),
+                        hu.symbol()
+                    )));
+                }
+            }
+            (
+                GeometrySpec {
+                    script: None,
+                    script_file: None,
+                    stl_file: Some(h.mesh_path.clone()),
+                    dialect: ScriptDialect::Pipe,
+                    part: None,
+                },
+                hu,
+            )
+        }
+    };
+
+    let material = resolve_raw_material(raw.material, raw.print_axis, print_handoff.as_ref())?;
     let base_body_load = resolve_body_load(raw.body_load, raw.gravity, raw.body_force, "top-level")?;
 
     // Collect top-level Boundary Patches (from both `[[patches]]` and `[bc.<name>]`).
@@ -2284,10 +2434,11 @@ fn normalize_raw_case_spec(raw: RawCaseSpec) -> Result<CaseSpec> {
 
     let spec = CaseSpec {
         name: raw.name,
-        unit: raw.unit,
+        unit,
         mode,
         default_free_patch: raw.default_free_patch,
         display_units,
+        print_handoff,
         geometry,
         material,
         thermal: raw.thermal,
@@ -2642,51 +2793,70 @@ fn auto_charts(mode: AnalysisMode, has_gci: bool, has_sweep: bool) -> Vec<ChartS
 }
 
 impl CaseSpec {
-    /// Parse and validate a `CaseSpec` from a TOML string.
+    /// Parse and validate a `CaseSpec` from a TOML string (resolving relative `print_handoff`
+    /// paths against the current working directory).
     pub fn from_toml_str(input: &str) -> Result<Self> {
+        Self::from_toml_str_with_base_dir(input, None)
+    }
+
+    /// Parse and validate a `CaseSpec` from a TOML string, resolving relative `print_handoff`
+    /// paths against `base_dir` when provided.
+    pub fn from_toml_str_with_base_dir(input: &str, base_dir: Option<&Path>) -> Result<Self> {
         let val = parse_toml(input)?;
-        let spec: Self = serde_json::from_value(val).map_err(|e| {
+        let raw: RawCaseSpec = serde_json::from_value(val).map_err(|e| {
             FeaError::InvalidCaseSpec(format!(
                 "failed to parse TOML Case Spec: {e} (hint: run `forma-fea spec` for valid syntax)"
             ))
         })?;
-        spec.validate()?;
-        Ok(spec)
+        normalize_raw_case_spec(raw, base_dir)
     }
 
-    /// Parse and validate a `CaseSpec` from a JSON string.
+    /// Parse and validate a `CaseSpec` from a JSON string (resolving relative `print_handoff`
+    /// paths against the current working directory).
     pub fn from_json_str(input: &str) -> Result<Self> {
-        let spec: Self = serde_json::from_str(input).map_err(|e| {
+        Self::from_json_str_with_base_dir(input, None)
+    }
+
+    /// Parse and validate a `CaseSpec` from a JSON string, resolving relative `print_handoff`
+    /// paths against `base_dir` when provided.
+    pub fn from_json_str_with_base_dir(input: &str, base_dir: Option<&Path>) -> Result<Self> {
+        let raw: RawCaseSpec = serde_json::from_str(input).map_err(|e| {
             FeaError::InvalidCaseSpec(format!(
                 "failed to parse JSON Case Spec: {e} (hint: run `forma-fea spec` for valid syntax)"
             ))
         })?;
-        spec.validate()?;
-        Ok(spec)
+        normalize_raw_case_spec(raw, base_dir)
     }
 
     /// Auto-detect JSON (`{...}`) vs TOML, parse, and validate.
     pub fn from_str_auto(input: &str) -> Result<Self> {
+        Self::from_str_auto_with_base_dir(input, None)
+    }
+
+    /// Auto-detect JSON (`{...}`) vs TOML, parse, and validate with an optional base directory.
+    pub fn from_str_auto_with_base_dir(input: &str, base_dir: Option<&Path>) -> Result<Self> {
         let trimmed = input.trim_start_matches('\u{feff}').trim_start();
         if trimmed.starts_with('{') {
-            Self::from_json_str(input)
+            Self::from_json_str_with_base_dir(input, base_dir)
         } else {
-            Self::from_toml_str(input)
+            Self::from_toml_str_with_base_dir(input, base_dir)
         }
     }
 
-    /// Load and validate a `CaseSpec` from a `.toml` or `.json` file on disk.
+    /// Load and validate a `CaseSpec` from a `.toml` or `.json` file on disk,
+    /// resolving relative `print_handoff` paths against the Case Spec file's parent directory.
     pub fn from_file(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path)?;
+        let base_dir = path.parent().filter(|p| !p.as_os_str().is_empty());
         match path
             .extension()
             .and_then(|e| e.to_str())
             .map(str::to_ascii_lowercase)
             .as_deref()
         {
-            Some("json") => Self::from_json_str(&text),
-            Some("toml") => Self::from_toml_str(&text),
-            _ => Self::from_str_auto(&text),
+            Some("json") => Self::from_json_str_with_base_dir(&text, base_dir),
+            Some("toml") => Self::from_toml_str_with_base_dir(&text, base_dir),
+            _ => Self::from_str_auto_with_base_dir(&text, base_dir),
         }
     }
 
